@@ -7,7 +7,9 @@
 //!   * PS/2 keyboard scancode translation into a lock-free ring buffer
 //!   * COM1 serial logging (the kernel's debug console)
 //!   * a physical frame allocator (bitmap over the UEFI memory map)
-//!   * a free-list heap allocator backing `alloc` (Vec/String/Box)
+//!   * a free-list heap allocator backing `alloc` (Vec/String/Box),
+//!     with sealed block headers (corruption / double free => panic)
+//!   * our own page tables: W^X kernel image, NX data, null page unmapped
 //!
 //! No external crates. Interrupt entry stubs are written in global_asm
 //! because stable Rust has no x86-interrupt ABI; the stubs save all GPRs
@@ -140,6 +142,12 @@ pub struct BootInfo {
     pub total_usable_bytes: u64,
     pub total_bytes: u64,
     pub rsdp: u64,
+    /// End of the highest RAM-like region in the firmware memory map
+    /// (computed over *all* descriptors, not just the stored ones).
+    pub max_phys_end: u64,
+    /// Linear framebuffer range (0/0 when there is no GOP framebuffer).
+    pub fb_base: u64,
+    pub fb_size: u64,
 }
 
 static mut BOOT_INFO: BootInfo = BootInfo {
@@ -148,6 +156,9 @@ static mut BOOT_INFO: BootInfo = BootInfo {
     total_usable_bytes: 0,
     total_bytes: 0,
     rsdp: 0,
+    max_phys_end: 0,
+    fb_base: 0,
+    fb_size: 0,
 };
 
 pub fn boot_info() -> &'static BootInfo {
@@ -162,11 +173,18 @@ pub const MEM_CONVENTIONAL: u32 = 7;
 // All frames start "used"; only conventional-memory frames are freed.
 // Firmware runtime / ACPI / MMIO / our own image are never conventional,
 // so they can never be handed out.
+//
+// A second bitmap records which frames are *managed* (were conventional
+// memory at boot). Freeing is only allowed for managed frames that are
+// currently allocated, so reserved memory can never enter the pool and a
+// double free is rejected. Frame 0 is never managed: address 0 stays a
+// null pointer and its page is unmapped (see paging below).
 // ---------------------------------------------------------------------------
 
 pub const FRAME_SIZE: u64 = 4096;
 const MAX_FRAMES: usize = 1_048_576; // 4 GiB
 static mut FRAME_BITMAP: [u64; MAX_FRAMES / 64] = [u64::MAX; MAX_FRAMES / 64];
+static mut FRAME_MANAGED: [u64; MAX_FRAMES / 64] = [0; MAX_FRAMES / 64];
 static FREE_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
@@ -185,6 +203,16 @@ fn frame_is_used(frame: usize) -> bool {
     unsafe { (*ptr::addr_of!(FRAME_BITMAP))[frame / 64] >> (frame % 64) & 1 == 1 }
 }
 
+fn frame_is_managed(frame: usize) -> bool {
+    unsafe { (*ptr::addr_of!(FRAME_MANAGED))[frame / 64] >> (frame % 64) & 1 == 1 }
+}
+
+fn frame_set_managed(frame: usize) {
+    unsafe {
+        (*ptr::addr_of_mut!(FRAME_MANAGED))[frame / 64] |= 1u64 << (frame % 64);
+    }
+}
+
 fn init_frame_allocator(info: &BootInfo) {
     let mut free = 0usize;
     let mut total = 0usize;
@@ -193,15 +221,22 @@ fn init_frame_allocator(info: &BootInfo) {
             continue;
         }
         // Only whole frames fully inside the region.
-        let start = (r.phys + FRAME_SIZE - 1) / FRAME_SIZE;
-        let end = (r.phys + r.pages * FRAME_SIZE) / FRAME_SIZE;
+        // A descriptor whose range overflows is malformed: skip it.
+        let region_end = match r.pages.checked_mul(FRAME_SIZE).and_then(|b| r.phys.checked_add(b)) {
+            Some(e) => e,
+            None => continue,
+        };
+        // Never manage frame 0 (null page).
+        let start = (r.phys.saturating_add(FRAME_SIZE - 1) / FRAME_SIZE).max(1);
+        let end = region_end / FRAME_SIZE;
         let mut f = start;
         while f < end && (f as usize) < MAX_FRAMES {
-            if frame_is_used(f as usize) {
+            if !frame_is_managed(f as usize) {
+                frame_set_managed(f as usize);
                 frame_set_used(f as usize, false);
                 free += 1;
+                total += 1;
             }
-            total += 1;
             f += 1;
         }
     }
@@ -246,15 +281,38 @@ pub fn alloc_frames(n: usize) -> Option<u64> {
     None
 }
 
+/// Return `n` frames starting at `addr` to the pool.
+///
+/// All-or-nothing: the request is rejected (returns `false`, nothing is
+/// changed) unless `addr` is frame-aligned and every frame in the range is
+/// a managed frame that is currently allocated. Reserved memory (firmware,
+/// ACPI, MMIO, the kernel image) and already-free frames therefore can
+/// never be released.
 #[allow(dead_code)]
-pub fn free_frames_at(addr: u64, n: usize) {
-    let start = (addr / FRAME_SIZE) as usize;
-    for i in start..start + n {
-        if i < MAX_FRAMES && frame_is_used(i) {
-            frame_set_used(i, false);
-            FREE_FRAMES.fetch_add(1, Ordering::SeqCst);
+#[must_use]
+pub fn free_frames_at(addr: u64, n: usize) -> bool {
+    if n == 0 || addr % FRAME_SIZE != 0 {
+        return false;
+    }
+    let first = addr / FRAME_SIZE;
+    if first >= MAX_FRAMES as u64 {
+        return false;
+    }
+    let start = first as usize;
+    let end = match start.checked_add(n) {
+        Some(e) if e <= MAX_FRAMES => e,
+        _ => return false,
+    };
+    for i in start..end {
+        if !frame_is_managed(i) || !frame_is_used(i) {
+            return false;
         }
     }
+    for i in start..end {
+        frame_set_used(i, false);
+    }
+    FREE_FRAMES.fetch_add(n, Ordering::SeqCst);
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -267,15 +325,24 @@ static mut HEAP_BASE: usize = 0;
 static mut HEAP_SIZE: usize = 0;
 static HEAP_LOCK: AtomicBool = AtomicBool::new(false);
 
+/// Block header, 32 bytes, stored in front of every block.
+///
+/// `check` seals the header: it mixes the size, the free flag, the header's
+/// own address and a magic constant. Every walk over the block list
+/// verifies it, so a header damaged by a buffer overflow (or a forged one)
+/// is detected before the allocator acts on it. `back` is the slot at
+/// `ptr - 8` for 16-byte-aligned allocations (distance from the returned
+/// pointer back to the block start).
 #[repr(C)]
 struct BlockHeader {
     size: usize, // total block size including header, multiple of 16
-    free: bool,
-    _pad: [usize; 2],
+    free: usize, // 0 = allocated, 1 = free
+    check: usize,
+    back: usize,
 }
-// 32-byte header: back-offset for dealloc lives at ptr-8, inside the
-// header padding, never overwriting the free flag.
 const HEADER_SIZE: usize = 32;
+const MIN_BLOCK: usize = HEADER_SIZE + 16;
+const HEAP_MAGIC: usize = 0x4D55_5345_4845_4150; // "MUSEHEAP"
 
 fn heap_lock() {
     while HEAP_LOCK
@@ -289,14 +356,47 @@ fn heap_unlock() {
     HEAP_LOCK.store(false, Ordering::Release);
 }
 
+fn header_seal(addr: usize, size: usize, free: usize) -> usize {
+    size ^ free.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ addr.rotate_left(17) ^ HEAP_MAGIC
+}
+
+/// Write a block header (size + free flag) with a fresh seal.
+unsafe fn header_write(addr: usize, size: usize, free: bool) {
+    let hdr = &mut *(addr as *mut BlockHeader);
+    hdr.size = size;
+    hdr.free = free as usize;
+    hdr.check = header_seal(addr, size, free as usize);
+}
+
+/// Heap metadata is damaged or a bad pointer was freed: stop the kernel
+/// rather than keep allocating from a corrupted heap.
+fn heap_corrupt(what: &str, addr: usize) -> ! {
+    heap_unlock();
+    panic!("heap corruption: {} at {:#x}", what, addr);
+}
+
+/// Validate the header at heap offset `off` and return (size, free).
+/// Panics on any inconsistency.
+unsafe fn header_check(base: usize, heap_size: usize, off: usize) -> (usize, bool) {
+    let addr = base + off;
+    let hdr = &*(addr as *const BlockHeader);
+    let (size, free) = (hdr.size, hdr.free);
+    if size < MIN_BLOCK || size % 16 != 0 || size > heap_size - off {
+        heap_corrupt("bad block size", addr);
+    }
+    if free > 1 || hdr.check != header_seal(addr, size, free) {
+        heap_corrupt("bad block header", addr);
+    }
+    (size, free == 1)
+}
+
 fn init_heap() -> bool {
     match alloc_frames(HEAP_FRAMES) {
         Some(base) => unsafe {
+            let size = HEAP_FRAMES * FRAME_SIZE as usize;
+            header_write(base as usize, size, true);
             *ptr::addr_of_mut!(HEAP_BASE) = base as usize;
-            *ptr::addr_of_mut!(HEAP_SIZE) = HEAP_FRAMES * FRAME_SIZE as usize;
-            let hdr = base as *mut BlockHeader;
-            (*hdr).size = HEAP_FRAMES * FRAME_SIZE as usize;
-            (*hdr).free = true;
+            *ptr::addr_of_mut!(HEAP_SIZE) = size;
             true
         },
         None => false,
@@ -304,7 +404,7 @@ fn init_heap() -> bool {
 }
 
 pub fn heap_stats() -> (usize, usize) {
-    // (used, total) in bytes; scans block list.
+    // (used, total) in bytes; scans (and validates) the block list.
     heap_lock();
     let (base, size) = unsafe {
         (
@@ -315,15 +415,12 @@ pub fn heap_stats() -> (usize, usize) {
     let mut used = 0usize;
     if base != 0 {
         let mut off = 0usize;
-        while off + HEADER_SIZE <= size {
-            let hdr = unsafe { &*((base + off) as *const BlockHeader) };
-            if hdr.size == 0 || hdr.size % 16 != 0 {
-                break;
+        while off < size {
+            let (bsize, free) = unsafe { header_check(base, size, off) };
+            if !free {
+                used += bsize;
             }
-            if !hdr.free {
-                used += hdr.size;
-            }
-            off += hdr.size;
+            off += bsize;
         }
     }
     heap_unlock();
@@ -335,7 +432,14 @@ struct KernelAllocator;
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let align = layout.align().max(16);
-        let need = (layout.size() + HEADER_SIZE + align + 15) & !15;
+        let need = match layout
+            .size()
+            .checked_add(HEADER_SIZE + 15)
+            .and_then(|v| v.checked_add(align))
+        {
+            Some(v) => v & !15,
+            None => return ptr::null_mut(),
+        };
         heap_lock();
         let base = *ptr::addr_of!(HEAP_BASE);
         let size = *ptr::addr_of!(HEAP_SIZE);
@@ -344,20 +448,16 @@ unsafe impl GlobalAlloc for KernelAllocator {
             return ptr::null_mut();
         }
         let mut off = 0usize;
-        while off + HEADER_SIZE <= size {
-            let hdr = &mut *((base + off) as *mut BlockHeader);
-            if hdr.size == 0 {
-                break;
-            }
-            if hdr.free && hdr.size >= need {
+        while off < size {
+            let (bsize, free) = header_check(base, size, off);
+            if free && bsize >= need {
                 // Split if the remainder can hold another block.
-                if hdr.size >= need + HEADER_SIZE + 16 {
-                    let rest = &mut *((base + off + need) as *mut BlockHeader);
-                    rest.size = hdr.size - need;
-                    rest.free = true;
-                    hdr.size = need;
+                if bsize - need >= MIN_BLOCK {
+                    header_write(base + off + need, bsize - need, true);
+                    header_write(base + off, need, false);
+                } else {
+                    header_write(base + off, bsize, false);
                 }
-                hdr.free = false;
                 let raw = base + off + HEADER_SIZE;
                 let aligned = (raw + align - 1) & !(align - 1);
                 // Store distance back to block start just before the pointer.
@@ -365,7 +465,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 heap_unlock();
                 return aligned as *mut u8;
             }
-            off += hdr.size;
+            off += bsize;
         }
         heap_unlock();
         ptr::null_mut()
@@ -375,28 +475,38 @@ unsafe impl GlobalAlloc for KernelAllocator {
         if p.is_null() {
             return;
         }
+        let addr = p as usize;
         heap_lock();
         let base = *ptr::addr_of!(HEAP_BASE);
         let size = *ptr::addr_of!(HEAP_SIZE);
-        let back = *((p as usize - 8) as *const usize);
-        let block_start = p as usize - back;
-        if block_start >= base && block_start < base + size {
-            let hdr = &mut *(block_start as *mut BlockHeader);
-            hdr.free = true;
-            // Coalesce with following free blocks.
-            loop {
-                let next_off = (block_start - base) + hdr.size;
-                if next_off + HEADER_SIZE > size {
-                    break;
-                }
-                let next = &*((base + next_off) as *const BlockHeader);
-                if next.free && next.size != 0 {
-                    hdr.size += next.size;
-                } else {
-                    break;
-                }
-            }
+        // Check the pointer itself before reading anything through it.
+        if base == 0 || addr < base + HEADER_SIZE || addr >= base + size || addr % 16 != 0 {
+            heap_corrupt("free of pointer outside heap", addr);
         }
+        let back = *((addr - 8) as *const usize);
+        if back < HEADER_SIZE || back % 16 != 0 || back > addr - base {
+            heap_corrupt("bad back-offset on free", addr);
+        }
+        let off = addr - back - base;
+        let (mut bsize, free) = header_check(base, size, off);
+        if free {
+            heap_corrupt("double free", addr);
+        }
+        if back >= bsize {
+            heap_corrupt("freed pointer not inside its block", addr);
+        }
+        // Coalesce with following free blocks.
+        while off + bsize < size {
+            let (nsize, nfree) = header_check(base, size, off + bsize);
+            if !nfree {
+                break;
+            }
+            // Invalidate the absorbed header so stale pointers into it are
+            // caught instead of being treated as a live block.
+            (*((base + off + bsize) as *mut BlockHeader)).check = 0;
+            bsize += nsize;
+        }
+        header_write(base + off, bsize, true);
         heap_unlock();
     }
 }
@@ -1036,6 +1146,357 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
 }
 
 // ---------------------------------------------------------------------------
+// Paging: our own 4-level page tables with W^X.
+//
+// Everything stays identity mapped, but with real permissions:
+//   * all RAM / MMIO / framebuffer : read-write, no-execute (2 MiB pages)
+//   * kernel image, per PE section : .text = R-X, .rdata = R--, .data = RW-
+//   * page 0                       : not mapped, so null dereferences fault
+// plus EFER.NXE, CR0.WP (ring 0 honours read-only pages) and, where the CPU
+// has them, CR4.SMEP / SMAP / UMIP.
+//
+// Firmware runtime-services code becomes non-executable too; we never call
+// runtime services after ExitBootServices.
+// ---------------------------------------------------------------------------
+
+const PTE_P: u64 = 1;
+const PTE_W: u64 = 1 << 1;
+const PTE_PS: u64 = 1 << 7;
+const PTE_NX: u64 = 1 << 63;
+const PTE_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+const PAGE_2M: u64 = 2 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// What memory protection is active (reported by the `info` command).
+#[derive(Clone, Copy)]
+pub struct Protection {
+    pub own_tables: bool,
+    pub nx: bool,
+    pub wp: bool,
+    pub smep: bool,
+    pub smap: bool,
+    pub umip: bool,
+}
+
+static mut PROTECTION: Protection = Protection {
+    own_tables: false,
+    nx: false,
+    wp: false,
+    smep: false,
+    smap: false,
+    umip: false,
+};
+
+pub fn protection() -> Protection {
+    unsafe { *ptr::addr_of!(PROTECTION) }
+}
+
+extern "C" {
+    /// Provided by the linker: first byte of the loaded PE image.
+    static __ImageBase: u8;
+}
+
+const MAX_IMAGE_SECTIONS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct ImageSection {
+    start: u64,
+    end: u64, // exclusive, page aligned
+    write: bool,
+    exec: bool,
+}
+
+struct ImageLayout {
+    base: u64,
+    end: u64, // exclusive, page aligned
+    sections: [ImageSection; MAX_IMAGE_SECTIONS],
+    count: usize,
+}
+
+/// Read our own PE headers (the firmware loader keeps them in memory at the
+/// image base) to learn where each section is and what access it needs.
+/// Returns None if anything looks off; the caller then keeps the firmware
+/// page tables rather than guess.
+fn image_layout() -> Option<ImageLayout> {
+    unsafe {
+        let base = ptr::addr_of!(__ImageBase) as u64;
+        if base % FRAME_SIZE != 0 {
+            return None;
+        }
+        let rd16 = |off: u64| ptr::read_unaligned((base + off) as *const u16);
+        let rd32 = |off: u64| ptr::read_unaligned((base + off) as *const u32);
+        if rd16(0) != 0x5A4D {
+            return None; // "MZ"
+        }
+        let pe = rd32(0x3C) as u64;
+        if pe > 0x800 || rd32(pe) != 0x0000_4550 {
+            return None; // "PE\0\0"
+        }
+        let nsections = rd16(pe + 6) as usize;
+        let opt_size = rd16(pe + 20) as u64;
+        let opt = pe + 24;
+        if rd16(opt) != 0x20B || opt_size < 64 {
+            return None; // not PE32+
+        }
+        let section_align = rd32(opt + 32) as u64;
+        let image_size = rd32(opt + 56) as u64;
+        let table = opt + opt_size;
+        if nsections == 0
+            || nsections > MAX_IMAGE_SECTIONS
+            || section_align % FRAME_SIZE != 0
+            || image_size == 0
+            || image_size % FRAME_SIZE != 0
+            || table + nsections as u64 * 40 > FRAME_SIZE.min(image_size)
+        {
+            return None;
+        }
+        let mut layout = ImageLayout {
+            base,
+            end: base + image_size,
+            sections: [ImageSection { start: 0, end: 0, write: false, exec: false };
+                MAX_IMAGE_SECTIONS],
+            count: 0,
+        };
+        for i in 0..nsections as u64 {
+            let sh = table + i * 40;
+            let vsize = (rd32(sh + 8) as u64).max(rd32(sh + 16) as u64);
+            let vaddr = rd32(sh + 12) as u64;
+            let chars = rd32(sh + 36);
+            if vsize == 0 {
+                continue;
+            }
+            let end = (vaddr + vsize + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
+            if vaddr % FRAME_SIZE != 0 || vaddr < FRAME_SIZE || end > image_size {
+                return None;
+            }
+            layout.sections[layout.count] = ImageSection {
+                start: base + vaddr,
+                end: base + end,
+                write: chars & 0x8000_0000 != 0, // IMAGE_SCN_MEM_WRITE
+                exec: chars & 0x2000_0000 != 0,  // IMAGE_SCN_MEM_EXECUTE
+            };
+            layout.count += 1;
+        }
+        Some(layout)
+    }
+}
+
+fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+    let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+    (r.eax, r.ebx, r.ecx, r.edx)
+}
+
+fn new_page_table() -> Option<*mut u64> {
+    let p = alloc_frames(1)? as *mut u64;
+    unsafe { ptr::write_bytes(p, 0, 512) };
+    Some(p)
+}
+
+/// Table a non-leaf entry points to, created on demand. None if the entry
+/// is a huge page or we are out of frames.
+unsafe fn child_table(entry: *mut u64) -> Option<*mut u64> {
+    let e = *entry;
+    if e & PTE_P == 0 {
+        let t = new_page_table()?;
+        // Non-leaf entries stay permissive; leaves decide the access.
+        *entry = t as u64 | PTE_P | PTE_W;
+        Some(t)
+    } else if e & PTE_PS != 0 {
+        None
+    } else {
+        Some((e & PTE_ADDR) as *mut u64)
+    }
+}
+
+unsafe fn pd_entry(pml4: *mut u64, addr: u64) -> Option<*mut u64> {
+    let pdpt = child_table(pml4.add(((addr >> 39) & 511) as usize))?;
+    let pd = child_table(pdpt.add(((addr >> 30) & 511) as usize))?;
+    Some(pd.add(((addr >> 21) & 511) as usize))
+}
+
+/// Identity-map [start, end) with 2 MiB pages. Already-present entries are
+/// left alone.
+unsafe fn map_2m_range(pml4: *mut u64, start: u64, end: u64, flags: u64) -> Option<()> {
+    let mut a = start & !(PAGE_2M - 1);
+    while a < end {
+        let e = pd_entry(pml4, a)?;
+        if *e & PTE_P == 0 {
+            *e = a | flags | PTE_PS;
+        }
+        a += PAGE_2M;
+    }
+    Some(())
+}
+
+/// Set the 4 KiB mapping of `addr` (identity, with `flags`), or unmap it
+/// when `flags` is None. Splits a covering 2 MiB page if necessary.
+unsafe fn set_4k(pml4: *mut u64, addr: u64, flags: Option<u64>) -> Option<()> {
+    let pde = pd_entry(pml4, addr)?;
+    let e = *pde;
+    let pt = if e & PTE_P != 0 && e & PTE_PS != 0 {
+        let t = new_page_table()?;
+        let big = e & PTE_ADDR & !(PAGE_2M - 1);
+        let inherited = e & (PTE_P | PTE_W | PTE_NX);
+        for i in 0..512u64 {
+            *t.add(i as usize) = (big + i * FRAME_SIZE) | inherited;
+        }
+        *pde = t as u64 | PTE_P | PTE_W;
+        t
+    } else {
+        child_table(pde)?
+    };
+    *pt.add(((addr >> 12) & 511) as usize) = match flags {
+        Some(f) => (addr & PTE_ADDR) | f,
+        None => 0,
+    };
+    Some(())
+}
+
+unsafe fn build_page_tables(info: &BootInfo, image: &ImageLayout, nx: u64) -> Option<u64> {
+    let pml4 = new_page_table()?;
+
+    // Physical address width, to keep reserved address bits clear.
+    let phys_bits = if cpuid(0x8000_0000, 0).0 >= 0x8000_0008 {
+        (cpuid(0x8000_0008, 0).0 & 0xFF).clamp(32, 52)
+    } else {
+        36
+    };
+    let phys_limit = 1u64 << phys_bits;
+
+    // 1) All RAM plus the low 4 GiB (legacy/PCI MMIO): RW, never executable.
+    let data = PTE_P | PTE_W | nx;
+    let ram_end = info.max_phys_end.max(image.end).max(4 * GIB).min(phys_limit);
+    map_2m_range(pml4, 0, ram_end, data)?;
+
+    // 2) Framebuffer, wherever the firmware put it.
+    if info.fb_base != 0 && info.fb_size != 0 {
+        let fb_end = info.fb_base.checked_add(info.fb_size)?;
+        if fb_end > phys_limit {
+            return None;
+        }
+        map_2m_range(pml4, info.fb_base, fb_end, data)?;
+    }
+
+    // 3) Kernel image: read-only + NX by default (headers, gaps), then each
+    //    section with exactly the access its PE characteristics ask for.
+    let mut a = image.base;
+    while a < image.end {
+        set_4k(pml4, a, Some(PTE_P | nx))?;
+        a += FRAME_SIZE;
+    }
+    for sec in &image.sections[..image.count] {
+        let mut flags = PTE_P;
+        if sec.write {
+            flags |= PTE_W;
+        }
+        if !sec.exec {
+            flags |= nx;
+        }
+        let mut a = sec.start;
+        while a < sec.end {
+            set_4k(pml4, a, Some(flags))?;
+            a += FRAME_SIZE;
+        }
+    }
+
+    // 4) Null page: not present.
+    set_4k(pml4, 0, None)?;
+
+    Some(pml4 as u64)
+}
+
+fn init_paging(info: &BootInfo) {
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        if cr4 & (1 << 12) != 0 {
+            crate::klog!("[kernel] WARNING: 5-level paging active, keeping firmware page tables");
+            return;
+        }
+        let image = match image_layout() {
+            Some(l) => l,
+            None => {
+                crate::klog!("[kernel] WARNING: cannot parse own PE image, keeping firmware page tables");
+                return;
+            }
+        };
+        for sec in &image.sections[..image.count] {
+            if sec.write && sec.exec {
+                crate::klog!(
+                    "[kernel] WARNING: image section at {:#x} is writable AND executable",
+                    sec.start
+                );
+            }
+        }
+
+        let has_nx =
+            cpuid(0x8000_0000, 0).0 >= 0x8000_0001 && cpuid(0x8000_0001, 0).3 & (1 << 20) != 0;
+        let nx = if has_nx { PTE_NX } else { 0 };
+
+        let pml4 = match build_page_tables(info, &image, nx) {
+            Some(p) => p,
+            None => {
+                crate::klog!("[kernel] WARNING: page table build failed, keeping firmware page tables");
+                return;
+            }
+        };
+
+        // NXE must be on before a table with NX bits is loaded.
+        if has_nx {
+            let (lo, hi): (u32, u32);
+            core::arch::asm!("rdmsr", in("ecx") 0xC000_0080u32, out("eax") lo, out("edx") hi,
+                options(nomem, nostack));
+            core::arch::asm!("wrmsr", in("ecx") 0xC000_0080u32, in("eax") lo | (1 << 11),
+                in("edx") hi, options(nomem, nostack));
+        }
+        // CR0.WP: read-only pages are read-only for ring 0 as well.
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        cr0 |= 1 << 16;
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
+
+        core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack));
+
+        // SMEP / SMAP / UMIP where available (no user pages exist yet, so
+        // these only take effect once user mode is added).
+        let (mut smep, mut smap, mut umip) = (false, false, false);
+        if cpuid(0, 0).0 >= 7 {
+            let (_, ebx, ecx, _) = cpuid(7, 0);
+            smep = ebx & (1 << 7) != 0;
+            smap = ebx & (1 << 20) != 0;
+            umip = ecx & (1 << 2) != 0;
+        }
+        if smep {
+            cr4 |= 1 << 20;
+        }
+        if smap {
+            cr4 |= 1 << 21;
+        }
+        if umip {
+            cr4 |= 1 << 11;
+        }
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+
+        *ptr::addr_of_mut!(PROTECTION) = Protection {
+            own_tables: true,
+            nx: has_nx,
+            wp: true,
+            smep,
+            smap,
+            umip,
+        };
+        crate::klog!(
+            "[kernel] paging: own page tables at {:#x}, image {:#x}..{:#x} ({} sections), W^X, null page unmapped",
+            pml4, image.base, image.end, image.count
+        );
+        crate::klog!(
+            "[kernel] protection: NX={} WP=true SMEP={} SMAP={} UMIP={}",
+            has_nx, smep, smap, umip
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RTC clock, reboot, shutdown (post-ExitBootServices hardware access)
 // ---------------------------------------------------------------------------
 
@@ -1157,6 +1618,8 @@ pub fn init(info: BootInfo) {
     } else {
         crate::klog!("[kernel] WARNING: heap allocation failed");
     }
+
+    init_paging(info);
 
     pic_remap();
     pit_init(TIMER_HZ as u32);
