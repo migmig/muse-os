@@ -7,12 +7,13 @@
 //!   3. `ExitBootServices` — firmware boot services are gone for good.
 //!   4. Kernel phase (see kernel.rs): own GDT/TSS, IDT with exception +
 //!      IRQ handlers, PIC remap, PIT 100 Hz timer, PS/2 keyboard on
-//!      IRQ1, physical frame allocator, heap allocator for `alloc`.
+//!      IRQ1, physical frame allocator, heap allocator for `alloc`,
+//!      own page tables (W^X, NX, null page unmapped).
 //!   5. Graphical shell rendered into the GOP framebuffer, input from
 //!      PS/2 interrupts only (no firmware console anywhere).
 //!
-//! No external crates. Identity paging set up by firmware remains in
-//! place; we do not install our own page tables yet.
+//! No external crates. The kernel installs its own identity-mapped page
+//! tables with W^X (see the paging section of kernel.rs).
 
 #![no_std]
 #![no_main]
@@ -945,6 +946,25 @@ fn print_info() {
     }
     print("Kernel  : Rust no_std, zero external crates, ExitBootServices done\n");
     print("CPU     : own GDT+TSS(IST1), IDT exceptions, PIC 32/40, PIT 100Hz\n");
+    let prot = kernel::protection();
+    if prot.own_tables {
+        print("Memory  : own page tables, W^X image, null page unmapped\n");
+        print("Protect :");
+        for (on, name) in [
+            (prot.nx, " NX"),
+            (prot.wp, " WP"),
+            (prot.smep, " SMEP"),
+            (prot.smap, " SMAP"),
+            (prot.umip, " UMIP"),
+        ] {
+            if on {
+                print(name);
+            }
+        }
+        print("\n");
+    } else {
+        print("Memory  : firmware page tables (no W^X) - see serial log\n");
+    }
     print("Input   : PS/2 keyboard IRQ1 scancodes (no firmware console)\n");
     let info = kernel::boot_info();
     print("ACPI    : RSDP at ");
@@ -1221,6 +1241,9 @@ fn exit_boot_services(
                 total_usable_bytes: 0,
                 total_bytes: 0,
                 rsdp: 0, // filled by caller before exit via global below
+                max_phys_end: 0,
+                fb_base: 0, // filled by caller
+                fb_size: 0,
             };
             let count = size / desc_size;
             for i in 0..count {
@@ -1234,6 +1257,9 @@ fn exit_boot_services(
                 // incl. the huge PCI64 MMIO window OVMF reports).
                 if (1..=10).contains(&ty) || ty == 14 {
                     info.total_bytes += pages * 4096;
+                    if let Some(end) = pages.checked_mul(4096).and_then(|b| phys.checked_add(b)) {
+                        info.max_phys_end = info.max_phys_end.max(end);
+                    }
                 }
                 if ty == kernel::MEM_CONVENTIONAL {
                     info.total_usable_bytes += pages * 4096;
@@ -1284,6 +1310,13 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
 
     let mut info = exit_boot_services(image_handle, st);
     info.rsdp = unsafe { *ptr::addr_of!(SAVED_RSDP) };
+    if let Some(scr) = gfx() {
+        // Framebuffer range for the kernel's page tables: whichever is
+        // larger of what the firmware reports and what we actually draw to.
+        let drawn = scr.stride as u64 * scr.height as u64 * 4;
+        info.fb_base = scr.fb as u64;
+        info.fb_size = (scr.fb_size as u64).max(drawn);
+    }
 
     // ---- Kernel phase: no firmware boot services beyond this point ----
     klog!("[kernel] ExitBootServices ok - firmware boot services gone");
