@@ -1,0 +1,20 @@
+[loader] MuseOS 0.3.0 loader starting (UEFI phase)
+[loader] GOP framebuffer 1920x1080 format=1 stride=1920
+[loader] ACPI RSDP at 0xf77e014
+[loader] calling ExitBootServices...
+[kernel] ExitBootServices ok - firmware boot services gone
+[kernel] memory map: 121 regions, usable 207 MiB, total 255 MiB, RSDP 0xf77e014
+[kernel] GDT loaded (code=0x08 data=0x10 TSS=0x18, IST1 for #DF)
+[kernel] IDT loaded (exceptions + IRQ 32..47)
+[kernel] frame allocator: 53244 free / 53244 usable frames (4 KiB)
+[kernel] heap: 2048 KiB free-list allocator, alloc enabled
+[kernel] PIC remapped to 32/40, PIT timer 100 Hz (IRQ0)
+[kernel] PS/2 keyboard ready (IRQ1, scancode set 1)
+[kernel] interrupts enabled (sti) - kernel is live
+[kernel] shell ready (PS/2 keyboard input)
+[shell] command: mem
+[shell] command: uptime
+[shell] command: heap
+[shell] command: int3
+[kernel] breakpoint #BP at rip=0xdf517b1 (recovered)
+[shell] command: help

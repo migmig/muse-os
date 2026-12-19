@@ -1,0 +1,1361 @@
+//! MuseOS 0.3.0 — a real kernel in Rust, booted via UEFI.
+//!
+//! Boot flow:
+//!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
+//!   2. Loader phase: initialise COM1 serial, locate GOP and set a
+//!      graphics mode, find the ACPI RSDP, fetch the UEFI memory map.
+//!   3. `ExitBootServices` — firmware boot services are gone for good.
+//!   4. Kernel phase (see kernel.rs): own GDT/TSS, IDT with exception +
+//!      IRQ handlers, PIC remap, PIT 100 Hz timer, PS/2 keyboard on
+//!      IRQ1, physical frame allocator, heap allocator for `alloc`.
+//!   5. Graphical shell rendered into the GOP framebuffer, input from
+//!      PS/2 interrupts only (no firmware console anywhere).
+//!
+//! No external crates. Identity paging set up by firmware remains in
+//! place; we do not install our own page tables yet.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod font;
+mod kernel;
+
+use core::ffi::c_void;
+use core::panic::PanicInfo;
+use core::ptr;
+
+// ---------------------------------------------------------------------------
+// Minimal UEFI definitions (loader phase only)
+// ---------------------------------------------------------------------------
+
+type EfiStatus = usize;
+const EFI_SUCCESS: EfiStatus = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EfiGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const GOP_GUID: EfiGuid = EfiGuid {
+    data1: 0x9042_a9de, data2: 0x23dc, data3: 0x4a38,
+    data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+};
+/// ACPI 2.0+ RSDP GUID
+const ACPI20_GUID: EfiGuid = EfiGuid {
+    data1: 0x8868_e871, data2: 0xe4f1, data3: 0x11d3,
+    data4: [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
+};
+/// ACPI 1.0 RSDP GUID
+const ACPI10_GUID: EfiGuid = EfiGuid {
+    data1: 0xeb9d_2d30, data2: 0x2d88, data3: 0x11d3,
+    data4: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
+};
+
+#[repr(C)]
+struct TableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+/// EFI_BOOT_SERVICES (spec order; only fields we call are typed)
+#[repr(C)]
+struct BootServices {
+    hdr: TableHeader,
+    raise_tpl: *const c_void,
+    restore_tpl: *const c_void,
+    allocate_pages: *const c_void,
+    free_pages: *const c_void,
+    get_memory_map: extern "efiapi" fn(
+        *mut usize, *mut u8, *mut usize, *mut usize, *mut u32,
+    ) -> EfiStatus,
+    allocate_pool: *const c_void,
+    free_pool: *const c_void,
+    create_event: *const c_void,
+    set_timer: *const c_void,
+    wait_for_event: *const c_void,
+    signal_event: *const c_void,
+    close_event: *const c_void,
+    check_event: *const c_void,
+    install_protocol_interface: *const c_void,
+    reinstall_protocol_interface: *const c_void,
+    uninstall_protocol_interface: *const c_void,
+    handle_protocol: *const c_void,
+    reserved: *const c_void,
+    register_protocol_notify: *const c_void,
+    locate_handle: *const c_void,
+    locate_device_path: *const c_void,
+    install_configuration_table: *const c_void,
+    load_image: *const c_void,
+    start_image: *const c_void,
+    exit: *const c_void,
+    unload_image: *const c_void,
+    exit_boot_services: extern "efiapi" fn(*mut c_void, usize) -> EfiStatus,
+    get_next_monotonic_count: *const c_void,
+    stall: *const c_void,
+    set_watchdog_timer: extern "efiapi" fn(usize, u64, usize, *const u16) -> EfiStatus,
+    connect_controller: *const c_void,
+    disconnect_controller: *const c_void,
+    open_protocol: *const c_void,
+    close_protocol: *const c_void,
+    open_protocol_information: *const c_void,
+    protocols_per_handle: *const c_void,
+    locate_handle_buffer: *const c_void,
+    locate_protocol:
+        extern "efiapi" fn(*const EfiGuid, *mut c_void, *mut *mut c_void) -> EfiStatus,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GopModeInfo {
+    version: u32,
+    horizontal_resolution: u32,
+    vertical_resolution: u32,
+    pixel_format: u32,
+    pixel_information: [u32; 4],
+    pixels_per_scan_line: u32,
+}
+
+#[repr(C)]
+struct GopMode {
+    max_mode: u32,
+    mode: u32,
+    info: *mut GopModeInfo,
+    size_of_info: usize,
+    frame_buffer_base: u64,
+    frame_buffer_size: usize,
+}
+
+#[repr(C)]
+struct GraphicsOutput {
+    query_mode:
+        extern "efiapi" fn(*mut GraphicsOutput, u32, *mut usize, *mut *mut GopModeInfo) -> EfiStatus,
+    set_mode: extern "efiapi" fn(*mut GraphicsOutput, u32) -> EfiStatus,
+    blt: *const c_void,
+    mode: *mut GopMode,
+}
+
+#[repr(C)]
+struct ConfigTable {
+    guid: EfiGuid,
+    table: *mut c_void,
+}
+
+/// EFI_SYSTEM_TABLE (only fields used in the loader phase are typed)
+#[repr(C)]
+pub struct SystemTable {
+    hdr: TableHeader,
+    firmware_vendor: *const u16,
+    firmware_revision: u32,
+    _pad: u32,
+    console_in_handle: *mut c_void,
+    con_in: *mut c_void,
+    console_out_handle: *mut c_void,
+    con_out: *mut c_void,
+    standard_error_handle: *mut c_void,
+    std_err: *mut c_void,
+    runtime_services: *mut c_void,
+    boot_services: *mut BootServices,
+    number_of_table_entries: usize,
+    configuration_table: *mut ConfigTable,
+}
+
+// ---------------------------------------------------------------------------
+// Colours (packed 0xRRGGBB) and the framebuffer drawing layer
+// ---------------------------------------------------------------------------
+
+const COL_WHITE: u32 = 0xF2F5F9;
+const COL_CYAN: u32 = 0x4DD0E1;
+const COL_GREEN: u32 = 0x69F0AE;
+const COL_YELLOW: u32 = 0xFFD54F;
+const COL_TERM_BG: u32 = 0x10131A;
+const COL_WINDOW_BG: u32 = 0x1B2130;
+
+#[derive(Clone, Copy)]
+struct Screen {
+    fb: *mut u32,
+    width: u32,
+    height: u32,
+    stride: u32, // pixels per scan line (may exceed width)
+    pixel_format: u32,
+    masks: [u32; 4],
+    scale: u32, // font scale factor
+    // Window / terminal geometry, computed at init.
+    win_x: u32,
+    win_y: u32,
+    win_w: u32,
+    win_h: u32,
+    term_x: u32,
+    term_y: u32,
+    term_w: u32,
+    term_h: u32,
+    cols: u32,
+    rows: u32,
+    fb_size: usize,
+    mode_number: u32,
+    max_mode: u32,
+}
+
+impl Screen {
+    fn char_w(&self) -> u32 {
+        6 * self.scale
+    }
+    fn char_h(&self) -> u32 {
+        9 * self.scale
+    }
+
+    /// Pack an 0xRRGGBB colour into the framebuffer's pixel format.
+    fn encode(&self, rgb: u32) -> u32 {
+        let r = (rgb >> 16) & 0xFF;
+        let g = (rgb >> 8) & 0xFF;
+        let b = rgb & 0xFF;
+        match self.pixel_format {
+            // PixelRedGreenBlueReserved8BitPerColor: byte0=R,1=G,2=B
+            0 => r | (g << 8) | (b << 16),
+            // PixelBlueGreenRedReserved8BitPerColor: byte0=B,1=G,2=R
+            1 => b | (g << 8) | (r << 16),
+            // PixelBitMask: place each channel under its mask.
+            2 => {
+                let place = |v: u32, mask: u32| -> u32 {
+                    if mask == 0 {
+                        return 0;
+                    }
+                    let shift = mask.trailing_zeros();
+                    let bits = mask.count_ones();
+                    let scaled = if bits >= 8 {
+                        v << (bits - 8)
+                    } else {
+                        v >> (8 - bits)
+                    };
+                    (scaled << shift) & mask
+                };
+                place(r, self.masks[0]) | place(g, self.masks[1]) | place(b, self.masks[2])
+            }
+            _ => b | (g << 8) | (r << 16),
+        }
+    }
+
+    fn put_pixel(&self, x: u32, y: u32, rgb: u32) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        unsafe {
+            let p = self.fb.add((y * self.stride + x) as usize);
+            ptr::write_volatile(p, self.encode(rgb));
+        }
+    }
+
+    fn fill_rect(&self, x: u32, y: u32, w: u32, h: u32, rgb: u32) {
+        let x_end = core::cmp::min(x.saturating_add(w), self.width);
+        let y_end = core::cmp::min(y.saturating_add(h), self.height);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+        let v = self.encode(rgb);
+        for yy in y..y_end {
+            unsafe {
+                let mut p = self.fb.add((yy * self.stride + x) as usize);
+                for _ in x..x_end {
+                    ptr::write_volatile(p, v);
+                    p = p.add(1);
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&self, cx: i32, cy: i32, r: i32, rgb: u32) {
+        let mut dy = -r;
+        while dy <= r {
+            let mut dx = -r;
+            while dx <= r {
+                if dx * dx + dy * dy <= r * r {
+                    let x = cx + dx;
+                    let y = cy + dy;
+                    if x >= 0 && y >= 0 {
+                        self.put_pixel(x as u32, y as u32, rgb);
+                    }
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+    }
+
+    fn draw_char(&self, x: u32, y: u32, b: u8, rgb: u32, scale: u32) {
+        let rows = font::glyph(b);
+        for (ry, bits) in rows.iter().enumerate() {
+            for cx in 0..5u32 {
+                if bits & (1 << (4 - cx)) != 0 {
+                    self.fill_rect(x + cx * scale, y + ry as u32 * scale, scale, scale, rgb);
+                }
+            }
+        }
+    }
+
+    fn draw_text(&self, x: u32, y: u32, s: &str, rgb: u32, scale: u32) {
+        let mut cx = x;
+        for b in s.bytes() {
+            self.draw_char(cx, y, b, rgb, scale);
+            cx += 6 * scale;
+        }
+    }
+
+    fn text_width(s: &str, scale: u32) -> u32 {
+        s.len() as u32 * 6 * scale
+    }
+}
+
+/// Interpolate between two 0xRRGGBB colours; t in 0..=256.
+fn lerp_color(a: u32, b: u32, t: u32) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let av = (a >> shift) & 0xFF;
+        let bv = (b >> shift) & 0xFF;
+        (av * (256 - t) + bv * t) / 256
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Format a u32 into a caller buffer, returning the filled slice as &str.
+fn fmt_u32<'a>(buf: &'a mut [u8; 16], mut v: u32) -> &'a str {
+    let mut i = buf.len();
+    if v == 0 {
+        buf[i - 1] = b'0';
+        i -= 1;
+    }
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal: a character grid rendered into the window by the gfx layer.
+// ---------------------------------------------------------------------------
+
+const MAX_COLS: usize = 120;
+const MAX_ROWS: usize = 40;
+
+struct Terminal {
+    grid: [[u8; MAX_COLS]; MAX_ROWS],
+    colors: [[u32; MAX_COLS]; MAX_ROWS],
+    cols: usize,
+    rows: usize,
+    cx: usize,
+    cy: usize,
+    cur_color: u32,
+}
+
+impl Terminal {
+    const fn new() -> Self {
+        Terminal {
+            grid: [[b' '; MAX_COLS]; MAX_ROWS],
+            colors: [[COL_WHITE; MAX_COLS]; MAX_ROWS],
+            cols: 80,
+            rows: 24,
+            cx: 0,
+            cy: 0,
+            cur_color: COL_WHITE,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.grid = [[b' '; MAX_COLS]; MAX_ROWS];
+        self.cx = 0;
+        self.cy = 0;
+    }
+
+    fn scroll_up(&mut self) {
+        for y in 0..self.rows - 1 {
+            self.grid[y] = self.grid[y + 1];
+            self.colors[y] = self.colors[y + 1];
+        }
+        self.grid[self.rows - 1] = [b' '; MAX_COLS];
+        self.colors[self.rows - 1] = [COL_WHITE; MAX_COLS];
+    }
+
+    fn newline(&mut self) {
+        self.cx = 0;
+        if self.cy + 1 >= self.rows {
+            self.scroll_up();
+        } else {
+            self.cy += 1;
+        }
+    }
+
+    fn put_byte(&mut self, b: u8) {
+        match b {
+            b'\n' => self.newline(),
+            b'\r' => self.cx = 0,
+            0x08 => {
+                // Backspace: step back and erase.
+                if self.cx > 0 {
+                    self.cx -= 1;
+                    self.grid[self.cy][self.cx] = b' ';
+                }
+            }
+            0x20..=0x7E => {
+                if self.cx >= self.cols {
+                    self.newline();
+                }
+                self.grid[self.cy][self.cx] = b;
+                self.colors[self.cy][self.cx] = self.cur_color;
+                self.cx += 1;
+                if self.cx >= self.cols {
+                    self.newline();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Global OS state (single-threaded UEFI app; no interrupts yet).
+static mut GFX: Option<Screen> = None;
+static mut TERM: Terminal = Terminal::new();
+
+fn gfx() -> Option<Screen> {
+    unsafe { *ptr::addr_of!(GFX) }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop scene drawing
+// ---------------------------------------------------------------------------
+
+fn draw_scene(s: &Screen) {
+    // Vertical gradient desktop background: deep navy -> teal.
+    for y in 0..s.height {
+        let t = if s.height > 1 {
+            y * 256 / (s.height - 1)
+        } else {
+            0
+        };
+        s.fill_rect(0, y, s.width, 1, lerp_color(0x0B1026, 0x0E4D5C, t));
+    }
+    // Decorative soft circles behind the window.
+    let r = (s.width / 7) as i32;
+    s.fill_circle((s.width / 8) as i32, (s.height / 6) as i32, r, 0x14324A);
+    s.fill_circle(
+        (s.width - s.width / 10) as i32,
+        (s.height - s.height / 5) as i32,
+        r * 2 / 3,
+        0x123E4A,
+    );
+    s.fill_circle(
+        (s.width - s.width / 6) as i32,
+        (s.height / 8) as i32,
+        r / 2,
+        0x1A2A52,
+    );
+
+    // Window shadow, then window body.
+    s.fill_rect(s.win_x + 10, s.win_y + 12, s.win_w, s.win_h, 0x05080F);
+    s.fill_rect(s.win_x, s.win_y, s.win_w, s.win_h, COL_WINDOW_BG);
+
+    // Title bar with horizontal gradient.
+    let title_h = 18 * s.scale;
+    for x in 0..s.win_w {
+        let t = if s.win_w > 1 { x * 256 / (s.win_w - 1) } else { 0 };
+        s.fill_rect(
+            s.win_x + x,
+            s.win_y,
+            1,
+            title_h,
+            lerp_color(0x1D4ED8, 0x0E7490, t),
+        );
+    }
+    // Traffic-light dots.
+    let dot_r = (5 * s.scale) as i32;
+    let dot_y = (s.win_y + title_h / 2) as i32;
+    let mut dot_x = (s.win_x + 14 * s.scale) as i32;
+    for c in [0xEF4444u32, 0xF59E0B, 0x22C55E] {
+        s.fill_circle(dot_x, dot_y, dot_r, c);
+        dot_x += (18 * s.scale) as i32;
+    }
+    // Title text (vertically centred in the title bar).
+    let title = "MuseOS 0.3.0 - Rust Kernel Shell";
+    let ty = s.win_y + (title_h - 7 * s.scale) / 2;
+    s.draw_text(s.win_x + 62 * s.scale, ty, title, COL_WHITE, s.scale);
+
+    // Terminal inset.
+    s.fill_rect(
+        s.term_x - 6,
+        s.term_y - 6,
+        s.term_w + 12,
+        s.term_h + 12,
+        0x05070C,
+    );
+
+    // Bottom taskbar.
+    let bar_h = 16 * s.scale;
+    let bar_y = s.height - bar_h;
+    s.fill_rect(0, bar_y, s.width, bar_h, 0x0A0F1E);
+    s.fill_rect(0, bar_y, s.width, 2, 0x1E3A5F);
+    let by = bar_y + (bar_h - 7 * s.scale) / 2;
+    s.draw_text(12 * s.scale, by, "MuseOS", COL_CYAN, s.scale);
+    // Resolution on the right side of the taskbar.
+    let mut b1 = [0u8; 16];
+    let mut b2 = [0u8; 16];
+    let mut label = [0u8; 32];
+    let mut n = 0usize;
+    for part in [
+        fmt_u32(&mut b1, s.width).as_bytes(),
+        b"x".as_slice(),
+        fmt_u32(&mut b2, s.height).as_bytes(),
+        b" GOP".as_slice(),
+    ] {
+        label[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    let label = unsafe { core::str::from_utf8_unchecked(&label[..n]) };
+    let lx = s.width.saturating_sub(Screen::text_width(label, s.scale) + 12 * s.scale);
+    s.draw_text(lx, by, label, COL_WHITE, s.scale);
+
+    redraw_terminal(s);
+    draw_mouse_cursor(s);
+}
+
+/// Static mouse-cursor arrow (white with dark outline), bottom-right area.
+fn draw_mouse_cursor(s: &Screen) {
+    // 12x18 arrow bitmap, '#' = fill, 'o' = outline.
+    const CURSOR: [&str; 18] = [
+        "o...........",
+        "oo..........",
+        "o#o.........",
+        "o##o........",
+        "o###o.......",
+        "o####o......",
+        "o#####o.....",
+        "o######o....",
+        "o#######o...",
+        "o########o..",
+        "o#####oooo..",
+        "o##o##o.....",
+        "o#o.o##o....",
+        "oo..o##o....",
+        "o....o##o...",
+        ".....o##o...",
+        "......oo....",
+        "............",
+    ];
+    let scale = s.scale;
+    // Straddling the window's bottom-right corner so terminal redraws
+    // (which only repaint the terminal inset) never erase it.
+    let ox = s.win_x + s.win_w - 8 * scale;
+    let oy = s.win_y + s.win_h - 10 * scale;
+    for (ry, row) in CURSOR.iter().enumerate() {
+        for (rx, ch) in row.bytes().enumerate() {
+            let color = match ch {
+                b'#' => 0xFFFFFF,
+                b'o' => 0x111111,
+                _ => continue,
+            };
+            s.fill_rect(
+                ox + rx as u32 * scale,
+                oy + ry as u32 * scale,
+                scale,
+                scale,
+                color,
+            );
+        }
+    }
+}
+
+fn redraw_terminal(s: &Screen) {
+    s.fill_rect(s.term_x, s.term_y, s.term_w, s.term_h, COL_TERM_BG);
+    let term = unsafe { &*ptr::addr_of!(TERM) };
+    for y in 0..term.rows {
+        for x in 0..term.cols {
+            let b = term.grid[y][x];
+            if b != b' ' {
+                s.draw_char(
+                    s.term_x + x as u32 * s.char_w(),
+                    s.term_y + y as u32 * s.char_h(),
+                    b,
+                    term.colors[y][x],
+                    s.scale,
+                );
+            }
+        }
+    }
+    // Block cursor under the current cell.
+    let cx = s.term_x + term.cx as u32 * s.char_w();
+    let cy = s.term_y + term.cy as u32 * s.char_h() + 8 * s.scale;
+    s.fill_rect(cx, cy, 5 * s.scale, s.scale, COL_GREEN);
+}
+
+// ---------------------------------------------------------------------------
+// GOP initialisation
+// ---------------------------------------------------------------------------
+
+fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
+    unsafe {
+        let bs = (*st).boot_services;
+        if bs.is_null() {
+            return None;
+        }
+        let mut iface: *mut c_void = ptr::null_mut();
+        let status = ((*bs).locate_protocol)(&GOP_GUID, ptr::null_mut(), &mut iface);
+        if status != EFI_SUCCESS || iface.is_null() {
+            return None;
+        }
+        let gop = iface as *mut GraphicsOutput;
+        let mode = (*gop).mode;
+        if mode.is_null() || (*mode).info.is_null() {
+            return None;
+        }
+        let max_mode = (*mode).max_mode;
+        let current = (*mode).mode;
+
+        // Pick the largest mode that fits in 1920x1080 (preferring area),
+        // skipping blt-only modes we cannot draw into directly.
+        let mut best: Option<(u32, u32, u32)> = None; // (mode, w, h)
+        for m in 0..=max_mode {
+            let mut size: usize = 0;
+            let mut info: *mut GopModeInfo = ptr::null_mut();
+            let st_q = ((*gop).query_mode)(gop, m, &mut size, &mut info);
+            if st_q != EFI_SUCCESS || info.is_null() {
+                continue;
+            }
+            let inf = *info;
+            if inf.pixel_format == 3 {
+                continue; // PixelBltOnly: no linear framebuffer
+            }
+            let (w, h) = (inf.horizontal_resolution, inf.vertical_resolution);
+            if w == 0 || h == 0 || w > 1920 || h > 1080 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, bw, bh)) => (w as u64 * h as u64) > (bw as u64 * bh as u64),
+            };
+            if better {
+                best = Some((m, w, h));
+            }
+        }
+
+        if let Some((m, _, _)) = best {
+            if m != current {
+                // If SetMode fails we simply keep the firmware's mode.
+                let _ = ((*gop).set_mode)(gop, m);
+            }
+        }
+
+        // Re-read the (possibly new) current mode.
+        let mode = (*gop).mode;
+        if mode.is_null() || (*mode).info.is_null() {
+            return None;
+        }
+        let info = *(*mode).info;
+        if info.pixel_format == 3 || (*mode).frame_buffer_base == 0 {
+            return None;
+        }
+        let (w, h) = (info.horizontal_resolution, info.vertical_resolution);
+        if w < 320 || h < 240 {
+            return None;
+        }
+
+        let scale = if w >= 1600 { 3 } else { 2 };
+        let win_x = w / 12;
+        let win_y = h / 12;
+        let win_w = w - 2 * win_x;
+        let win_h = h - win_y - 16 * scale - h / 16; // leave room for taskbar
+        let title_h = 18 * scale;
+        let term_x = win_x + 14 * scale;
+        let term_y = win_y + title_h + 10 * scale;
+        let term_w = win_w - 28 * scale;
+        let term_h = win_h - title_h - 20 * scale;
+        let cols = core::cmp::min(term_w / (6 * scale), MAX_COLS as u32);
+        let rows = core::cmp::min(term_h / (9 * scale), MAX_ROWS as u32);
+
+        Some(Screen {
+            fb: (*mode).frame_buffer_base as *mut u32,
+            width: w,
+            height: h,
+            stride: if info.pixels_per_scan_line >= w {
+                info.pixels_per_scan_line
+            } else {
+                w
+            },
+            pixel_format: info.pixel_format,
+            masks: info.pixel_information,
+            scale,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
+            term_x,
+            term_y,
+            term_w,
+            term_h,
+            cols,
+            rows,
+            fb_size: (*mode).frame_buffer_size,
+            mode_number: (*mode).mode,
+            max_mode,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel console output: graphics terminal, serial fallback if no GOP.
+// (Firmware text console is gone after ExitBootServices.)
+// ---------------------------------------------------------------------------
+
+fn set_color(rgb: u32) {
+    if gfx().is_some() {
+        unsafe {
+            (*ptr::addr_of_mut!(TERM)).cur_color = rgb;
+        }
+    }
+}
+
+fn print(s: &str) {
+    if let Some(scr) = gfx() {
+        unsafe {
+            let term = &mut *ptr::addr_of_mut!(TERM);
+            for b in s.bytes() {
+                term.put_byte(b);
+            }
+        }
+        redraw_terminal(&scr);
+    } else {
+        kernel::serial_write_str(s);
+    }
+}
+
+fn print_u64(v: u64) {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    let mut v = v;
+    if v == 0 {
+        print("0");
+        return;
+    }
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    print(unsafe { core::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+fn print_u32(v: u32) {
+    print_u64(v as u64);
+}
+
+fn print_pad2(v: u32) {
+    if v < 10 {
+        print("0");
+    }
+    print_u32(v);
+}
+
+fn clear_screen() {
+    if let Some(scr) = gfx() {
+        unsafe {
+            (*ptr::addr_of_mut!(TERM)).clear();
+        }
+        draw_scene(&scr);
+        draw_taskbar_uptime(&scr);
+    }
+}
+
+/// Live uptime in the taskbar, updated once per second by the shell loop.
+fn draw_taskbar_uptime(s: &Screen) {
+    let bar_h = 16 * s.scale;
+    let bar_y = s.height - bar_h;
+    let by = bar_y + (bar_h - 7 * s.scale) / 2;
+    // Erase the uptime area (left of the resolution label).
+    let x = 90 * s.scale;
+    s.fill_rect(x, bar_y + 2, 60 * s.scale, bar_h - 2, 0x0A0F1E);
+    let secs = kernel::uptime_secs();
+    let mut buf = [0u8; 40];
+    let mut n = 0usize;
+    let push = |bytes: &[u8], buf: &mut [u8; 40], n: &mut usize| {
+        buf[*n..*n + bytes.len()].copy_from_slice(bytes);
+        *n += bytes.len();
+    };
+    push(b"up ", &mut buf, &mut n);
+    let mut num = [0u8; 16];
+    push(fmt_u32(&mut num, (secs / 3600) as u32).as_bytes(), &mut buf, &mut n);
+    push(b":", &mut buf, &mut n);
+    let m = (secs / 60) % 60;
+    if m < 10 {
+        push(b"0", &mut buf, &mut n);
+    }
+    push(fmt_u32(&mut num, m as u32).as_bytes(), &mut buf, &mut n);
+    push(b":", &mut buf, &mut n);
+    let sec = secs % 60;
+    if sec < 10 {
+        push(b"0", &mut buf, &mut n);
+    }
+    push(fmt_u32(&mut num, sec as u32).as_bytes(), &mut buf, &mut n);
+    let label = unsafe { core::str::from_utf8_unchecked(&buf[..n]) };
+    s.draw_text(x, by, label, COL_GREEN, s.scale);
+}
+
+/// Fatal-exception screen, drawn straight into the framebuffer from the
+/// interrupt handler (bypasses the terminal grid on purpose).
+pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u64) {
+    if let Some(s) = gfx() {
+        s.fill_rect(0, 0, s.width, s.height, 0x2A0A0A);
+        let scale = s.scale;
+        let x = 40 * scale;
+        let mut y = 40 * scale;
+        let line = |s: &Screen, y: u32, text: &str, color: u32| {
+            s.draw_text(x, y, text, color, scale);
+        };
+        line(&s, y, "MuseOS kernel panic: fatal CPU exception", 0xFF5252);
+        y += 14 * scale;
+        line(&s, y, name, COL_WHITE);
+        y += 14 * scale;
+        let mut buf = [0u8; 96];
+        let mut n = 0usize;
+        let mut push = |bytes: &[u8]| {
+            buf[n..n + bytes.len()].copy_from_slice(bytes);
+            n += bytes.len();
+        };
+        let hex = |v: u64, out: &mut [u8; 18]| -> usize {
+            out[0] = b'0';
+            out[1] = b'x';
+            for i in 0..16 {
+                let d = ((v >> (60 - i * 4)) & 0xF) as u8;
+                out[2 + i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            }
+            18
+        };
+        let mut h = [0u8; 18];
+        push(b"vector=");
+        let mut num = [0u8; 16];
+        push(fmt_u32(&mut num, vector as u32).as_bytes());
+        push(b" error=");
+        let l = hex(error, &mut h);
+        push(&h[..l]);
+        push(b" rip=");
+        let l = hex(rip, &mut h);
+        push(&h[..l]);
+        push(b" cr2=");
+        let l = hex(cr2, &mut h);
+        push(&h[..l]);
+        let text = unsafe { core::str::from_utf8_unchecked(&buf[..n]) };
+        // Copy out: draw_text borrows buf while closure captured it.
+        let mut owned = [0u8; 96];
+        owned[..n].copy_from_slice(&buf[..n]);
+        let text2 = unsafe { core::str::from_utf8_unchecked(&owned[..n]) };
+        let _ = text;
+        line(&s, y, text2, COL_YELLOW);
+        y += 14 * scale;
+        line(&s, y, "System halted. See serial log for register dump.", COL_WHITE);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell (input: PS/2 IRQ ring buffer only)
+// ---------------------------------------------------------------------------
+
+fn banner() {
+    set_color(COL_CYAN);
+    print("MuseOS 0.3.0 - a real Rust kernel (post-ExitBootServices)\n");
+    set_color(COL_WHITE);
+    print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
+    if let Some(s) = gfx() {
+        print("Graphics: GOP framebuffer ");
+        print_u32(s.width);
+        print("x");
+        print_u32(s.height);
+        print(" ");
+        print(match s.pixel_format {
+            0 => "RGBX",
+            1 => "BGRX",
+            2 => "bitmask",
+            _ => "unknown",
+        });
+        print(", stride ");
+        print_u32(s.stride);
+        print(" px\n");
+    }
+    let info = kernel::boot_info();
+    print("RAM: ");
+    print_u64(info.total_usable_bytes / (1024 * 1024));
+    print(" MiB usable, ");
+    print_u64(kernel::free_frames() as u64 * 4 / 1024);
+    print(" MiB free frames. Type 'help'.\n\n");
+}
+
+fn print_help() {
+    print("Commands:\n");
+    print("  help            show this help\n");
+    print("  about           about MuseOS\n");
+    print("  version         print version\n");
+    print("  info            graphics / kernel information\n");
+    print("  mem             memory map + frame allocator stats\n");
+    print("  heap            heap stats + alloc demo (Vec/Box/String)\n");
+    print("  uptime          ticks + uptime from PIT timer IRQ\n");
+    print("  int3            trigger breakpoint exception (handler recovers)\n");
+    print("  gfx             redraw the graphics desktop\n");
+    print("  time            CMOS RTC clock (UTC)\n");
+    print("  echo <text>     print text back\n");
+    print("  clear           clear the screen\n");
+    print("  reboot          reboot (PS/2 controller reset)\n");
+    print("  shutdown        power off (ACPI/QEMU port, alias: halt)\n");
+}
+
+fn print_info() {
+    match gfx() {
+        Some(s) => {
+            print("Display : GOP framebuffer (direct pixel access)\n");
+            print("Mode    : ");
+            print_u32(s.mode_number);
+            print(" of ");
+            print_u32(s.max_mode);
+            print("\nResolution: ");
+            print_u32(s.width);
+            print(" x ");
+            print_u32(s.height);
+            print("\nStride  : ");
+            print_u32(s.stride);
+            print(" pixels/scanline\nFormat  : ");
+            print(match s.pixel_format {
+                0 => "PixelRedGreenBlueReserved8BitPerColor (RGBX)",
+                1 => "PixelBlueGreenRedReserved8BitPerColor (BGRX)",
+                2 => "PixelBitMask",
+                _ => "unknown",
+            });
+            print("\nFB size : ");
+            print_u32((s.fb_size / 1024) as u32);
+            print(" KiB\nTerminal: ");
+            print_u32(s.cols);
+            print(" x ");
+            print_u32(s.rows);
+            print(" chars, 5x7 bitmap font, scale ");
+            print_u32(s.scale);
+            print("\n");
+        }
+        None => print("Display : none (GOP unavailable), serial console\n"),
+    }
+    print("Kernel  : Rust no_std, zero external crates, ExitBootServices done\n");
+    print("CPU     : own GDT+TSS(IST1), IDT exceptions, PIC 32/40, PIT 100Hz\n");
+    print("Input   : PS/2 keyboard IRQ1 scancodes (no firmware console)\n");
+    let info = kernel::boot_info();
+    print("ACPI    : RSDP at ");
+    if info.rsdp == 0 {
+        print("not found\n");
+    } else {
+        print("0x");
+        // hex print
+        let mut started = false;
+        for i in (0..16).rev() {
+            let d = ((info.rsdp >> (i * 4)) & 0xF) as u8;
+            if d != 0 || started || i == 0 {
+                started = true;
+                let ch = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
+                print(unsafe { core::str::from_utf8_unchecked(&ch) });
+            }
+        }
+        print("\n");
+    }
+}
+
+fn print_mem() {
+    let info = kernel::boot_info();
+    print("UEFI memory map: ");
+    print_u32(info.region_count as u32);
+    print(" regions\n");
+    print("Total RAM   : ");
+    print_u64(info.total_bytes / (1024 * 1024));
+    print(" MiB\nUsable RAM  : ");
+    print_u64(info.total_usable_bytes / (1024 * 1024));
+    print(" MiB (EfiConventionalMemory)\n");
+    print("Frames      : ");
+    print_u64(kernel::free_frames() as u64);
+    print(" free / ");
+    print_u64(kernel::total_frames() as u64);
+    print(" usable (4 KiB each)\n");
+    print("Free memory : ");
+    print_u64(kernel::free_frames() as u64 * 4 / 1024);
+    print(" MiB\n");
+    // Largest usable regions.
+    print("Largest usable regions:\n");
+    let mut shown = 0;
+    let mut last_size = u64::MAX;
+    while shown < 5 {
+        let mut best: Option<&kernel::MemRegion> = None;
+        for r in &info.regions[..info.region_count] {
+            if r.ty == kernel::MEM_CONVENTIONAL && r.pages >= 256 && r.pages < last_size {
+                if best.map_or(true, |b| r.pages > b.pages) {
+                    best = Some(r);
+                }
+            }
+        }
+        match best {
+            Some(r) => {
+                print("  phys 0x");
+                let mut started = false;
+                for i in (0..16).rev() {
+                    let d = ((r.phys >> (i * 4)) & 0xF) as u8;
+                    if d != 0 || started || i == 0 {
+                        started = true;
+                        let ch = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
+                        print(unsafe { core::str::from_utf8_unchecked(&ch) });
+                    }
+                }
+                print("  ");
+                print_u64(r.pages * 4 / 1024);
+                print(" MiB\n");
+                last_size = r.pages;
+                shown += 1;
+            }
+            None => break,
+        }
+    }
+}
+
+fn print_heap() {
+    let (used_before, total) = kernel::heap_stats();
+    print("Heap: ");
+    print_u64(used_before as u64);
+    print(" B used / ");
+    print_u64(total as u64 / 1024);
+    print(" KiB total (free-list allocator)\n");
+    // alloc demo: Vec + Box + String on the kernel heap.
+    let mut v: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for i in 1..=1000u64 {
+        v.push(i);
+    }
+    let sum: u64 = v.iter().sum();
+    let boxed = alloc::boxed::Box::new(0xC0FFEEu64);
+    let mut s = alloc::string::String::from("alloc works: Vec(1000) sum=");
+    // Append sum without format! machinery surprises (format works too).
+    let mut num = [0u8; 24];
+    let mut i = num.len();
+    let mut x = sum;
+    while x > 0 {
+        i -= 1;
+        num[i] = b'0' + (x % 10) as u8;
+        x /= 10;
+    }
+    s.push_str(unsafe { core::str::from_utf8_unchecked(&num[i..]) });
+    print(&s);
+    print("\nBox value: 12648430 (0xC0FFEE)\n");
+    let _ = *boxed;
+    let (used_during, _) = kernel::heap_stats();
+    print("Heap used during demo: ");
+    print_u64(used_during as u64);
+    print(" B\n");
+    drop(v);
+    drop(boxed);
+    drop(s);
+    let (used_after, _) = kernel::heap_stats();
+    print("Heap used after free : ");
+    print_u64(used_after as u64);
+    print(" B\n");
+}
+
+fn run_command(line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let (cmd, arg) = match line.find(' ') {
+        Some(i) => (&line[..i], line[i + 1..].trim_start()),
+        None => (line, ""),
+    };
+
+    match cmd {
+        "help" => print_help(),
+        "about" => {
+            print("MuseOS is a minimal operating system written in Rust.\n");
+            print("UEFI loads it, then it exits boot services and runs as\n");
+            print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
+            print("frame/heap allocators, GOP framebuffer desktop.\n");
+        }
+        "version" => print("MuseOS 0.3.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "info" | "sysinfo" => print_info(),
+        "mem" => print_mem(),
+        "heap" => print_heap(),
+        "uptime" => {
+            let t = kernel::ticks();
+            print("ticks: ");
+            print_u64(t);
+            print(" @100Hz, uptime ");
+            print_u64(t / 100);
+            print(".");
+            print_pad2((t % 100) as u32);
+            print(" s\n");
+        }
+        "int3" => {
+            print("Triggering int3 breakpoint...\n");
+            unsafe { core::arch::asm!("int3", options(nomem, nostack)) };
+            if kernel::take_breakpoint_hit() {
+                set_color(COL_GREEN);
+                print("Breakpoint handler ran and returned. Kernel alive.\n");
+                set_color(COL_WHITE);
+            } else {
+                print("Breakpoint returned (flag not set?).\n");
+            }
+        }
+        "gfx" => match gfx() {
+            Some(s) => {
+                draw_scene(&s);
+                draw_taskbar_uptime(&s);
+                print("Desktop redrawn by kernel into GOP framebuffer.\n");
+            }
+            None => print("GOP graphics unavailable.\n"),
+        },
+        "echo" => {
+            print(arg);
+            print("\n");
+        }
+        "clear" => {
+            clear_screen();
+            banner();
+        }
+        "time" => {
+            let (y, mo, d, h, mi, sec) = kernel::rtc_time();
+            print_u32(y);
+            print("-");
+            print_pad2(mo);
+            print("-");
+            print_pad2(d);
+            print(" ");
+            print_pad2(h);
+            print(":");
+            print_pad2(mi);
+            print(":");
+            print_pad2(sec);
+            print(" UTC (CMOS RTC)\n");
+        }
+        "reboot" => {
+            print("Rebooting...\n");
+            kernel::reboot();
+        }
+        "shutdown" | "halt" | "poweroff" => {
+            print("Shutting down...\n");
+            kernel::shutdown();
+        }
+        _ => {
+            set_color(COL_YELLOW);
+            print("unknown command: ");
+            print(cmd);
+            print("  (try 'help')\n");
+            set_color(COL_WHITE);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loader phase: GOP + RSDP + memory map, then ExitBootServices
+// ---------------------------------------------------------------------------
+
+static mut MEMMAP_BUF: [u8; 65536] = [0; 65536];
+
+fn find_rsdp(st: *mut SystemTable) -> u64 {
+    unsafe {
+        let n = (*st).number_of_table_entries;
+        let tables = (*st).configuration_table;
+        let mut fallback = 0u64;
+        for i in 0..n {
+            let t = &*tables.add(i);
+            if t.guid == ACPI20_GUID {
+                return t.table as u64;
+            }
+            if t.guid == ACPI10_GUID {
+                fallback = t.table as u64;
+            }
+        }
+        fallback
+    }
+}
+
+/// Fetch memory map and exit boot services, retrying with a fresh map
+/// key as the spec requires. Interrupts are off from here on; nothing
+/// may allocate or call boot services between GetMemoryMap and exit.
+fn exit_boot_services(
+    image_handle: *mut c_void,
+    st: *mut SystemTable,
+) -> kernel::BootInfo {
+    let bs = unsafe { (*st).boot_services };
+    // Disable the firmware watchdog so it cannot reset us later.
+    unsafe {
+        let _ = ((*bs).set_watchdog_timer)(0, 0, 0, ptr::null());
+    }
+    kernel::cli();
+    loop {
+        let mut size: usize = 65536;
+        let mut map_key: usize = 0;
+        let mut desc_size: usize = 0;
+        let mut desc_version: u32 = 0;
+        let status = unsafe {
+            ((*bs).get_memory_map)(
+                &mut size,
+                ptr::addr_of_mut!(MEMMAP_BUF) as *mut u8,
+                &mut map_key,
+                &mut desc_size,
+                &mut desc_version,
+            )
+        };
+        if status != EFI_SUCCESS || desc_size == 0 {
+            // Cannot proceed safely; log and halt.
+            kernel::serial_write_str("[loader] GetMemoryMap failed, halting\n");
+            loop {
+                kernel::hlt();
+            }
+        }
+        let status = unsafe { ((*bs).exit_boot_services)(image_handle, map_key) };
+        if status == EFI_SUCCESS {
+            // Parse the map we just exited with.
+            let mut info = kernel::BootInfo {
+                regions: [kernel::MemRegion { ty: 0, phys: 0, pages: 0 };
+                    kernel::MAX_REGIONS],
+                region_count: 0,
+                total_usable_bytes: 0,
+                total_bytes: 0,
+                rsdp: 0, // filled by caller before exit via global below
+            };
+            let count = size / desc_size;
+            for i in 0..count {
+                let base = unsafe {
+                    (ptr::addr_of!(MEMMAP_BUF) as *const u8).add(i * desc_size)
+                };
+                let ty = unsafe { ptr::read_unaligned(base as *const u32) };
+                let phys = unsafe { ptr::read_unaligned(base.add(8) as *const u64) };
+                let pages = unsafe { ptr::read_unaligned(base.add(24) as *const u64) };
+                // Count only RAM-like types (exclude reserved/MMIO holes,
+                // incl. the huge PCI64 MMIO window OVMF reports).
+                if (1..=10).contains(&ty) || ty == 14 {
+                    info.total_bytes += pages * 4096;
+                }
+                if ty == kernel::MEM_CONVENTIONAL {
+                    info.total_usable_bytes += pages * 4096;
+                }
+                if info.region_count < kernel::MAX_REGIONS {
+                    info.regions[info.region_count] = kernel::MemRegion { ty, phys, pages };
+                    info.region_count += 1;
+                }
+            }
+            return info;
+        }
+        // Map key stale: loop and fetch a fresh map. (No boot-service
+        // calls other than GetMemoryMap happen in between.)
+    }
+}
+
+static mut SAVED_RSDP: u64 = 0;
+
+#[no_mangle]
+pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
+    kernel::serial_init();
+    klog!("[loader] MuseOS 0.3.0 loader starting (UEFI phase)");
+
+    // GOP first (mode set must happen before ExitBootServices).
+    let screen = init_graphics(st);
+    match screen {
+        Some(scr) => {
+            klog!(
+                "[loader] GOP framebuffer {}x{} format={} stride={}",
+                scr.width, scr.height, scr.pixel_format, scr.stride
+            );
+            unsafe {
+                let term = &mut *ptr::addr_of_mut!(TERM);
+                term.cols = scr.cols as usize;
+                term.rows = scr.rows as usize;
+                *ptr::addr_of_mut!(GFX) = Some(scr);
+            }
+        }
+        None => klog!("[loader] WARNING: GOP unavailable, serial-only shell"),
+    }
+
+    let rsdp = find_rsdp(st);
+    unsafe {
+        *ptr::addr_of_mut!(SAVED_RSDP) = rsdp;
+    }
+    klog!("[loader] ACPI RSDP at {:#x}", rsdp);
+    klog!("[loader] calling ExitBootServices...");
+
+    let mut info = exit_boot_services(image_handle, st);
+    info.rsdp = unsafe { *ptr::addr_of!(SAVED_RSDP) };
+
+    // ---- Kernel phase: no firmware boot services beyond this point ----
+    klog!("[kernel] ExitBootServices ok - firmware boot services gone");
+    kernel::init(info);
+
+    if let Some(scr) = gfx() {
+        draw_scene(&scr);
+        draw_taskbar_uptime(&scr);
+    }
+    banner();
+    klog!("[kernel] shell ready (PS/2 keyboard input)");
+
+    let mut line = [0u8; 128];
+    let mut len: usize;
+    let mut last_uptime_sec = kernel::uptime_secs();
+
+    loop {
+        set_color(COL_GREEN);
+        print("museos> ");
+        set_color(COL_WHITE);
+        len = 0;
+
+        loop {
+            match kernel::read_key() {
+                Some(b'\n') | Some(b'\r') => {
+                    print("\n");
+                    break;
+                }
+                Some(0x08) => {
+                    if len > 0 {
+                        len -= 1;
+                        print("\u{8}");
+                    }
+                }
+                Some(b) if (0x20..=0x7E).contains(&b) => {
+                    if len < line.len() {
+                        line[len] = b;
+                        len += 1;
+                        let ch = [b];
+                        print(unsafe { core::str::from_utf8_unchecked(&ch) });
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    // Idle until next interrupt (timer tick or key).
+                    kernel::hlt();
+                    let now = kernel::uptime_secs();
+                    if now != last_uptime_sec {
+                        last_uptime_sec = now;
+                        if let Some(scr) = gfx() {
+                            draw_taskbar_uptime(&scr);
+                        }
+                    }
+                }
+            }
+        }
+
+        let cmd_line = unsafe { core::str::from_utf8_unchecked(&line[..len]) };
+        klog!("[shell] command: {}", cmd_line.trim());
+        run_command(cmd_line);
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    kernel::cli();
+    klog!("[kernel] PANIC: {}", info.message());
+    if let Some(loc) = info.location() {
+        klog!("[kernel] at {}:{}:{}", loc.file(), loc.line(), loc.column());
+    }
+    fatal_screen(0xFF, "rust panic", 0, 0, 0);
+    loop {
+        kernel::hlt();
+    }
+}

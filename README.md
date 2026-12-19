@@ -1,0 +1,65 @@
+# MuseOS 0.3.0 — Rust로 만든 진짜 커널
+
+UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
+메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
+자체 커널로 기계를 인수합니다. 외부 크레이트는 하나도 쓰지 않습니다.
+
+![MuseOS 부팅 화면](boot-screenshot-kernel.png)
+
+## 부팅 흐름
+
+1. **로더 단계 (UEFI)**: COM1 시리얼 초기화 → GOP(그래픽 출력 프로토콜)
+   탐색·모드 설정(최대 1920×1080) → ACPI RSDP 위치 확인 →
+   GetMemoryMap + ExitBootServices (맵 키 재시도 루프 포함)
+2. **커널 단계**: 자체 GDT+TSS(더블 폴트용 IST 스택), IDT(예외 + IRQ),
+   8259 PIC 리맵(벡터 32/40), PIT 100Hz 타이머(IRQ0),
+   PS/2 키보드(IRQ1, 스캔코드 셋 1), 물리 프레임 할당자,
+   힙 할당자(`alloc`의 Vec/String/Box 동작), 시리얼 커널 로그
+3. **셸**: GOP 프레임버퍼에 직접 그린 데스크톱 창 안에서 동작.
+   입력은 펌웨어 콘솔이 아니라 PS/2 인터럽트 링 버퍼에서만 옵니다.
+   작업 표시줄 업타임은 타이머 틱으로 매초 갱신됩니다.
+
+## 명령어
+
+`help` `about` `version` `info` `mem`(메모리 맵·프레임 통계)
+`heap`(힙 통계 + alloc 데모) `uptime`(PIT 틱) `int3`(브레이크포인트
+예외 핸들러 복구 테스트) `gfx` `time`(CMOS RTC) `echo` `clear`
+`reboot`(PS/2 컨트롤러 리셋) `shutdown`(ACPI/QEMU 전원 포트)
+
+치명적 CPU 예외(#PF/#GP/#DF 등)는 레지스터 덤프를 시리얼과 화면에
+찍고 멈춥니다. 패닉도 마찬가지입니다.
+
+## 빌드 / 실행
+
+```bash
+cd ~/workspace/rust-os
+./build.sh   # cargo build --release (x86_64-unknown-uefi) + ESP 이미지 생성
+./run.sh     # QEMU + OVMF로 부팅
+```
+
+시리얼 커널 로그를 보려면 QEMU에 `-serial stdio`를 추가하세요.
+로더부터 커널 초기화, 셸 명령, 예외까지 전부 찍힙니다.
+
+실제 PC에서는 FAT32 USB에 `EFI/BOOT/BOOTX64.EFI`로 복사하면 부팅
+메뉴에서 선택해 실행할 수 있습니다 (Secure Boot는 꺼야 할 수 있음).
+PS/2 키보드가 없는 최신 노트북에서는 입력이 안 될 수 있습니다.
+
+## 소스 구조
+
+- `src/main.rs` — 로더, GOP 데스크톱/터미널 렌더링, 셸
+- `src/kernel.rs` — GDT/IDT/인터럽트 스텁(global_asm), PIC/PIT,
+  PS/2 키보드, 시리얼, 프레임·힙 할당자, RTC, 전원 제어
+- `src/font.rs` — 직접 그린 5×7 비트맵 폰트
+
+## 한계 (아직 없는 것)
+
+- 펌웨어가 깔아둔 identity 페이징을 그대로 사용 (자체 페이지 테이블 없음)
+- APIC 대신 레거시 PIC, 스케줄러/프로세스/유저 모드 없음
+- 파일시스템 드라이버, 마우스 입력, 네트워크 없음
+- 프레임 할당자는 4GiB까지의 물리 메모리만 관리
+
+## 다음 단계 로드맵
+
+자체 페이지 테이블 + 커널 고위 주소 매핑 → APIC 타이머 →
+협조적/선점형 스케줄러와 커널 태스크 → PS/2 마우스 →
+ATA/NVMe 드라이버와 FAT 읽기 → 유저 모드와 시스템 콜
