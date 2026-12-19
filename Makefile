@@ -1,0 +1,155 @@
+# MuseOS Makefile — macOS (GNU make 3.81) / Linux 공용
+#
+#   make          커널 빌드 + ESP 이미지 생성 (기본)
+#   make build    BOOTX64.EFI만 빌드
+#   make img      muse-os.img (FAT16 ESP) 생성
+#   make run      QEMU + UEFI 펌웨어(OVMF/edk2)로 부팅
+#   make clean    빌드 산출물 삭제
+#   make help     도움말
+#
+# 환경변수 오버라이드:
+#   OVMF_CODE / OVMF_VARS   UEFI 펌웨어 경로 직접 지정
+#   ACCEL                   QEMU 가속 (kvm / hvf / tcg, 기본 자동 감지)
+#   MEM                     게스트 메모리 (기본 256M)
+#   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
+
+TARGET  := x86_64-unknown-uefi
+EFI_SRC := target/$(TARGET)/release/muse-os.efi
+EFI     := BOOTX64.EFI
+IMG     := muse-os.img
+VARS    := .ovmf-vars.fd
+MEM     ?= 256M
+PYTHON  ?= python3
+
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+# rustup으로 설치한 cargo가 PATH에 없을 수 있다 (특히 macOS 새 셸)
+export PATH := $(HOME)/.cargo/bin:$(PATH)
+
+.PHONY: all build img run clean help check-rust check-python
+
+all: img
+
+build: $(EFI)
+
+img: $(IMG)
+
+$(EFI): src/main.rs src/kernel.rs src/font.rs Cargo.toml .cargo/config.toml | check-rust
+	cargo build --release
+	cp $(EFI_SRC) $(EFI)
+	@echo "OK: $(EFI)"
+
+$(IMG): $(EFI) tools/mkesp.py | check-python
+	$(PYTHON) tools/mkesp.py $(EFI) $(IMG)
+
+check-rust:
+	@command -v cargo >/dev/null 2>&1 || { \
+		echo "오류: cargo를 찾을 수 없습니다. Rust를 설치하세요:" >&2; \
+		echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2; \
+		exit 1; }
+	@if command -v rustup >/dev/null 2>&1; then \
+		rustup target list --installed | grep -qx "$(TARGET)" || { \
+			echo "오류: Rust 타깃 $(TARGET)이 없습니다. 설치하세요:" >&2; \
+			echo "  rustup target add $(TARGET)" >&2; \
+			exit 1; }; \
+	fi
+
+check-python:
+	@command -v $(PYTHON) >/dev/null 2>&1 || { \
+		echo "오류: $(PYTHON)을 찾을 수 없습니다 (ESP 이미지 생성에 필요)." >&2; \
+		echo "  macOS: brew install python3   Linux: sudo apt install python3" >&2; \
+		exit 1; }
+
+run: $(IMG)
+	@command -v qemu-system-x86_64 >/dev/null 2>&1 || { \
+		echo "오류: qemu-system-x86_64를 찾을 수 없습니다." >&2; \
+		echo "  macOS: brew install qemu" >&2; \
+		echo "  Linux: sudo apt install qemu-system-x86 ovmf" >&2; \
+		exit 1; }
+	@set -e; \
+	code="$(OVMF_CODE)"; vars="$(OVMF_VARS)"; \
+	brew_prefix=""; \
+	if command -v brew >/dev/null 2>&1; then brew_prefix=$$(brew --prefix); fi; \
+	if [ -z "$$code" ]; then \
+		for p in \
+			/usr/share/OVMF/OVMF_CODE_4M.fd \
+			/usr/share/OVMF/OVMF_CODE.fd \
+			/usr/share/edk2-ovmf/x64/OVMF_CODE.fd \
+			/usr/share/edk2/ovmf/OVMF_CODE.fd \
+			/usr/share/qemu-kvm/OVMF_CODE.fd \
+			/usr/share/qemu/OVMF.fd \
+			$$brew_prefix/share/qemu/edk2-x86_64-code.fd \
+			/opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+			/usr/local/share/qemu/edk2-x86_64-code.fd; do \
+			if [ -f "$$p" ]; then code="$$p"; break; fi; \
+		done; \
+	fi; \
+	if [ -z "$$code" ] || [ ! -f "$$code" ]; then \
+		echo "오류: UEFI 펌웨어(OVMF/edk2)를 찾을 수 없습니다." >&2; \
+		echo "  macOS: brew install qemu   (edk2 펌웨어가 함께 설치됩니다)" >&2; \
+		echo "  Linux: sudo apt install ovmf" >&2; \
+		echo "  또는 OVMF_CODE=/path/to/OVMF_CODE.fd make run" >&2; \
+		exit 1; \
+	fi; \
+	if [ -z "$$vars" ]; then \
+		guess=$$(echo "$$code" | sed 's/CODE/VARS/'); \
+		if [ "$$guess" != "$$code" ] && [ -f "$$guess" ]; then vars="$$guess"; fi; \
+	fi; \
+	if [ -z "$$vars" ]; then \
+		for p in \
+			/usr/share/OVMF/OVMF_VARS_4M.fd \
+			/usr/share/OVMF/OVMF_VARS.fd \
+			/usr/share/edk2-ovmf/x64/OVMF_VARS.fd \
+			/usr/share/edk2/ovmf/OVMF_VARS.fd \
+			/usr/share/qemu-kvm/OVMF_VARS.fd \
+			$$brew_prefix/share/qemu/edk2-i386-vars.fd \
+			/opt/homebrew/share/qemu/edk2-i386-vars.fd \
+			/usr/local/share/qemu/edk2-i386-vars.fd; do \
+			if [ -f "$$p" ]; then vars="$$p"; break; fi; \
+		done; \
+	fi; \
+	accel="$(ACCEL)"; cpu=""; \
+	if [ -z "$$accel" ]; then \
+		if [ "$(UNAME_S)" = "Linux" ] && [ "$(UNAME_M)" = "x86_64" ] && [ -w /dev/kvm ]; then \
+			accel=kvm; cpu="-cpu host"; \
+		elif [ "$(UNAME_S)" = "Darwin" ] && [ "$(UNAME_M)" = "x86_64" ]; then \
+			accel=hvf; cpu="-cpu host"; \
+		else \
+			accel=tcg; cpu="-cpu qemu64"; \
+		fi; \
+	fi; \
+	drives="-drive if=pflash,format=raw,readonly=on,file=$$code"; \
+	if [ -n "$$vars" ] && [ -f "$$vars" ]; then \
+		if [ ! -f "$(VARS)" ] || \
+		   [ "$$(wc -c < "$(VARS)")" != "$$(wc -c < "$$vars")" ]; then \
+			cp "$$vars" "$(VARS)"; \
+		fi; \
+		drives="$$drives -drive if=pflash,format=raw,file=$(VARS)"; \
+	fi; \
+	echo "QEMU: accel=$$accel firmware=$$code"; \
+	exec qemu-system-x86_64 \
+		-machine q35 -m $(MEM) -accel $$accel $$cpu \
+		$$drives \
+		-drive format=raw,file=$(IMG) \
+		-net none $(QEMU_ARGS)
+
+clean:
+	cargo clean 2>/dev/null || rm -rf target
+	rm -f $(EFI) $(IMG) $(VARS)
+
+help:
+	@echo "MuseOS — make 타깃"
+	@echo "  make          커널 빌드 + ESP 이미지 생성 (기본)"
+	@echo "  make build    BOOTX64.EFI만 빌드"
+	@echo "  make img      muse-os.img (FAT16 ESP) 생성"
+	@echo "  make run      QEMU + UEFI 펌웨어로 부팅"
+	@echo "  make clean    빌드 산출물 삭제"
+	@echo ""
+	@echo "준비물:"
+	@echo "  Rust:  rustup target add $(TARGET)"
+	@echo "  QEMU:  macOS 'brew install qemu' / Linux 'sudo apt install qemu-system-x86 ovmf'"
+	@echo "  Python 3 (ESP 이미지 생성, 표준 라이브러리만 사용)"
+	@echo ""
+	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, QEMU_ARGS"
+	@echo "  예) make run QEMU_ARGS=\"-serial stdio\"   # 시리얼 커널 로그"

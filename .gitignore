@@ -1,3 +1,4 @@
 /target
 *.img
 BOOTX64.EFI
+.ovmf-vars.fd

@@ -45,16 +45,45 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 5단계 페이징이 켜져 있거나 자신의 PE 헤더를 해석하지 못하면 경고를
 시리얼에 남기고 펌웨어 페이지 테이블을 그대로 씁니다.
 
-## 빌드 / 실행
+## 빌드 / 실행 (macOS · Linux 공용)
+
+준비물:
+
+- Rust (rustup) + UEFI 타깃: `rustup target add x86_64-unknown-uefi`
+- Python 3 — ESP 이미지 생성용 (표준 라이브러리만 사용, mtools 불필요)
+- QEMU + UEFI 펌웨어
+  - macOS: `brew install qemu` (edk2 펌웨어가 함께 설치됨)
+  - Linux: `sudo apt install qemu-system-x86 ovmf`
 
 ```bash
-cd ~/workspace/rust-os
-./build.sh   # cargo build --release (x86_64-unknown-uefi) + ESP 이미지 생성
-./run.sh     # QEMU + OVMF로 부팅
+make          # 커널 빌드 + ESP 이미지(muse-os.img) 생성
+make build    # BOOTX64.EFI만 빌드
+make img      # ESP 이미지만 생성
+make run      # QEMU + UEFI 펌웨어로 부팅
+make clean    # 빌드 산출물 삭제
+make help     # 도움말
 ```
 
-시리얼 커널 로그를 보려면 QEMU에 `-serial stdio`를 추가하세요.
+`./build.sh`와 `./run.sh`도 그대로 쓸 수 있습니다 (내부적으로 make 호출).
+
+시리얼 커널 로그를 보려면:
+
+```bash
+make run QEMU_ARGS="-serial stdio"
+```
+
 로더부터 커널 초기화, 셸 명령, 예외까지 전부 찍힙니다.
+펌웨어 경로를 직접 지정하려면 `OVMF_CODE=... OVMF_VARS=... make run`,
+가속 방식은 `ACCEL=kvm|hvf|tcg`로 강제할 수 있습니다 (기본 자동 감지:
+Linux는 kvm, Intel Mac은 hvf).
+
+**Apple Silicon Mac 주의**: 커널이 x86_64라 QEMU가 소프트웨어 에뮬레이션
+(tcg)으로 돌립니다. 빌드는 네이티브 속도로 되지만 부팅·실행은 느립니다.
+
+> macOS 경로는 Homebrew QEMU의 표준 펌웨어 위치
+> (`$(brew --prefix)/share/qemu/edk2-x86_64-code.fd` 등)를 탐색하도록
+> 작성했지만, 실제 Mac에서의 테스트는 아직 못 했습니다. Linux에서는
+> 빌드부터 QEMU 부팅까지 검증했습니다.
 
 실제 PC에서는 FAT32 USB에 `EFI/BOOT/BOOTX64.EFI`로 복사하면 부팅
 메뉴에서 선택해 실행할 수 있습니다 (Secure Boot는 꺼야 할 수 있음).
@@ -66,6 +95,8 @@ PS/2 키보드가 없는 최신 노트북에서는 입력이 안 될 수 있습�
 - `src/kernel.rs` — GDT/IDT/인터럽트 스텁(global_asm), PIC/PIT,
   PS/2 키보드, 시리얼, 프레임·힙 할당자, RTC, 전원 제어
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
+- `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
+- `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 
 ## 한계 (아직 없는 것)
 
