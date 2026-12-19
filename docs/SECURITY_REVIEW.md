@@ -6,6 +6,7 @@
 
 > **조치 현황 (2026-12-19)**: 높음 3건(H-1, H-2, H-3)을 수정했습니다. 각 항목 끝의 "조치" 참고.
 > M-2 중 프레임 0 제외는 H-1(널 페이지 미매핑)에 필요해 함께 반영했습니다.
+> **후속 조치 (fix/security-stability-improvements)**: M-1(양방향 병합), M-2(1 MiB 미만 프레임 제외), M-5(재시도 상한·`desc_size >= 40`·`boot_services` 널 검사·`MAX_REGIONS` 통계 일관성·`cli` 이동), M-6(`stride*height*4 <= fb_size`·`usize` 오프셋·`PixelBitMask` 검증), L-1/L-2(인터럽트 저장/복원 락), L-3(`cld`), L-4(치명 예외 재진입 방지), L-5(스퓨리어스 IRQ7/15 ISR 확인), L-6(PS/2 `0xE0` 프리픽스 처리), L-7(RTC 이중 읽기 및 12시간 PM 비트), L-8(GOP `0..max_mode`), `Cargo.toml` `overflow-checks = true`, `rust-toolchain.toml` 추가를 반영했습니다.
 
 ## 1. 요약
 

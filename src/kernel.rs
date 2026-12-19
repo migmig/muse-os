@@ -64,6 +64,22 @@ pub fn hlt() {
     unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
 }
 
+#[inline]
+pub fn irq_save() -> u64 {
+    let rflags: u64;
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", "cli", out(reg) rflags, options(nomem));
+    }
+    rflags
+}
+
+#[inline]
+pub fn irq_restore(rflags: u64) {
+    if rflags & (1 << 9) != 0 {
+        sti();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // COM1 serial console (0x3F8) — kernel debug log
 // ---------------------------------------------------------------------------
@@ -182,11 +198,29 @@ pub const MEM_CONVENTIONAL: u32 = 7;
 // ---------------------------------------------------------------------------
 
 pub const FRAME_SIZE: u64 = 4096;
+const MIN_FREE_FRAME: u64 = (1024 * 1024) / FRAME_SIZE; // exclude < 1 MiB (IVT/EBDA/legacy)
 const MAX_FRAMES: usize = 1_048_576; // 4 GiB
 static mut FRAME_BITMAP: [u64; MAX_FRAMES / 64] = [u64::MAX; MAX_FRAMES / 64];
 static mut FRAME_MANAGED: [u64; MAX_FRAMES / 64] = [0; MAX_FRAMES / 64];
+static FRAME_LOCK: AtomicBool = AtomicBool::new(false);
 static FREE_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+fn frame_lock() -> u64 {
+    let flags = irq_save();
+    while FRAME_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    flags
+}
+
+fn frame_unlock(flags: u64) {
+    FRAME_LOCK.store(false, Ordering::Release);
+    irq_restore(flags);
+}
 
 fn frame_set_used(frame: usize, used: bool) {
     unsafe {
@@ -226,8 +260,8 @@ fn init_frame_allocator(info: &BootInfo) {
             Some(e) => e,
             None => continue,
         };
-        // Never manage frame 0 (null page).
-        let start = (r.phys.saturating_add(FRAME_SIZE - 1) / FRAME_SIZE).max(1);
+        // Never manage frames below 1 MiB (null page, IVT, EBDA, legacy areas).
+        let start = (r.phys.saturating_add(FRAME_SIZE - 1) / FRAME_SIZE).max(MIN_FREE_FRAME);
         let end = region_end / FRAME_SIZE;
         let mut f = start;
         while f < end && (f as usize) < MAX_FRAMES {
@@ -258,9 +292,10 @@ pub fn alloc_frames(n: usize) -> Option<u64> {
     if n == 0 {
         return None;
     }
-    let mut run_start = 0usize;
+    let flags = frame_lock();
+    let mut run_start = MIN_FREE_FRAME as usize;
     let mut run_len = 0usize;
-    for f in 0..MAX_FRAMES {
+    for f in (MIN_FREE_FRAME as usize)..MAX_FRAMES {
         if frame_is_used(f) {
             run_len = 0;
             run_start = f + 1;
@@ -274,10 +309,12 @@ pub fn alloc_frames(n: usize) -> Option<u64> {
                     frame_set_used(i, true);
                 }
                 FREE_FRAMES.fetch_sub(n, Ordering::SeqCst);
+                frame_unlock(flags);
                 return Some(run_start as u64 * FRAME_SIZE);
             }
         }
     }
+    frame_unlock(flags);
     None
 }
 
@@ -303,8 +340,10 @@ pub fn free_frames_at(addr: u64, n: usize) -> bool {
         Some(e) if e <= MAX_FRAMES => e,
         _ => return false,
     };
+    let flags = frame_lock();
     for i in start..end {
         if !frame_is_managed(i) || !frame_is_used(i) {
+            frame_unlock(flags);
             return false;
         }
     }
@@ -312,6 +351,7 @@ pub fn free_frames_at(addr: u64, n: usize) -> bool {
         frame_set_used(i, false);
     }
     FREE_FRAMES.fetch_add(n, Ordering::SeqCst);
+    frame_unlock(flags);
     true
 }
 
@@ -344,16 +384,19 @@ const HEADER_SIZE: usize = 32;
 const MIN_BLOCK: usize = HEADER_SIZE + 16;
 const HEAP_MAGIC: usize = 0x4D55_5345_4845_4150; // "MUSEHEAP"
 
-fn heap_lock() {
+fn heap_lock() -> u64 {
+    let flags = irq_save();
     while HEAP_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
     }
+    flags
 }
-fn heap_unlock() {
+fn heap_unlock(flags: u64) {
     HEAP_LOCK.store(false, Ordering::Release);
+    irq_restore(flags);
 }
 
 fn header_seal(addr: usize, size: usize, free: usize) -> usize {
@@ -366,12 +409,14 @@ unsafe fn header_write(addr: usize, size: usize, free: bool) {
     hdr.size = size;
     hdr.free = free as usize;
     hdr.check = header_seal(addr, size, free as usize);
+    hdr.back = 0;
 }
 
 /// Heap metadata is damaged or a bad pointer was freed: stop the kernel
 /// rather than keep allocating from a corrupted heap.
 fn heap_corrupt(what: &str, addr: usize) -> ! {
-    heap_unlock();
+    cli();
+    HEAP_LOCK.store(false, Ordering::Release);
     panic!("heap corruption: {} at {:#x}", what, addr);
 }
 
@@ -405,7 +450,7 @@ fn init_heap() -> bool {
 
 pub fn heap_stats() -> (usize, usize) {
     // (used, total) in bytes; scans (and validates) the block list.
-    heap_lock();
+    let flags = heap_lock();
     let (base, size) = unsafe {
         (
             *ptr::addr_of!(HEAP_BASE),
@@ -423,7 +468,7 @@ pub fn heap_stats() -> (usize, usize) {
             off += bsize;
         }
     }
-    heap_unlock();
+    heap_unlock(flags);
     (used, size)
 }
 
@@ -432,42 +477,56 @@ struct KernelAllocator;
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let align = layout.align().max(16);
-        let need = match layout
-            .size()
-            .checked_add(HEADER_SIZE + 15)
-            .and_then(|v| v.checked_add(align))
-        {
-            Some(v) => v & !15,
-            None => return ptr::null_mut(),
-        };
-        heap_lock();
+        let flags = heap_lock();
         let base = *ptr::addr_of!(HEAP_BASE);
         let size = *ptr::addr_of!(HEAP_SIZE);
         if base == 0 {
-            heap_unlock();
+            heap_unlock(flags);
             return ptr::null_mut();
         }
         let mut off = 0usize;
         while off < size {
             let (bsize, free) = header_check(base, size, off);
-            if free && bsize >= need {
-                // Split if the remainder can hold another block.
-                if bsize - need >= MIN_BLOCK {
-                    header_write(base + off + need, bsize - need, true);
-                    header_write(base + off, need, false);
-                } else {
-                    header_write(base + off, bsize, false);
-                }
+            if free {
                 let raw = base + off + HEADER_SIZE;
-                let aligned = (raw + align - 1) & !(align - 1);
-                // Store distance back to block start just before the pointer.
-                *((aligned - 8) as *mut usize) = aligned - (base + off);
-                heap_unlock();
-                return aligned as *mut u8;
+                let aligned = match raw.checked_add(align - 1).map(|v| v & !(align - 1)) {
+                    Some(a) => a,
+                    None => {
+                        heap_unlock(flags);
+                        return ptr::null_mut();
+                    }
+                };
+                let pad = aligned - raw;
+                let need = match layout
+                    .size()
+                    .checked_add(HEADER_SIZE + 15)
+                    .and_then(|v| v.checked_add(pad))
+                {
+                    Some(v) => v & !15,
+                    None => {
+                        heap_unlock(flags);
+                        return ptr::null_mut();
+                    }
+                };
+                if bsize >= need {
+                    // Split if the remainder can hold another block.
+                    if bsize - need >= MIN_BLOCK {
+                        header_write(base + off + need, bsize - need, true);
+                        header_write(base + off, need, false);
+                    } else {
+                        header_write(base + off, bsize, false);
+                    }
+                    let back = aligned - (base + off);
+                    // Record back-offset in header and just before the returned pointer.
+                    (*((base + off) as *mut BlockHeader)).back = back;
+                    *((aligned - 8) as *mut usize) = back;
+                    heap_unlock(flags);
+                    return aligned as *mut u8;
+                }
             }
             off += bsize;
         }
-        heap_unlock();
+        heap_unlock(flags);
         ptr::null_mut()
     }
 
@@ -476,7 +535,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
             return;
         }
         let addr = p as usize;
-        heap_lock();
+        let flags = heap_lock();
         let base = *ptr::addr_of!(HEAP_BASE);
         let size = *ptr::addr_of!(HEAP_SIZE);
         // Check the pointer itself before reading anything through it.
@@ -487,13 +546,27 @@ unsafe impl GlobalAlloc for KernelAllocator {
         if back < HEADER_SIZE || back % 16 != 0 || back > addr - base {
             heap_corrupt("bad back-offset on free", addr);
         }
-        let off = addr - back - base;
+        let mut off = addr - back - base;
         let (mut bsize, free) = header_check(base, size, off);
         if free {
             heap_corrupt("double free", addr);
         }
         if back >= bsize {
             heap_corrupt("freed pointer not inside its block", addr);
+        }
+        if (*((base + off) as *const BlockHeader)).back != back {
+            heap_corrupt("mismatched back-offset in header", addr);
+        }
+        // Walk from heap start to find the previous block (also validates chain).
+        let mut prev_off: Option<usize> = None;
+        let mut cur = 0usize;
+        while cur < off {
+            let (csize, _) = header_check(base, size, cur);
+            if cur + csize > off {
+                heap_corrupt("freed block misaligned with heap walk", addr);
+            }
+            prev_off = Some(cur);
+            cur += csize;
         }
         // Coalesce with following free blocks.
         while off + bsize < size {
@@ -506,8 +579,17 @@ unsafe impl GlobalAlloc for KernelAllocator {
             (*((base + off + bsize) as *mut BlockHeader)).check = 0;
             bsize += nsize;
         }
+        // Coalesce with previous free block (prevents A -> B permanent fragmentation).
+        if let Some(poff) = prev_off {
+            let (psize, pfree) = header_check(base, size, poff);
+            if pfree {
+                (*((base + off) as *mut BlockHeader)).check = 0;
+                off = poff;
+                bsize += psize;
+            }
+        }
         header_write(base + off, bsize, true);
-        heap_unlock();
+        heap_unlock(flags);
     }
 }
 
@@ -781,6 +863,7 @@ global_asm!(
         mov rbp, rsp
         and rsp, -16
         sub rsp, 32
+        cld
         call muse_interrupt_dispatch
         mov rsp, rbp
         movups xmm0, [rsp + 0]
@@ -901,6 +984,13 @@ fn pic_remap() {
     }
 }
 
+fn pic_read_isr(pic_cmd: u16) -> u8 {
+    unsafe {
+        outb(pic_cmd, 0x0B); // OCW3: read In-Service Register
+        inb(pic_cmd)
+    }
+}
+
 fn pic_eoi(irq: u8) {
     unsafe {
         if irq >= 8 {
@@ -929,6 +1019,7 @@ static KEY_HEAD: AtomicUsize = AtomicUsize::new(0); // written by IRQ
 static KEY_TAIL: AtomicUsize = AtomicUsize::new(0); // read by shell
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
+static EXT_PREFIX: AtomicBool = AtomicBool::new(false);
 
 fn key_push(b: u8) {
     let head = KEY_HEAD.load(Ordering::Relaxed);
@@ -1031,6 +1122,20 @@ fn ps2_init() {
 
 fn handle_keyboard_irq() {
     let sc = unsafe { inb(0x60) };
+    if sc == 0xE0 {
+        EXT_PREFIX.store(true, Ordering::Relaxed);
+        return;
+    }
+    if EXT_PREFIX.swap(false, Ordering::Relaxed) {
+        // Ignore extended scancodes (arrow keys, fake shift E0 2A/E0 AA, etc.)
+        // except extended numpad Enter (E0 1C) and '/' (E0 35).
+        match sc {
+            0x1C => key_push(b'\n'),
+            0x35 => key_push(b'/'),
+            _ => {}
+        }
+        return;
+    }
     match sc {
         0x2A | 0x36 => SHIFT_DOWN.store(true, Ordering::Relaxed),
         0xAA | 0xB6 => SHIFT_DOWN.store(false, Ordering::Relaxed),
@@ -1064,6 +1169,7 @@ fn handle_keyboard_irq() {
 // ---------------------------------------------------------------------------
 
 static BP_HIT: AtomicBool = AtomicBool::new(false);
+static FATAL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 pub fn take_breakpoint_hit() -> bool {
     BP_HIT.swap(false, Ordering::SeqCst)
 }
@@ -1106,7 +1212,21 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             handle_keyboard_irq();
             pic_eoi(1);
         }
-        34..=47 => {
+        39 => {
+            // IRQ7: ignore spurious interrupt (do not send EOI).
+            if pic_read_isr(PIC1_CMD) & (1 << 7) != 0 {
+                pic_eoi(7);
+            }
+        }
+        47 => {
+            // IRQ15: if spurious on slave PIC, send EOI to master only.
+            if pic_read_isr(PIC2_CMD) & (1 << 7) != 0 {
+                pic_eoi(15);
+            } else {
+                unsafe { outb(PIC1_CMD, 0x20) };
+            }
+        }
+        34..=38 | 40..=46 => {
             pic_eoi((f.vector - 32) as u8);
         }
         3 => {
@@ -1120,6 +1240,11 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
         v => {
             // Fatal exception: dump to serial + framebuffer, halt.
             cli();
+            if FATAL_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+                loop {
+                    hlt();
+                }
+            }
             let cr2: u64;
             unsafe {
                 core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
@@ -1511,9 +1636,7 @@ fn bcd(v: u8) -> u32 {
     ((v >> 4) as u32) * 10 + (v & 0xF) as u32
 }
 
-/// (year, month, day, hour, minute, second) from CMOS RTC, UTC as set by QEMU.
-pub fn rtc_time() -> (u32, u32, u32, u32, u32, u32) {
-    // Wait out update-in-progress.
+fn rtc_wait_ready() {
     let mut spins = 0;
     while rtc_read(0x0A) & 0x80 != 0 {
         spins += 1;
@@ -1521,20 +1644,54 @@ pub fn rtc_time() -> (u32, u32, u32, u32, u32, u32) {
             break;
         }
     }
-    let sec = rtc_read(0x00);
-    let min = rtc_read(0x02);
-    let hour = rtc_read(0x04);
-    let day = rtc_read(0x07);
-    let month = rtc_read(0x08);
-    let year = rtc_read(0x09);
+}
+
+fn rtc_read_raw() -> (u8, u8, u8, u8, u8, u8) {
+    (
+        rtc_read(0x00),
+        rtc_read(0x02),
+        rtc_read(0x04),
+        rtc_read(0x07),
+        rtc_read(0x08),
+        rtc_read(0x09),
+    )
+}
+
+/// (year, month, day, hour, minute, second) from CMOS RTC, UTC as set by QEMU.
+pub fn rtc_time() -> (u32, u32, u32, u32, u32, u32) {
+    let mut first = (0u8, 0u8, 0u8, 0u8, 0u8, 0u8);
+    for _ in 0..16 {
+        rtc_wait_ready();
+        first = rtc_read_raw();
+        rtc_wait_ready();
+        let second = rtc_read_raw();
+        if first == second {
+            break;
+        }
+    }
+    let (sec, min, hour, day, month, year) = first;
     let status_b = rtc_read(0x0B);
-    if status_b & 0x04 != 0 {
-        // Binary mode.
+    let is_binary = status_b & 0x04 != 0;
+    let is_24h = status_b & 0x02 != 0;
+    let is_pm = hour & 0x80 != 0;
+    let mut h = if is_binary {
+        (hour & 0x7F) as u32
+    } else {
+        bcd(hour & 0x7F)
+    };
+    if !is_24h {
+        if is_pm && h < 12 {
+            h += 12;
+        } else if !is_pm && h == 12 {
+            h = 0;
+        }
+    }
+    if is_binary {
         (
             2000 + year as u32,
             month as u32,
             day as u32,
-            hour as u32 & 0x7F,
+            h,
             min as u32,
             sec as u32,
         )
@@ -1543,7 +1700,7 @@ pub fn rtc_time() -> (u32, u32, u32, u32, u32, u32) {
             2000 + bcd(year),
             bcd(month),
             bcd(day),
-            bcd(hour & 0x7F),
+            h,
             bcd(min),
             bcd(sec),
         )
