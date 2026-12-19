@@ -248,8 +248,12 @@ impl Screen {
         if x >= self.width || y >= self.height {
             return;
         }
+        let offset = (y as usize) * (self.stride as usize) + (x as usize);
+        if offset.saturating_mul(4).saturating_add(4) > self.fb_size {
+            return;
+        }
         unsafe {
-            let p = self.fb.add((y * self.stride + x) as usize);
+            let p = self.fb.add(offset);
             ptr::write_volatile(p, self.encode(rgb));
         }
     }
@@ -262,8 +266,13 @@ impl Screen {
         }
         let v = self.encode(rgb);
         for yy in y..y_end {
+            let row_off = (yy as usize) * (self.stride as usize) + (x as usize);
+            let span = (x_end - x) as usize;
+            if row_off.saturating_add(span).saturating_mul(4) > self.fb_size {
+                break;
+            }
             unsafe {
-                let mut p = self.fb.add((yy * self.stride + x) as usize);
+                let mut p = self.fb.add(row_off);
                 for _ in x..x_end {
                     ptr::write_volatile(p, v);
                     p = p.add(1);
@@ -620,7 +629,7 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
         // Pick the largest mode that fits in 1920x1080 (preferring area),
         // skipping blt-only modes we cannot draw into directly.
         let mut best: Option<(u32, u32, u32)> = None; // (mode, w, h)
-        for m in 0..=max_mode {
+        for m in 0..max_mode {
             let mut size: usize = 0;
             let mut info: *mut GopModeInfo = ptr::null_mut();
             let st_q = ((*gop).query_mode)(gop, m, &mut size, &mut info);
@@ -657,24 +666,54 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
             return None;
         }
         let info = *(*mode).info;
-        if info.pixel_format == 3 || (*mode).frame_buffer_base == 0 {
+        if info.pixel_format > 2 || (*mode).frame_buffer_base == 0 {
             return None;
+        }
+        // For PixelBitMask, ensure masks are non-empty, non-overlapping RGB.
+        if info.pixel_format == 2 {
+            let [rm, gm, bm, _] = info.pixel_information;
+            if (rm | gm | bm) == 0
+                || (rm & gm) != 0
+                || (rm & bm) != 0
+                || (gm & bm) != 0
+            {
+                return None;
+            }
         }
         let (w, h) = (info.horizontal_resolution, info.vertical_resolution);
         if w < 320 || h < 240 {
             return None;
         }
+        let stride = if info.pixels_per_scan_line >= w {
+            info.pixels_per_scan_line
+        } else {
+            w
+        };
+        let fb_size = (*mode).frame_buffer_size;
+        let required_fb = (stride as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4));
+        match required_fb {
+            Some(need) if fb_size >= need => {}
+            _ => return None,
+        }
 
         let scale = if w >= 1600 { 3 } else { 2 };
         let win_x = w / 12;
         let win_y = h / 12;
-        let win_w = w - 2 * win_x;
-        let win_h = h - win_y - 16 * scale - h / 16; // leave room for taskbar
+        let win_w = w.checked_sub(2 * win_x)?;
+        let win_h = h
+            .checked_sub(win_y)?
+            .checked_sub(16 * scale)?
+            .checked_sub(h / 16)?; // leave room for taskbar
         let title_h = 18 * scale;
         let term_x = win_x + 14 * scale;
         let term_y = win_y + title_h + 10 * scale;
-        let term_w = win_w - 28 * scale;
-        let term_h = win_h - title_h - 20 * scale;
+        let term_w = win_w.checked_sub(28 * scale)?;
+        let term_h = win_h.checked_sub(title_h)?.checked_sub(20 * scale)?;
+        if term_w < 6 * scale || term_h < 9 * scale {
+            return None;
+        }
         let cols = core::cmp::min(term_w / (6 * scale), MAX_COLS as u32);
         let rows = core::cmp::min(term_h / (9 * scale), MAX_ROWS as u32);
 
@@ -682,11 +721,7 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
             fb: (*mode).frame_buffer_base as *mut u32,
             width: w,
             height: h,
-            stride: if info.pixels_per_scan_line >= w {
-                info.pixels_per_scan_line
-            } else {
-                w
-            },
+            stride,
             pixel_format: info.pixel_format,
             masks: info.pixel_information,
             scale,
@@ -700,7 +735,7 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
             term_h,
             cols,
             rows,
-            fb_size: (*mode).frame_buffer_size,
+            fb_size,
             mode_number: (*mode).mode,
             max_mode,
         })
@@ -1203,14 +1238,26 @@ fn find_rsdp(st: *mut SystemTable) -> u64 {
 fn exit_boot_services(
     image_handle: *mut c_void,
     st: *mut SystemTable,
-) -> kernel::BootInfo {
+) -> (kernel::BootInfo, usize) {
+    if st.is_null() {
+        kernel::serial_write_str("[loader] SystemTable is null, halting\n");
+        loop {
+            kernel::hlt();
+        }
+    }
     let bs = unsafe { (*st).boot_services };
+    if bs.is_null() {
+        kernel::serial_write_str("[loader] BootServices is null, halting\n");
+        loop {
+            kernel::hlt();
+        }
+    }
     // Disable the firmware watchdog so it cannot reset us later.
     unsafe {
         let _ = ((*bs).set_watchdog_timer)(0, 0, 0, ptr::null());
     }
-    kernel::cli();
-    loop {
+    const MAX_EBS_RETRIES: usize = 8;
+    for _ in 0..MAX_EBS_RETRIES {
         let mut size: usize = 65536;
         let mut map_key: usize = 0;
         let mut desc_size: usize = 0;
@@ -1224,15 +1271,16 @@ fn exit_boot_services(
                 &mut desc_version,
             )
         };
-        if status != EFI_SUCCESS || desc_size == 0 {
+        if status != EFI_SUCCESS || desc_size < 40 || size < desc_size {
             // Cannot proceed safely; log and halt.
-            kernel::serial_write_str("[loader] GetMemoryMap failed, halting\n");
+            kernel::serial_write_str("[loader] GetMemoryMap failed or invalid descriptor size, halting\n");
             loop {
                 kernel::hlt();
             }
         }
         let status = unsafe { ((*bs).exit_boot_services)(image_handle, map_key) };
         if status == EFI_SUCCESS {
+            kernel::cli();
             // Parse the map we just exited with.
             let mut info = kernel::BootInfo {
                 regions: [kernel::MemRegion { ty: 0, phys: 0, pages: 0 };
@@ -1245,6 +1293,7 @@ fn exit_boot_services(
                 fb_base: 0, // filled by caller
                 fb_size: 0,
             };
+            let mut dropped_regions = 0usize;
             let count = size / desc_size;
             for i in 0..count {
                 let base = unsafe {
@@ -1253,26 +1302,36 @@ fn exit_boot_services(
                 let ty = unsafe { ptr::read_unaligned(base as *const u32) };
                 let phys = unsafe { ptr::read_unaligned(base.add(8) as *const u64) };
                 let pages = unsafe { ptr::read_unaligned(base.add(24) as *const u64) };
-                // Count only RAM-like types (exclude reserved/MMIO holes,
-                // incl. the huge PCI64 MMIO window OVMF reports).
+                let bytes = pages.checked_mul(4096);
+                // Track highest RAM-like physical address across all descriptors
+                // so paging maps every RAM region even if MAX_REGIONS is exceeded.
                 if (1..=10).contains(&ty) || ty == 14 {
-                    info.total_bytes += pages * 4096;
-                    if let Some(end) = pages.checked_mul(4096).and_then(|b| phys.checked_add(b)) {
+                    if let Some(end) = bytes.and_then(|b| phys.checked_add(b)) {
                         info.max_phys_end = info.max_phys_end.max(end);
                     }
-                }
-                if ty == kernel::MEM_CONVENTIONAL {
-                    info.total_usable_bytes += pages * 4096;
                 }
                 if info.region_count < kernel::MAX_REGIONS {
                     info.regions[info.region_count] = kernel::MemRegion { ty, phys, pages };
                     info.region_count += 1;
+                    if let Some(b) = bytes {
+                        if (1..=10).contains(&ty) || ty == 14 {
+                            info.total_bytes = info.total_bytes.saturating_add(b);
+                        }
+                        if ty == kernel::MEM_CONVENTIONAL {
+                            info.total_usable_bytes = info.total_usable_bytes.saturating_add(b);
+                        }
+                    }
+                } else {
+                    dropped_regions += 1;
                 }
             }
-            return info;
+            return (info, dropped_regions);
         }
-        // Map key stale: loop and fetch a fresh map. (No boot-service
-        // calls other than GetMemoryMap happen in between.)
+        // Map key stale: retry with a fresh map (bounded by MAX_EBS_RETRIES).
+    }
+    kernel::serial_write_str("[loader] ExitBootServices exceeded retry limit, halting\n");
+    loop {
+        kernel::hlt();
     }
 }
 
@@ -1308,7 +1367,10 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
     klog!("[loader] ACPI RSDP at {:#x}", rsdp);
     klog!("[loader] calling ExitBootServices...");
 
-    let mut info = exit_boot_services(image_handle, st);
+    let (mut info, dropped_regions) = exit_boot_services(image_handle, st);
+    if dropped_regions > 0 {
+        klog!("[loader] WARNING: dropped {} memory map descriptors (MAX_REGIONS={})", dropped_regions, kernel::MAX_REGIONS);
+    }
     info.rsdp = unsafe { *ptr::addr_of!(SAVED_RSDP) };
     if let Some(scr) = gfx() {
         // Framebuffer range for the kernel's page tables: whichever is
