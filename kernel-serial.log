@@ -1,32 +1,129 @@
-BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
-[loader] MuseOS 0.4.0 loader starting (UEFI phase)
+[loader] MuseOS 0.5.0 loader starting (UEFI phase)
 [loader] GOP framebuffer 1920x1080 format=1 stride=1920
 [loader] ACPI RSDP at 0xf77e014
 [loader] calling ExitBootServices...
 [kernel] ExitBootServices ok - firmware boot services gone
-[kernel] memory map: 127 regions, usable 205 MiB, total 255 MiB, RSDP 0xf77e014
-[kernel] GDT loaded (code=0x08 data=0x10 TSS=0x18, IST1 for #DF)
+[kernel] memory map: 128 regions, usable 207 MiB, total 255 MiB, RSDP 0xf77e014
+[kernel] GDT loaded (kcode=0x08 kdata=0x10 udata=0x18 ucode=0x20 TSS=0x28, IST1 for #DF)
 [kernel] IDT loaded (exceptions + IRQ 32..47)
-[kernel] frame allocator: 52492 free / 52492 usable frames (4 KiB)
+[kernel] frame allocator: 53077 free / 53077 usable frames (4 KiB)
 [kernel] heap: 2048 KiB free-list allocator, alloc enabled
-[kernel] paging: own page tables at 0x300000, image 0xdcf8000..0xdd6c000 (5 sections), W^X, null page unmapped
+[kernel] paging: own page tables at 0x300000, image 0xdf3b000..0xdfb1000 (5 sections), W^X, null page unmapped
 [kernel] protection: NX=true WP=true SMEP=false SMAP=false UMIP=false
+[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR=0xdf3c0e9
 [kernel] PIC remapped to 32/40, PIT timer 100 Hz (IRQ0)
 [kernel] PS/2 keyboard ready (IRQ1, scancode set 1)
 [sched] spawned task 1 (idle) stack 0x308000
 [sched] scheduler ready: round-robin, quantum 5 ticks, shell=task0 idle=task1
 [kernel] interrupts enabled (sti) - kernel is live
 [kernel] shell ready (PS/2 keyboard input)
+[shell] command: user
+[sched] spawned task 2 (uhello) stack 0x319000
+[user] spawned ring-3 task 2 (uhello) cr3=0x310000 code 921 bytes
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x80000ffff8
+[user-out] [user] hello from ring 3! pid=
+[user-out] 2
+[user-out] 
+[user-out] [user] uptime_ticks=
+[user-out] 551
+[user-out]  ticks
+[user-out] [user] write(kernel ptr) errno=
+[user-out] -
+[user-out] 14
+[user-out] 
+[user-out] [user] syscall(999) errno=
+[user] unknown syscall 999 -> ENOSYS
+[user-out] -
+[user-out] 38
+[user-out] 
+[user-out] [user] tick 
+[user-out] 1
+[user-out] 
+[user-out] [user] tick 
+[user-out] 2
+[user-out] 
+[user-out] [user] tick 
+[user-out] 3
+[user-out] 
+[user-out] [user] tick 
+[user-out] 4
+[user-out] 
+[user-out] [user] tick 
+[user-out] 5
+[user-out] 
+[user-out] [user] exiting with code 42
+[user] task 2 (uhello) exit code=42
+[shell] command: ps
+[shell] command: userbad
+[sched] spawned task 2 (ubad) stack 0x319000
+[user] spawned ring-3 task 2 (ubad) cr3=0x310000 code 165 bytes
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x80000ffff8
+[user-out] [userbad] reading kernel memory at 0x100000...
+[user] task 2 fault in ring 3: page fault #PF vector=14 error=0x5 rip=0x800000001d cr2=0x100000 - killing task only
+[user] task 2 (ubad) killed by fault code=142
+[shell] command: ps
+[shell] command: userbusy
+[sched] spawned task 2 (ubusy) stack 0x319000
+[user] spawned ring-3 task 2 (ubusy) cr3=0x310000 code 99 bytes
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x80000ffff8
+[user-out] [userbusy] busy loop in ring 3, never yields
+[shell] command: ps
+[shell] command: ps
+[shell] command: kill 2
+[sched] killed task 2 (ubusy)
+[shell] command: ps
+[shell] command: userbusy
+[sched] spawned task 2 (ubusy) stack 0x319000
+[user] spawned ring-3 task 2 (ubusy) cr3=0x310000 code 99 bytes
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x80000ffff8
+[user-out] [userbusy] busy loop in ring 3, never yields
+[shell] command: user
+[sched] spawned task 3 (uhello) stack 0x32a000
+[user] spawned ring-3 task 3 (uhello) cr3=0x321000 code 921 bytes
+[user] task 3 entering ring 3 at 0x8000000000, user stack 0x80000ffff8
+[user-out] [user] hello from ring 3! pid=
+[user-out] 3
+[user-out] 
+[user-out] [user] uptime_ticks=
+[user-out] 3589
+[user-out]  ticks
+[user-out] [user] write(kernel ptr) errno=
+[user-out] -
+[user-out] 14
+[user-out] 
+[user-out] [user] syscall(999) errno=
+[user] unknown syscall 999 -> ENOSYS
+[user-out] -
+[user-out] 38
+[user-out] 
+[user-out] [user] tick 
+[user-out] 1
+[user-out] 
+[user-out] [user] tick 
+[user-out] 2
+[user-out] 
+[user-out] [user] tick 
+[user-out] 3
+[user-out] 
+[user-out] [user] tick 
+[user-out] 4
+[user-out] 
+[shell] command: ps
+[user-out] [user] tick 
+[user-out] 5
+[user-out] 
+[user-out] [user] exiting with code 42
+[user] task 3 (uhello) exit code=42
+[shell] command: kill 2
+[sched] killed task 2 (ubusy)
+[shell] command: ps
+[shell] command: mem
+[shell] command: heap
+[shell] command: uptime
 [shell] command: spawn
 [sched] spawned task 2 (alpha) stack 0x310000
 [sched] spawned task 3 (beta) stack 0x318000
 [sched] spawned task 4 (sleeper) stack 0x320000
 [shell] command: ps
-[shell] command: ps
-[shell] command: uptime
-[shell] command: kill 2
-[sched] killed task 2 (alpha)
-[shell] command: ps
-[shell] command: mem
-[shell] command: heap

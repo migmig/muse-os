@@ -666,7 +666,7 @@ global_asm!(
         mov fs, ax
         mov gs, ax
         mov ss, ax
-        mov ax, 0x18
+        mov ax, 0x28
         ltr ax
         ret
 
@@ -697,21 +697,36 @@ fn init_gdt() {
         ptr::write_unaligned((*tss).as_mut_ptr().add(4) as *mut u64, rsp0);
         ptr::write_unaligned((*tss).as_mut_ptr().add(36) as *mut u64, ist1);
 
+        // Layout is dictated by syscall/sysret (STAR MSR): syscall loads
+        // CS=0x08, SS=0x10; sysret loads SS=0x18|3, CS=0x20|3. So the
+        // user data descriptor must sit right before user code.
         let gdt = &mut *ptr::addr_of_mut!(GDT);
         gdt[0] = 0; // null
-        gdt[1] = gdt_entry(0, 0xFFFFF, 0x9A, 0xA); // kernel code, 64-bit (L=1,G=1)
-        gdt[2] = gdt_entry(0, 0xFFFFF, 0x92, 0xC); // kernel data
-        // TSS descriptor spans two entries.
+        gdt[1] = gdt_entry(0, 0xFFFFF, 0x9A, 0xA); // 0x08 kernel code, 64-bit
+        gdt[2] = gdt_entry(0, 0xFFFFF, 0x92, 0xC); // 0x10 kernel data
+        gdt[3] = gdt_entry(0, 0xFFFFF, 0xF2, 0xC); // 0x18 user data (DPL 3)
+        gdt[4] = gdt_entry(0, 0xFFFFF, 0xFA, 0xA); // 0x20 user code (DPL 3, 64-bit)
+        // TSS descriptor spans two entries (selector 0x28).
         let tss_base = tss as u64;
         let tss_limit = (core::mem::size_of::<[u8; 104]>() - 1) as u32;
-        gdt[3] = gdt_entry(tss_base as u32, tss_limit, 0x89, 0x0);
-        gdt[4] = tss_base >> 32;
+        gdt[5] = gdt_entry(tss_base as u32, tss_limit, 0x89, 0x0);
+        gdt[6] = tss_base >> 32;
 
         let ptr_desc = DescriptorTablePointer {
             limit: (core::mem::size_of_val(&*ptr::addr_of!(GDT)) - 1) as u16,
             base: ptr::addr_of!(GDT) as u64,
         };
         muse_load_gdt(&ptr_desc);
+    }
+}
+
+/// Point TSS.RSP0 at the incoming task's kernel stack. The CPU loads
+/// RSP0 on any ring 3 -> ring 0 transition (interrupt, exception), so
+/// it must follow the current task on every context switch.
+fn set_tss_rsp0(top: u64) {
+    unsafe {
+        let tss = ptr::addr_of_mut!(TSS);
+        ptr::write_unaligned((*tss).as_mut_ptr().add(4) as *mut u64, top);
     }
 }
 
@@ -1268,6 +1283,10 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             );
             BP_HIT.store(true, Ordering::SeqCst);
         }
+        v if f.cs & 3 == 3 && v != 2 && v != 8 => {
+            // Exception in ring 3: kill only the user task.
+            handle_user_fault(f);
+        }
         v => {
             // Fatal exception: dump to serial + framebuffer, halt.
             cli();
@@ -1317,6 +1336,7 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
 
 const PTE_P: u64 = 1;
 const PTE_W: u64 = 1 << 1;
+const PTE_U: u64 = 1 << 2; // user-accessible (ring 3)
 const PTE_PS: u64 = 1 << 7;
 const PTE_NX: u64 = 1 << 63;
 const PTE_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
@@ -1345,6 +1365,14 @@ static mut PROTECTION: Protection = Protection {
 
 pub fn protection() -> Protection {
     unsafe { *ptr::addr_of!(PROTECTION) }
+}
+
+/// Physical address of the kernel PML4 (0 when firmware tables are in
+/// use, in which case user mode is unavailable).
+static mut KERNEL_CR3: u64 = 0;
+
+pub fn kernel_cr3() -> u64 {
+    unsafe { *ptr::addr_of!(KERNEL_CR3) }
 }
 
 extern "C" {
@@ -1612,6 +1640,7 @@ fn init_paging(info: &BootInfo) {
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
 
         core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack));
+        *ptr::addr_of_mut!(KERNEL_CR3) = pml4;
 
         // SMEP / SMAP / UMIP where available (no user pages exist yet, so
         // these only take effect once user mode is added).
@@ -1814,6 +1843,10 @@ impl TaskState {
     }
 }
 
+/// Frames owned by a user process (page tables + code + stack),
+/// freed on reap. Fixed-size: the user address-space layout is fixed.
+const MAX_USER_FRAMES: usize = 9;
+
 #[derive(Clone, Copy)]
 struct Task {
     id: usize,
@@ -1825,6 +1858,23 @@ struct Task {
     ticks_run: u64,
     switches: u64,
     progress: u64, // demo counter, bumped via task_progress_inc()
+    /// Top of this task's kernel stack: loaded into TSS.RSP0 and the
+    /// syscall entry stack slot on every switch to this task.
+    kstack_top: u64,
+    /// 0 = kernel thread (kernel CR3); otherwise the user process's
+    /// own PML4 physical address, loaded into CR3 on switch.
+    cr3: u64,
+    user_frames: [u64; MAX_USER_FRAMES],
+    user_frame_count: usize,
+    exit_code: i64,
+    /// True for ring-3 tasks (kept after reap clears cr3, for `ps`).
+    ring3: bool,
+}
+
+impl Task {
+    fn is_user(&self) -> bool {
+        self.ring3
+    }
 }
 
 
@@ -1838,6 +1888,8 @@ pub struct TaskInfo {
     pub switches: u64,
     pub progress: u64,
     pub stack_kib: u64,
+    pub user: bool,
+    pub exit_code: i64,
 }
 
 static mut TASKS: [Option<Task>; MAX_TASKS] = [None; MAX_TASKS];
@@ -1845,6 +1897,16 @@ static mut CURRENT: usize = 0;
 static mut SCHED_STARTED: bool = false;
 static mut QUANTUM_LEFT: u64 = QUANTUM_TICKS;
 static TOTAL_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Kernel stack top for the syscall entry stub (single CPU; updated on
+/// every context switch to the incoming task's kernel stack). The stub
+/// also needs a scratch slot for the user RSP before it can push
+/// anything; SFMASK clears IF on syscall entry, so no interrupt can
+/// interleave between the scratch store and the push.
+#[no_mangle]
+static mut MUSE_SYSCALL_KSTACK: u64 = 0;
+#[no_mangle]
+static mut MUSE_SYSCALL_USER_RSP: u64 = 0;
 
 pub fn total_switches() -> u64 {
     TOTAL_SWITCHES.load(Ordering::Relaxed)
@@ -1970,6 +2032,14 @@ fn init_scheduler() {
             ticks_run: 0,
             switches: 0,
             progress: 0,
+            // Nominal: the shell runs on the boot stack and never
+            // enters ring 3, so RSP0 is never actually loaded for it.
+            kstack_top: ptr::addr_of!(KERNEL_STACK) as u64 + 16384,
+            cr3: 0,
+            user_frames: [0; MAX_USER_FRAMES],
+            user_frame_count: 0,
+            exit_code: 0,
+            ring3: false,
         });
         *ptr::addr_of_mut!(CURRENT) = 0;
     }
@@ -1988,6 +2058,17 @@ fn init_scheduler() {
 /// Spawn a kernel thread. Returns its task id, or None if the table is
 /// full / stack allocation failed. Safe to call from task context.
 pub fn spawn(name: &'static str, entry: fn(u64), arg: u64) -> Option<usize> {
+    spawn_inner(name, entry, arg, None)
+}
+
+/// `user` carries (cr3, owned frames, frame count) for a ring-3 task;
+/// on failure the caller still owns those frames.
+fn spawn_inner(
+    name: &'static str,
+    entry: fn(u64),
+    arg: u64,
+    user: Option<(u64, [u64; MAX_USER_FRAMES], usize)>,
+) -> Option<usize> {
     reap_finished();
     let stack_base = alloc_frames(TASK_STACK_FRAMES)?;
     let stack_top = stack_base + (TASK_STACK_FRAMES as u64) * FRAME_SIZE;
@@ -2022,6 +2103,10 @@ pub fn spawn(name: &'static str, entry: fn(u64), arg: u64) -> Option<usize> {
                 Some(t) => t.state == TaskState::Finished && t.stack_base == 0,
             };
             if free {
+                let (cr3, user_frames, user_frame_count) = match user {
+                    Some((c, f, n)) => (c, f, n),
+                    None => (0, [0; MAX_USER_FRAMES], 0),
+                };
                 tasks[i] = Some(Task {
                     id: i,
                     name,
@@ -2032,6 +2117,12 @@ pub fn spawn(name: &'static str, entry: fn(u64), arg: u64) -> Option<usize> {
                     ticks_run: 0,
                     switches: 0,
                     progress: 0,
+                    kstack_top: stack_top,
+                    cr3,
+                    user_frames,
+                    user_frame_count,
+                    exit_code: 0,
+                    ring3: cr3 != 0,
                 });
                 slot = Some(i);
                 break;
@@ -2090,15 +2181,31 @@ fn schedule_locked() {
                 t.state = TaskState::Ready;
             }
         }
-        let new_rsp = match &mut tasks[next] {
+        let (new_rsp, next_kstack, next_cr3) = match &mut tasks[next] {
             Some(t) => {
                 t.state = TaskState::Running;
                 t.switches += 1;
-                t.rsp
+                (t.rsp, t.kstack_top, t.cr3)
             }
             None => return,
         };
         *ptr::addr_of_mut!(CURRENT) = next;
+        // Ring 3 -> ring 0 transitions must land on the incoming
+        // task's kernel stack, via TSS.RSP0 (interrupts/exceptions)
+        // and the syscall stub's stack slot.
+        set_tss_rsp0(next_kstack);
+        *ptr::addr_of_mut!(MUSE_SYSCALL_KSTACK) = next_kstack;
+        // Address space: user tasks get their own PML4 (kernel mappings
+        // cloned supervisor-only, so kernel code/stack stay reachable
+        // while handling their syscalls and interrupts).
+        let want_cr3 = if next_cr3 != 0 { next_cr3 } else { kernel_cr3() };
+        if want_cr3 != 0 {
+            let cur_cr3: u64;
+            core::arch::asm!("mov {}, cr3", out(reg) cur_cr3, options(nomem, nostack));
+            if cur_cr3 != want_cr3 {
+                core::arch::asm!("mov cr3, {}", in(reg) want_cr3, options(nostack));
+            }
+        }
         *ptr::addr_of_mut!(QUANTUM_LEFT) = QUANTUM_TICKS;
         TOTAL_SWITCHES.fetch_add(1, Ordering::Relaxed);
         let old_rsp_ptr = match &mut tasks[cur] {
@@ -2153,6 +2260,7 @@ pub fn kill(id: usize) -> bool {
             if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[id] {
                 if t.state == TaskState::Ready || t.state == TaskState::Sleeping {
                     t.state = TaskState::Finished;
+                    t.exit_code = -9; // killed
                     name = Some(t.name);
                 }
             }
@@ -2174,7 +2282,8 @@ pub fn kill(id: usize) -> bool {
 pub fn reap_finished() {
     let flags = irq_save();
     let cur = unsafe { *ptr::addr_of!(CURRENT) };
-    let mut to_free = [(0u64, ""); MAX_TASKS];
+    // (kernel stack base, user frames, user frame count)
+    let mut to_free = [(0u64, [0u64; MAX_USER_FRAMES], 0usize); MAX_TASKS];
     let mut n = 0;
     unsafe {
         let tasks = &mut *ptr::addr_of_mut!(TASKS);
@@ -2183,26 +2292,43 @@ pub fn reap_finished() {
                 continue;
             }
             if let Some(t) = &mut tasks[i] {
-                if t.state == TaskState::Finished && t.stack_base != 0 {
-                    let canary_ok =
-                        *(t.stack_base as *const u64) == STACK_MAGIC;
-                    if !canary_ok {
-                        crate::klog!(
-                            "[sched] WARNING: task {} ({}) stack canary smashed",
-                            i, t.name
-                        );
+                if t.state == TaskState::Finished
+                    && (t.stack_base != 0 || t.user_frame_count != 0)
+                {
+                    if t.stack_base != 0 {
+                        let canary_ok =
+                            *(t.stack_base as *const u64) == STACK_MAGIC;
+                        if !canary_ok {
+                            crate::klog!(
+                                "[sched] WARNING: task {} ({}) stack canary smashed",
+                                i, t.name
+                            );
+                        }
                     }
-                    to_free[n] = (t.stack_base, t.name);
+                    // The finished task is not running, so its CR3 is
+                    // not loaded anywhere: freeing its page tables and
+                    // user pages here cannot pull the rug out.
+                    to_free[n] = (t.stack_base, t.user_frames, t.user_frame_count);
                     n += 1;
                     t.stack_base = 0;
                     t.rsp = 0;
+                    t.cr3 = 0;
+                    t.user_frames = [0; MAX_USER_FRAMES];
+                    t.user_frame_count = 0;
                 }
             }
         }
     }
     irq_restore(flags);
-    for (base, _name) in to_free[..n].iter() {
-        let _ = free_frames_at(*base, TASK_STACK_FRAMES);
+    for (base, frames, count) in to_free[..n].iter() {
+        if *base != 0 {
+            let _ = free_frames_at(*base, TASK_STACK_FRAMES);
+        }
+        for f in frames[..*count].iter() {
+            if *f != 0 {
+                let _ = free_frames_at(*f, 1);
+            }
+        }
     }
 }
 
@@ -2243,6 +2369,8 @@ pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
                 } else {
                     0
                 },
+                user: t.is_user(),
+                exit_code: t.exit_code,
             });
             if out[i].is_some() {
                 count += 1;
@@ -2286,6 +2414,661 @@ fn sched_tick() {
 }
 
 // ---------------------------------------------------------------------------
+// User mode (ring 3) + system calls.
+//
+// Address space: each user process gets its own PML4. The kernel half
+// (PML4[0], identity mappings) is cloned supervisor-only, so kernel
+// memory, the framebuffer and MMIO are mapped but ring 3 cannot touch
+// them (U/S=0 at every leaf). User pages live in a separate PML4 slot:
+//
+//   0x0000_0080_0000_0000  code page (R-X, user), the embedded program
+//   0x0000_0080_000F_B000  guard page (not mapped)
+//   0x0000_0080_000F_C000  stack, 4 pages (RW, NX, user)
+//   0x0000_0080_0010_0000  stack top (initial RSP)
+//
+// CR3 is switched in schedule_locked(); TSS.RSP0 and the syscall stack
+// slot follow the current task, so interrupts and syscalls from ring 3
+// land on that task's kernel stack.
+//
+// Syscall ABI (syscall/sysret, STAR/LSTAR/SFMASK):
+//   rax = number, rdi/rsi/rdx = args, rax = return (negative = -errno)
+//   all other registers preserved (rcx/r11 are saved/restored by the
+//   entry stub even though the syscall instruction clobbers them)
+//   0 write(fd, buf, len)   fd 1/2 -> console; user buf validated
+//   1 getpid()              -> task id
+//   2 yield()               -> 0
+//   3 sleep_ms(ms)          -> 0
+//   4 exit(code)            -> never returns
+//   5 uptime_ticks()        -> PIT ticks since boot
+//   6 progress()            -> bump ps PROGRESS counter, returns it
+// ---------------------------------------------------------------------------
+
+pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
+const USER_CODE_VA: u64 = USER_BASE;
+const USER_STACK_TOP: u64 = USER_BASE + 0x10_0000;
+const USER_STACK_PAGES: u64 = 4;
+const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_PAGES * FRAME_SIZE;
+
+const SYS_WRITE: u64 = 0;
+const SYS_GETPID: u64 = 1;
+const SYS_YIELD: u64 = 2;
+const SYS_SLEEP_MS: u64 = 3;
+const SYS_EXIT: u64 = 4;
+const SYS_UPTIME: u64 = 5;
+const SYS_PROGRESS: u64 = 6;
+
+const ERR_EBADF: i64 = -9;
+const ERR_EFAULT: i64 = -14;
+const ERR_EINVAL: i64 = -22;
+const ERR_ENOSYS: i64 = -38;
+
+static SYSCALL_READY: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    fn muse_syscall_entry();
+    fn muse_enter_user(rip: u64, rsp: u64);
+    static muse_user_hello_start: u8;
+    static muse_user_hello_end: u8;
+    static muse_user_bad_start: u8;
+    static muse_user_bad_end: u8;
+    static muse_user_busy_start: u8;
+    static muse_user_busy_end: u8;
+}
+
+// Syscall entry stub. On entry CPL=0 but RSP is still the *user* stack
+// and IF is clear (SFMASK). We must not push anything until RSP points
+// at the current task's kernel stack (MUSE_SYSCALL_KSTACK, maintained
+// by the scheduler). The user RSP goes through a scratch slot first.
+global_asm!(
+    r#"
+    .global muse_syscall_entry
+    muse_syscall_entry:
+        mov [rip + MUSE_SYSCALL_USER_RSP], rsp
+        mov rsp, [rip + MUSE_SYSCALL_KSTACK]
+        push qword ptr [rip + MUSE_SYSCALL_USER_RSP]
+        push r11
+        push rcx
+        push rax
+        push rdi
+        push rsi
+        push rdx
+        push rbx
+        push rbp
+        push r8
+        push r9
+        push r10
+        push r12
+        push r13
+        push r14
+        push r15
+        // SyscallFrame is at rsp now (see struct below).
+        mov rcx, rsp
+        mov rbp, rsp
+        and rsp, -16
+        sub rsp, 32
+        cld
+        call muse_syscall_dispatch
+        mov rsp, rbp
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop r10
+        pop r9
+        pop r8
+        pop rbp
+        pop rbx
+        pop rdx
+        pop rsi
+        pop rdi
+        pop rax
+        pop rcx
+        pop r11
+        pop rsp
+        sysretq
+
+    // muse_enter_user(rip=rcx, rsp=rdx): drop to ring 3 via iretq.
+    // Registers are zeroed so no kernel values leak into user mode.
+    .global muse_enter_user
+    muse_enter_user:
+        push 0x1B
+        push rdx
+        push 0x202
+        push 0x23
+        push rcx
+        xor eax, eax
+        xor ebx, ebx
+        xor ecx, ecx
+        xor edx, edx
+        xor esi, esi
+        xor edi, edi
+        xor ebp, ebp
+        xor r8d, r8d
+        xor r9d, r9d
+        xor r10d, r10d
+        xor r11d, r11d
+        xor r12d, r12d
+        xor r13d, r13d
+        xor r14d, r14d
+        xor r15d, r15d
+        iretq
+    "#
+);
+
+/// Register frame built by muse_syscall_entry (push order reversed).
+#[repr(C)]
+pub(crate) struct SyscallFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbp: u64,
+    rbx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rax: u64,
+    rcx: u64,      // user return RIP (set by syscall instruction)
+    r11: u64,      // user RFLAGS
+    user_rsp: u64,
+}
+
+fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi,
+            options(nomem, nostack));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+fn wrmsr(msr: u32, val: u64) {
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") msr, in("eax") val as u32,
+            in("edx") (val >> 32) as u32, options(nomem, nostack));
+    }
+}
+
+/// Program STAR/LSTAR/SFMASK and enable EFER.SCE. Called from init().
+fn init_syscall() {
+    let supported = cpuid(0x8000_0000, 0).0 >= 0x8000_0001
+        && cpuid(0x8000_0001, 0).3 & (1 << 11) != 0; // EDX.SCE
+    if !supported {
+        crate::klog!("[kernel] WARNING: CPU has no syscall/sysret, user mode disabled");
+        return;
+    }
+    // STAR: [47:32]=kernel CS (SS = +8), [63:48]=sysret base
+    // (SS = base+8 = 0x18 user data, CS = base+16 = 0x20 user code).
+    wrmsr(0xC000_0081, (0x10u64 << 48) | (0x08u64 << 32));
+    wrmsr(0xC000_0082, muse_syscall_entry as *const () as usize as u64); // LSTAR
+    wrmsr(0xC000_0084, 0x700); // SFMASK: clear TF|IF|DF on entry
+    let efer = rdmsr(0xC000_0080);
+    wrmsr(0xC000_0080, efer | 1); // EFER.SCE (keep NXE etc.)
+    SYSCALL_READY.store(true, Ordering::SeqCst);
+    crate::klog!(
+        "[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR={:#x}",
+        muse_syscall_entry as *const () as usize as u64
+    );
+}
+
+pub fn user_mode_ready() -> bool {
+    SYSCALL_READY.load(Ordering::SeqCst) && kernel_cr3() != 0
+}
+
+/// Translate a user VA through the current task's page tables.
+/// Returns the physical address only if every level is present and
+/// user-accessible; kernel pointers therefore never validate.
+fn translate_user(va: u64) -> Option<u64> {
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let cr3 = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) if t.cr3 != 0 => t.cr3,
+            _ => return None,
+        }
+    };
+    let mut table = cr3;
+    for level in 0..4 {
+        let shift = 39 - level * 9;
+        let idx = ((va >> shift) & 511) as usize;
+        let entry = unsafe { *(table as *const u64).add(idx) };
+        if entry & PTE_P == 0 || entry & PTE_U == 0 {
+            return None;
+        }
+        if level == 3 {
+            return Some((entry & PTE_ADDR) | (va & (FRAME_SIZE - 1)));
+        }
+        if entry & PTE_PS != 0 {
+            return None; // no huge user pages in our layout
+        }
+        table = entry & PTE_ADDR;
+    }
+    None
+}
+
+/// Copy `len` bytes from user memory into `dst`, validating every page
+/// and reading through the physical (identity) address, so the kernel
+/// never dereferences a user VA directly (SMAP-safe by construction).
+fn copy_from_user(dst: &mut [u8], user_ptr: u64, len: usize) -> bool {
+    if len > dst.len() {
+        return false;
+    }
+    let end = match user_ptr.checked_add(len as u64) {
+        Some(e) => e,
+        None => return false,
+    };
+    if user_ptr < USER_BASE || end > USER_STACK_TOP {
+        return false;
+    }
+    let mut done = 0usize;
+    while done < len {
+        let va = user_ptr + done as u64;
+        let phys = match translate_user(va) {
+            Some(p) => p,
+            None => return false,
+        };
+        let chunk = ((FRAME_SIZE - (va & (FRAME_SIZE - 1))) as usize).min(len - done);
+        unsafe {
+            ptr::copy_nonoverlapping(phys as *const u8, dst.as_mut_ptr().add(done), chunk);
+        }
+        done += chunk;
+    }
+    true
+}
+
+/// Terminate the current user task (exit syscall or ring-3 fault).
+/// Never returns: the task is marked finished and we switch away;
+/// its stack and address space are reaped by another task.
+fn user_task_terminate(code: i64, why: &str) -> ! {
+    cli();
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let name = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            Some(t) => {
+                t.state = TaskState::Finished;
+                t.exit_code = code;
+                t.name
+            }
+            None => "?",
+        }
+    };
+    crate::klog!("[user] task {} ({}) {} code={}", cur, name, why, code);
+    schedule_locked();
+    loop {
+        hlt();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
+    let f = unsafe { &mut *frame };
+    let ret: i64 = match f.rax {
+        SYS_WRITE => {
+            if f.rdi != 1 && f.rdi != 2 {
+                ERR_EBADF
+            } else if f.rdx > 1024 {
+                ERR_EINVAL
+            } else {
+                let mut buf = [0u8; 1024];
+                let len = f.rdx as usize;
+                if copy_from_user(&mut buf, f.rsi, len) {
+                    crate::user_write(&buf[..len]);
+                    len as i64
+                } else {
+                    ERR_EFAULT
+                }
+            }
+        }
+        SYS_GETPID => current_task_id() as i64,
+        SYS_YIELD => {
+            yield_now();
+            0
+        }
+        SYS_SLEEP_MS => {
+            sleep_ms(f.rdi.min(60_000));
+            0
+        }
+        SYS_EXIT => user_task_terminate(f.rdi as i64, "exit"),
+        SYS_UPTIME => ticks() as i64,
+        SYS_PROGRESS => {
+            task_progress_inc();
+            let cur = current_task_id();
+            unsafe {
+                match &(*ptr::addr_of!(TASKS))[cur] {
+                    Some(t) => t.progress as i64,
+                    None => 0,
+                }
+            }
+        }
+        n => {
+            crate::klog!("[user] unknown syscall {} -> ENOSYS", n);
+            ERR_ENOSYS
+        }
+    };
+    f.rax = ret as u64;
+}
+
+/// Build a user address space around an embedded program blob.
+/// Returns (cr3, owned frames, frame count); frees everything on error.
+fn build_user_space(code: &[u8]) -> Option<(u64, [u64; MAX_USER_FRAMES], usize)> {
+    if code.len() as u64 > FRAME_SIZE {
+        return None;
+    }
+    let kcr3 = kernel_cr3();
+    if kcr3 == 0 {
+        return None;
+    }
+    let mut frames = [0u64; MAX_USER_FRAMES];
+    let mut n = 0usize;
+    let mut alloc = |frames: &mut [u64; MAX_USER_FRAMES], n: &mut usize| -> Option<u64> {
+        let f = alloc_frames(1)?;
+        unsafe { ptr::write_bytes(f as *mut u8, 0, FRAME_SIZE as usize) };
+        frames[*n] = f;
+        *n += 1;
+        Some(f)
+    };
+    let build = |frames: &mut [u64; MAX_USER_FRAMES],
+                 n: &mut usize,
+                 alloc: &mut dyn FnMut(&mut [u64; MAX_USER_FRAMES], &mut usize) -> Option<u64>|
+     -> Option<u64> {
+        let pml4 = alloc(frames, n)?;
+        let pdpt = alloc(frames, n)?;
+        let pd = alloc(frames, n)?;
+        let pt = alloc(frames, n)?;
+        let code_frame = alloc(frames, n)?;
+        let mut stack_frames = [0u64; USER_STACK_PAGES as usize];
+        for sf in stack_frames.iter_mut() {
+            *sf = alloc(frames, n)?;
+        }
+        unsafe {
+            // Clone kernel mappings (supervisor-only leaves).
+            ptr::copy_nonoverlapping(kcr3 as *const u64, pml4 as *mut u64, 512);
+            // User subtree under PML4[1]; U/S set at every level.
+            let table_flags = PTE_P | PTE_W | PTE_U;
+            *(pml4 as *mut u64).add(1) = pdpt | table_flags;
+            *(pdpt as *mut u64).add(0) = pd | table_flags;
+            *(pd as *mut u64).add(0) = pt | table_flags;
+            // Code page: user, read-execute (no W, no NX).
+            *(pt as *mut u64).add(0) = code_frame | PTE_P | PTE_U;
+            // Stack pages: user, read-write, NX. The page below the
+            // stack stays unmapped as a guard.
+            for (i, sf) in stack_frames.iter().enumerate() {
+                let va = USER_STACK_BASE + i as u64 * FRAME_SIZE;
+                let idx = ((va >> 12) & 511) as usize;
+                *(pt as *mut u64).add(idx) = sf | PTE_P | PTE_W | PTE_U | PTE_NX;
+            }
+            ptr::copy_nonoverlapping(code.as_ptr(), code_frame as *mut u8, code.len());
+            // Sentinel return address at the very top of the stack:
+            // a stray `ret` jumps to 0 and faults in ring 3.
+            *((stack_frames[USER_STACK_PAGES as usize - 1] + FRAME_SIZE - 8) as *mut u64) = 0;
+        }
+        Some(pml4)
+    };
+    match build(&mut frames, &mut n, &mut alloc) {
+        Some(cr3) => Some((cr3, frames, n)),
+        None => {
+            for f in frames[..n].iter() {
+                let _ = free_frames_at(*f, 1);
+            }
+            None
+        }
+    }
+}
+
+/// First run of a user task: still in ring 0 on its kernel stack
+/// (CR3 already switched by the scheduler). Drop to ring 3.
+fn user_task_entry(_arg: u64) {
+    let cur = current_task_id();
+    crate::klog!(
+        "[user] task {} entering ring 3 at {:#x}, user stack {:#x}",
+        cur, USER_CODE_VA, USER_STACK_TOP - 8
+    );
+    unsafe {
+        muse_enter_user(USER_CODE_VA, USER_STACK_TOP - 8);
+    }
+    // iretq never returns here; the task ends via exit/fault/kill.
+    loop {
+        hlt();
+    }
+}
+
+fn spawn_user_blob(name: &'static str, code: &[u8]) -> Option<usize> {
+    if !user_mode_ready() {
+        crate::klog!("[user] spawn refused: user mode not ready");
+        return None;
+    }
+    reap_finished();
+    let (cr3, frames, count) = build_user_space(code)?;
+    match spawn_inner(name, user_task_entry, 0, Some((cr3, frames, count))) {
+        Some(id) => {
+            crate::klog!(
+                "[user] spawned ring-3 task {} ({}) cr3={:#x} code {} bytes",
+                id, name, cr3, code.len()
+            );
+            Some(id)
+        }
+        None => {
+            for f in frames[..count].iter() {
+                let _ = free_frames_at(*f, 1);
+            }
+            None
+        }
+    }
+}
+
+fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
+    unsafe {
+        let len = (end as usize).saturating_sub(start as usize);
+        core::slice::from_raw_parts(start, len)
+    }
+}
+
+/// `user` command: hello program (write/getpid/uptime/sleep/exit,
+/// plus bad-pointer and unknown-syscall error checks).
+pub fn spawn_user_hello() -> Option<usize> {
+    spawn_user_blob("uhello", blob(
+        ptr::addr_of!(muse_user_hello_start),
+        ptr::addr_of!(muse_user_hello_end),
+    ))
+}
+
+/// `userbad` command: tries to read kernel memory from ring 3.
+pub fn spawn_user_bad() -> Option<usize> {
+    spawn_user_blob("ubad", blob(
+        ptr::addr_of!(muse_user_bad_start),
+        ptr::addr_of!(muse_user_bad_end),
+    ))
+}
+
+/// `userbusy` command: busy loop that never yields (preemption proof).
+pub fn spawn_user_busy() -> Option<usize> {
+    spawn_user_blob("ubusy", blob(
+        ptr::addr_of!(muse_user_busy_start),
+        ptr::addr_of!(muse_user_busy_end),
+    ))
+}
+
+/// Ring-3 exception: kill only the offending user task, keep the
+/// kernel (and shell) running. Called from the IRQ dispatcher.
+fn handle_user_fault(frame: &InterruptFrame) -> ! {
+    let cr2: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
+    }
+    let cur = current_task_id();
+    crate::klog!(
+        "[user] task {} fault in ring 3: {} vector={} error={:#x} rip={:#x} cr2={:#x} - killing task only",
+        cur,
+        exception_name(frame.vector),
+        frame.vector,
+        frame.error_code,
+        frame.rip,
+        cr2
+    );
+    crate::user_fault_notice(cur, exception_name(frame.vector), cr2);
+    user_task_terminate(128 + frame.vector as i64, "killed by fault");
+}
+
+// Embedded ring-3 programs. Position-independent hand-written asm;
+// they run from the user code page and may only use syscalls.
+// Register convention inside the blobs: rbx/r12-r15 survive syscalls
+// (the kernel stub preserves everything except rax).
+global_asm!(
+    r#"
+    .section .text
+
+    // ---- shared helpers (inlined into each blob via macros) ----
+    .macro USER_WRITE label, len_label
+        mov eax, 0
+        mov edi, 1
+        lea rsi, [rip + \label]
+        lea rdx, [rip + \len_label]
+        sub rdx, rsi
+        syscall
+    .endm
+
+    // print_u64: value in rax; clobbers rax,rcx,rdx,rsi,rdi,r8
+    .macro USER_PRINT_U64
+        lea rsi, [rsp - 32]
+        mov byte ptr [rsi + 31], 0
+        lea r8, [rsi + 31]
+        mov ecx, 10
+    1:
+        xor edx, edx
+        div rcx
+        add dl, 48
+        dec r8
+        mov [r8], dl
+        test rax, rax
+        jnz 1b
+        lea rdx, [rsi + 31]
+        sub rdx, r8
+        mov rsi, r8
+        mov edi, 1
+        xor eax, eax
+        syscall
+    .endm
+
+    // print_i64: value in rax (small negatives only, for -errno)
+    .macro USER_PRINT_I64
+        test rax, rax
+        jns 2f
+        push rax
+        USER_WRITE .Lminus, .Lminus_end
+        pop rax
+        neg rax
+    2:
+        USER_PRINT_U64
+    .endm
+
+    .global muse_user_hello_start
+    .global muse_user_hello_end
+    muse_user_hello_start:
+        USER_WRITE .Lh_hello, .Lh_hello_end
+        mov eax, 1
+        syscall
+        USER_PRINT_U64
+        USER_WRITE .Lh_nl, .Lh_nl_end
+        USER_WRITE .Lh_uptime, .Lh_uptime_end
+        mov eax, 5
+        syscall
+        USER_PRINT_U64
+        USER_WRITE .Lh_ticks, .Lh_ticks_end
+        // write(1, kernel_address, 4) must fail with -EFAULT (-14)
+        USER_WRITE .Lh_badptr, .Lh_badptr_end
+        xor eax, eax
+        mov edi, 1
+        mov esi, 0x100000
+        mov edx, 4
+        syscall
+        USER_PRINT_I64
+        USER_WRITE .Lh_nl, .Lh_nl_end
+        // unknown syscall 999 must fail with -ENOSYS (-38)
+        USER_WRITE .Lh_badsys, .Lh_badsys_end
+        mov eax, 999
+        syscall
+        USER_PRINT_I64
+        USER_WRITE .Lh_nl, .Lh_nl_end
+        xor ebx, ebx
+    .Lh_loop:
+        inc ebx
+        USER_WRITE .Lh_tick, .Lh_tick_end
+        mov eax, ebx
+        USER_PRINT_U64
+        USER_WRITE .Lh_nl, .Lh_nl_end
+        mov eax, 6
+        syscall
+        mov eax, 3
+        mov edi, 400
+        syscall
+        cmp ebx, 5
+        jl .Lh_loop
+        USER_WRITE .Lh_exit, .Lh_exit_end
+        mov eax, 4
+        mov edi, 42
+        syscall
+    .Lh_hang:
+        jmp .Lh_hang
+    .Lh_hello: .ascii "[user] hello from ring 3! pid="
+    .Lh_hello_end:
+    .Lh_uptime: .ascii "[user] uptime_ticks="
+    .Lh_uptime_end:
+    .Lh_ticks: .ascii " ticks\n"
+    .Lh_ticks_end:
+    .Lh_badptr: .ascii "[user] write(kernel ptr) errno="
+    .Lh_badptr_end:
+    .Lh_badsys: .ascii "[user] syscall(999) errno="
+    .Lh_badsys_end:
+    .Lh_tick: .ascii "[user] tick "
+    .Lh_tick_end:
+    .Lh_exit: .ascii "[user] exiting with code 42\n"
+    .Lh_exit_end:
+    .Lh_nl: .ascii "\n"
+    .Lh_nl_end:
+    .Lminus: .ascii "-"
+    .Lminus_end:
+    muse_user_hello_end:
+
+    .global muse_user_bad_start
+    .global muse_user_bad_end
+    muse_user_bad_start:
+        USER_WRITE .Lb_msg, .Lb_msg_end
+        mov rax, [0x100000]
+        // Never reached: the load above faults in ring 3.
+        USER_WRITE .Lb_never, .Lb_never_end
+        mov eax, 4
+        xor edi, edi
+        syscall
+    .Lb_hang:
+        jmp .Lb_hang
+    .Lb_msg: .ascii "[userbad] reading kernel memory at 0x100000...\n"
+    .Lb_msg_end:
+    .Lb_never: .ascii "[userbad] ERROR: kernel memory readable!\n"
+    .Lb_never_end:
+    muse_user_bad_end:
+
+    .global muse_user_busy_start
+    .global muse_user_busy_end
+    muse_user_busy_start:
+        USER_WRITE .Lbusy_msg, .Lbusy_msg_end
+        xor ebx, ebx
+    .Lbusy_loop:
+        inc rbx
+        cmp rbx, 2000000
+        jl .Lbusy_loop
+        xor ebx, ebx
+        mov eax, 6
+        syscall
+        jmp .Lbusy_loop
+    .Lbusy_msg: .ascii "[userbusy] busy loop in ring 3, never yields\n"
+    .Lbusy_msg_end:
+    muse_user_busy_end:
+    "#
+);
+
+// ---------------------------------------------------------------------------
 // Kernel initialisation (called after ExitBootServices, interrupts off)
 // ---------------------------------------------------------------------------
 
@@ -2303,7 +3086,7 @@ pub fn init(info: BootInfo) {
     );
 
     init_gdt();
-    crate::klog!("[kernel] GDT loaded (code=0x08 data=0x10 TSS=0x18, IST1 for #DF)");
+    crate::klog!("[kernel] GDT loaded (kcode=0x08 kdata=0x10 udata=0x18 ucode=0x20 TSS=0x28, IST1 for #DF)");
 
     init_idt();
     crate::klog!("[kernel] IDT loaded (exceptions + IRQ 32..47)");
@@ -2325,6 +3108,8 @@ pub fn init(info: BootInfo) {
     }
 
     init_paging(info);
+
+    init_syscall();
 
     pic_remap();
     pit_init(TIMER_HZ as u32);

@@ -1,4 +1,4 @@
-//! MuseOS 0.4.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.5.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -492,7 +492,7 @@ fn draw_scene(s: &Screen) {
         dot_x += (18 * s.scale) as i32;
     }
     // Title text (vertically centred in the title bar).
-    let title = "MuseOS 0.4.0 - Rust Kernel Shell";
+    let title = "MuseOS 0.5.0 - Rust Kernel Shell";
     let ty = s.win_y + (title_h - 7 * s.scale) / 2;
     s.draw_text(s.win_x + 62 * s.scale, ty, title, COL_WHITE, s.scale);
 
@@ -793,6 +793,52 @@ fn print_locked(s: &str) {
     }
 }
 
+/// Console output for the write syscall: terminal + serial mirror so
+/// user program output is visible in the kernel log too.
+pub(crate) fn user_write(bytes: &[u8]) {
+    // Sanitise: printable ASCII + newline/tab only.
+    let mut buf = [0u8; 1024];
+    let n = bytes.len().min(buf.len());
+    for i in 0..n {
+        let b = bytes[i];
+        buf[i] = if b == b'\n' || b == b'\t' || (0x20..0x7F).contains(&b) {
+            b
+        } else {
+            b'?'
+        };
+    }
+    let text = unsafe { core::str::from_utf8_unchecked(&buf[..n]) };
+    set_color(COL_GREEN);
+    print(text);
+    set_color(COL_WHITE);
+    kernel::serial_write_str("[user-out] ");
+    kernel::serial_write_str(text);
+    if !text.ends_with('\n') {
+        kernel::serial_write_str("\n");
+    }
+}
+
+/// Notice shown when a ring-3 task is killed by a fault.
+pub(crate) fn user_fault_notice(task: usize, name: &str, cr2: u64) {
+    set_color(COL_YELLOW);
+    print("[kernel] user task ");
+    print_u64(task as u64);
+    print(" killed: ");
+    print(name);
+    print(" at cr2=0x");
+    let mut started = false;
+    for i in (0..16).rev() {
+        let d = ((cr2 >> (i * 4)) & 0xF) as u8;
+        if d != 0 || started || i == 0 {
+            started = true;
+            let ch = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
+            print(unsafe { core::str::from_utf8_unchecked(&ch) });
+        }
+    }
+    print(" (shell unaffected)\n");
+    set_color(COL_WHITE);
+}
+
 fn print_u64(v: u64) {
     let mut buf = [0u8; 24];
     let mut i = buf.len();
@@ -925,10 +971,11 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.4.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.5.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
+    print("Ring-3 user mode + syscalls: try 'user', 'userbad', 'userbusy'.\n");
     if let Some(s) = gfx() {
         print("Graphics: GOP framebuffer ");
         print_u32(s.width);
@@ -971,6 +1018,9 @@ fn print_help() {
     print("  ps              list kernel tasks (state/ticks/switches)\n");
     print("  spawn           start demo tasks (2 busy + 1 sleeper)\n");
     print("  kill <id>       kill a task by id (see ps)\n");
+    print("  user            run ring-3 hello program (syscalls)\n");
+    print("  userbad         ring-3 program reads kernel memory (killed)\n");
+    print("  userbusy        ring-3 busy loop (preemption + kill test)\n");
     print("  shutdown        power off (ACPI/QEMU port, alias: halt)\n");
 }
 
@@ -1009,6 +1059,11 @@ fn print_info() {
     }
     print("Kernel  : Rust no_std, zero external crates, ExitBootServices done\n");
     print("CPU     : own GDT+TSS(IST1), IDT exceptions, PIC 32/40, PIT 100Hz\n");
+    if kernel::user_mode_ready() {
+        print("User    : ring 3 + syscall/sysret, per-process page tables\n");
+    } else {
+        print("User    : unavailable (no syscall CPU or firmware page tables)\n");
+    }
     let prot = kernel::protection();
     if prot.own_tables {
         print("Memory  : own page tables, W^X image, null page unmapped\n");
@@ -1177,19 +1232,23 @@ fn print_ps() {
     // Build the whole table first, then print once: other tasks (the
     // sleeper) cannot interleave lines into the middle of the table.
     let mut out = alloc::string::String::new();
-    let _ = writeln!(out, " ID NAME       STATE     TICKS  SWITCH  PROGRESS  STACK");
+    let _ = writeln!(out, " ID NAME       RING STATE     TICKS  SWITCH  PROGRESS  STACK");
     for row in rows.iter().flatten() {
         let _ = writeln!(
             out,
-            "  {} {:<10} {:<10} {:<6} {:<7} {:<9} {}",
+            "  {} {:<10} {:<4} {:<10} {:<6} {:<7} {:<9} {}",
             row.id,
             row.name,
+            if row.user { 3 } else { 0 },
             row.state.name(),
             row.ticks_run,
             row.switches,
             row.progress,
             if row.stack_kib > 0 { "32K" } else { "-" }
         );
+        if row.state == kernel::TaskState::Finished && row.user {
+            let _ = writeln!(out, "    (user task exit_code={})", row.exit_code);
+        }
     }
     let _ = writeln!(out, "total context switches: {}", kernel::total_switches());
     print(&out);
@@ -1213,7 +1272,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.4.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.5.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -1306,6 +1365,30 @@ fn run_command(line: &str) {
                 print("kill failed (usage: kill <id>, shell/idle protected)\n");
             }
         }
+        "user" => match kernel::spawn_user_hello() {
+            Some(id) => {
+                print("spawned ring-3 hello task ");
+                print_u64(id as u64);
+                print(" (write/getpid/uptime/sleep/exit syscalls)\n");
+            }
+            None => print("user spawn failed (user mode unavailable?)\n"),
+        },
+        "userbad" => match kernel::spawn_user_bad() {
+            Some(id) => {
+                print("spawned ring-3 bad task ");
+                print_u64(id as u64);
+                print(" - it will fault reading kernel memory\n");
+            }
+            None => print("userbad spawn failed (user mode unavailable?)\n"),
+        },
+        "userbusy" => match kernel::spawn_user_busy() {
+            Some(id) => {
+                print("spawned ring-3 busy task ");
+                print_u64(id as u64);
+                print(" - never yields; watch ps PROGRESS, kill it\n");
+            }
+            None => print("userbusy spawn failed (user mode unavailable?)\n"),
+        },
         "reboot" => {
             print("Rebooting...\n");
             kernel::reboot();
@@ -1456,7 +1539,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.4.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.5.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
