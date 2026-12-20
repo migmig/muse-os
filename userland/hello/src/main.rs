@@ -447,19 +447,38 @@ fn panic(_info: &PanicInfo) -> ! {
 // Compiler-emitted memory routines (no libc in ring 3 either).
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void {
-    ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n);
+    // Volatile byte loop: a plain copy here can be idiom-recognised
+    // by the compiler into a call to memcpy itself (infinite recursion).
+    let (d, s) = (dst as *mut u8, src as *const u8);
+    for i in 0..n {
+        ptr::write_volatile(d.add(i), ptr::read_volatile(s.add(i)));
+    }
     dst
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void {
-    ptr::copy(src as *const u8, dst as *mut u8, n);
+    let (d, s) = (dst as *mut u8, src as *const u8);
+    if (d as usize) < (s as usize) {
+        for i in 0..n {
+            ptr::write_volatile(d.add(i), ptr::read_volatile(s.add(i)));
+        }
+    } else {
+        for i in (0..n).rev() {
+            ptr::write_volatile(d.add(i), ptr::read_volatile(s.add(i)));
+        }
+    }
     dst
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memset(dst: *mut core::ffi::c_void, c: i32, n: usize) -> *mut core::ffi::c_void {
-    ptr::write_bytes(dst as *mut u8, c as u8, n);
+    // Volatile loop for the same anti-recursion reason as memcpy:
+    // zeroing a big stack array must not call memset from memset.
+    let d = dst as *mut u8;
+    for i in 0..n {
+        ptr::write_volatile(d.add(i), c as u8);
+    }
     dst
 }
 

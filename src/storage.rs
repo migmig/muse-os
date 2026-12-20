@@ -1,5 +1,6 @@
 //! Storage stack: PCI enumeration, a legacy virtio-blk driver
-//! (polling, no interrupts), and a read-only FAT12/16/32 parser.
+//! (polling, no interrupts, read + write + flush), and a FAT12/16/32
+//! parser with write support (create/truncate/grow/delete/mkdir).
 //!
 //! The kernel is identity-mapped in the low 4 GiB, so physical
 //! addresses from the frame allocator can be handed to the device
@@ -76,6 +77,7 @@ const MAX_SECTORS_PER_REQ: usize = 64;
 struct VirtioBlk {
     io_base: u16,
     capacity_sectors: u64,
+    flush_supported: bool,
     queue_size: u16,
     desc: u64,  // descriptor table (phys = virt, identity mapped)
     avail: u64, // available ring
@@ -133,7 +135,7 @@ impl VirtioBlk {
         let mut done = 0usize;
         while done < count {
             let chunk = (count - done).min(MAX_SECTORS_PER_REQ);
-            self.read_chunk(lba + done as u64, chunk)?;
+            self.request_chunk(0, lba + done as u64, chunk, true)?; // T_IN
             let bytes = chunk * 512;
             unsafe {
                 ptr::copy_nonoverlapping(
@@ -147,17 +149,62 @@ impl VirtioBlk {
         Ok(())
     }
 
-    fn read_chunk(&mut self, lba: u64, count: usize) -> Result<(), &'static str> {
-        // Request header: type(0=IN), reserved, sector. Status byte
+    /// Write `buf` (a whole number of 512-byte sectors) at `lba`.
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+        if buf.is_empty() || buf.len() % 512 != 0 {
+            return Err("bad write size");
+        }
+        let count = buf.len() / 512;
+        if lba.checked_add(count as u64).map_or(true, |end| end > self.capacity_sectors) {
+            return Err("write past end of disk");
+        }
+        let mut done = 0usize;
+        while done < count {
+            let chunk = (count - done).min(MAX_SECTORS_PER_REQ);
+            let bytes = chunk * 512;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(done * 512),
+                    self.data_frames as *mut u8,
+                    bytes,
+                );
+            }
+            self.request_chunk(1, lba + done as u64, chunk, false)?; // T_OUT
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Flush the device write cache (VIRTIO_BLK_T_FLUSH), if the
+    /// device offered the feature. No-op otherwise: QEMU's default
+    /// cache mode still persists writes to the image file.
+    fn flush(&mut self) -> Result<(), &'static str> {
+        if !self.flush_supported {
+            return Ok(());
+        }
+        self.request_chunk(4, 0, 0, false) // T_FLUSH, no data descriptor payload
+    }
+
+    /// One virtio-blk request. `count` sectors of data move through
+    /// the DMA bounce buffer; `device_writes` sets VRING_DESC_F_WRITE
+    /// on the data descriptor (reads). count=0 is flush (no data).
+    fn request_chunk(
+        &mut self,
+        req_type: u32,
+        lba: u64,
+        count: usize,
+        device_writes: bool,
+    ) -> Result<(), &'static str> {
+        // Request header: type, reserved, sector. Status byte
         // starts at 0xFF so a device that never writes it is caught.
         unsafe {
             let hdr = self.req_frame as *mut u8;
             ptr::write_bytes(hdr, 0, 512);
-            ptr::write_unaligned(hdr as *mut u32, 0); // VIRTIO_BLK_T_IN
+            ptr::write_unaligned(hdr as *mut u32, req_type);
             ptr::write_unaligned(hdr.add(8) as *mut u64, lba);
             *hdr.add(512) = 0xFF;
-            // Descriptors: 0=header (device reads), 1=data (device
-            // writes), 2=status (device writes).
+            // Descriptors: 0=header (device reads), 1=data, 2=status
+            // (device writes).
             let desc = self.desc as *mut u8;
             let put_desc = |i: usize, addr: u64, len: u32, flags: u16, next: u16| {
                 let d = desc.add(i * 16);
@@ -166,15 +213,18 @@ impl VirtioBlk {
                 ptr::write_unaligned(d.add(12) as *mut u16, flags);
                 ptr::write_unaligned(d.add(14) as *mut u16, next);
             };
-            put_desc(0, self.req_frame, 16, VRING_DESC_F_NEXT, 1);
-            put_desc(
-                1,
-                self.data_frames,
-                (count * 512) as u32,
-                VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
-                2,
-            );
-            put_desc(2, self.req_frame + 512, 1, VRING_DESC_F_WRITE, 0);
+            if count == 0 {
+                // Flush: header + status only, no data descriptor
+                // (a zero-length data segment never completes on QEMU).
+                put_desc(0, self.req_frame, 16, VRING_DESC_F_NEXT, 1);
+                put_desc(1, self.req_frame + 512, 1, VRING_DESC_F_WRITE, 0);
+            } else {
+                put_desc(0, self.req_frame, 16, VRING_DESC_F_NEXT, 1);
+                let data_flags = VRING_DESC_F_NEXT
+                    | if device_writes { VRING_DESC_F_WRITE } else { 0 };
+                put_desc(1, self.data_frames, (count * 512) as u32, data_flags, 2);
+                put_desc(2, self.req_frame + 512, 1, VRING_DESC_F_WRITE, 0);
+            }
             // Available ring: flags=1 (no interrupts), idx, ring[].
             let avail = self.avail as *mut u8;
             ptr::write_unaligned(avail as *mut u16, 1);
@@ -228,6 +278,7 @@ fn virtio_blk_init(bus: u8, dev: u8, func: u8) -> Result<VirtioBlk, &'static str
     let mut blk = VirtioBlk {
         io_base,
         capacity_sectors: 0,
+        flush_supported: false,
         queue_size: 0,
         desc: 0,
         avail: 0,
@@ -251,13 +302,16 @@ fn virtio_blk_init(bus: u8, dev: u8, func: u8) -> Result<VirtioBlk, &'static str
     blk.set_reg8(0x12, VIRTIO_STATUS_ACK);
     blk.set_reg8(0x12, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
 
-    // Feature negotiation: accept nothing optional. Read-only reads
-    // work with a zero feature set on every QEMU version.
+    // Feature negotiation: accept only VIRTIO_BLK_F_FLUSH (bit 9)
+    // when offered, so writes can be flushed to the image; every
+    // other optional feature stays off (polling, no interrupts).
     let host_features = blk.reg32(0x00);
-    blk.set_reg32(0x04, 0);
+    let guest_features = host_features & (1 << 9);
+    blk.flush_supported = guest_features != 0;
+    blk.set_reg32(0x04, guest_features);
     crate::klog!(
-        "[virtio] blk at {:02x}:{:02x}.{} io={:#x} host_features={:#x}",
-        bus, dev, func, io_base, host_features
+        "[virtio] blk at {:02x}:{:02x}.{} io={:#x} host_features={:#x} flush={}",
+        bus, dev, func, io_base, host_features, blk.flush_supported
     );
 
     // Virtqueue 0 layout (legacy: used ring page-aligned).
@@ -367,8 +421,59 @@ fn find_virtio_blk() -> Option<VirtioBlk> {
 }
 
 // ---------------------------------------------------------------------------
-// FAT12/16/32 read-only parser
+// FAT12/16/32 parser + writer
 // ---------------------------------------------------------------------------
+
+/// Filesystem error, mapped to errno by the syscall layer and to a
+/// message by the shell. On-disk corruption is `Corrupt`, device
+/// failure is `Io`; neither ever panics the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsError {
+    NotFound,
+    IsDir,
+    NotDir,
+    NoSpace,
+    Exists,
+    Invalid,
+    TooLarge,
+    Io,
+    Corrupt(&'static str),
+}
+
+impl FsError {
+    pub fn message(self) -> &'static str {
+        match self {
+            FsError::NotFound => "no such file or directory",
+            FsError::IsDir => "is a directory",
+            FsError::NotDir => "not a directory",
+            FsError::NoSpace => "no space left on device",
+            FsError::Exists => "file exists",
+            FsError::Invalid => "invalid argument (names must be 8.3 for create)",
+            FsError::TooLarge => "file too large",
+            FsError::Io => "disk I/O error",
+            FsError::Corrupt(why) => why,
+        }
+    }
+    /// Negative errno for the syscall ABI.
+    pub fn errno(self) -> i64 {
+        match self {
+            FsError::NotFound => -2,   // ENOENT
+            FsError::Io | FsError::Corrupt(_) => -5, // EIO
+            FsError::Exists => -17,    // EEXIST
+            FsError::NotDir => -20,    // ENOTDIR
+            FsError::IsDir => -21,     // EISDIR
+            FsError::Invalid => -22,   // EINVAL
+            FsError::TooLarge => -27,  // EFBIG
+            FsError::NoSpace => -28,   // ENOSPC
+        }
+    }
+}
+
+type FsResult<T> = Result<T, FsError>;
+
+fn io_err(_: &'static str) -> FsError {
+    FsError::Io
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FatKind {
@@ -400,12 +505,21 @@ pub struct DirEntry {
     pub is_dir: bool,
     pub size: u32,
     first_cluster: u32,
+    /// Cluster of the containing directory (0 = root region / FAT32
+    /// root cluster), and byte offsets of this entry and of its LFN
+    /// entry run within that directory's raw bytes. The write path
+    /// uses these to update/delete the entry in place.
+    dir_cluster: u32,
+    entry_off: usize,
+    lfn_off: usize,
 }
 
 struct Fat {
     kind: FatKind,
     part_lba: u64,
     sec_per_clus: u32,
+    nfats: u64,
+    fat_size: u64, // sectors per FAT copy
     fat_start: u64,  // LBA of first FAT (absolute)
     root_start: u64, // LBA of root dir region (FAT12/16)
     root_sectors: u64,
@@ -481,6 +595,8 @@ impl Fat {
             kind,
             part_lba,
             sec_per_clus,
+            nfats,
+            fat_size,
             fat_start,
             root_start,
             root_sectors,
@@ -499,29 +615,29 @@ impl Fat {
     }
 
     /// Next cluster in the chain, reading the FAT from disk.
-    fn next_cluster(&self, blk: &mut VirtioBlk, cluster: u32) -> Result<u32, &'static str> {
+    fn next_cluster(&self, blk: &mut VirtioBlk, cluster: u32) -> FsResult<u32> {
         let mut sector = [0u8; 512];
         match self.kind {
             FatKind::Fat12 => {
                 let off = cluster as u64 + cluster as u64 / 2;
-                blk.read_sectors(self.fat_start + off / 512, 1, &mut sector)?;
+                blk.read_sectors(self.fat_start + off / 512, 1, &mut sector).map_err(io_err)?;
                 let mut val = rd16(&sector, (off % 512) as usize) as u32;
                 if off % 512 == 511 {
                     // Entry straddles the sector boundary.
                     let mut next = [0u8; 512];
-                    blk.read_sectors(self.fat_start + off / 512 + 1, 1, &mut next)?;
+                    blk.read_sectors(self.fat_start + off / 512 + 1, 1, &mut next).map_err(io_err)?;
                     val = (val & 0xFF) | ((next[0] as u32) << 8);
                 }
                 Ok(if cluster & 1 != 0 { val >> 4 } else { val & 0x0FFF })
             }
             FatKind::Fat16 => {
                 let off = cluster as u64 * 2;
-                blk.read_sectors(self.fat_start + off / 512, 1, &mut sector)?;
+                blk.read_sectors(self.fat_start + off / 512, 1, &mut sector).map_err(io_err)?;
                 Ok(rd16(&sector, (off % 512) as usize) as u32)
             }
             FatKind::Fat32 => {
                 let off = cluster as u64 * 4;
-                blk.read_sectors(self.fat_start + off / 512, 1, &mut sector)?;
+                blk.read_sectors(self.fat_start + off / 512, 1, &mut sector).map_err(io_err)?;
                 Ok(rd32(&sector, (off % 512) as usize) & 0x0FFF_FFFF)
             }
         }
@@ -533,7 +649,7 @@ impl Fat {
         blk: &mut VirtioBlk,
         first: u32,
         max: usize,
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> FsResult<Vec<u8>> {
         let mut out = Vec::new();
         let clus_bytes = self.sec_per_clus as usize * 512;
         let mut cluster = first;
@@ -541,10 +657,10 @@ impl Fat {
         while self.valid_cluster(cluster) {
             hops += 1;
             if hops > self.clusters + 2 {
-                return Err("cluster chain loops");
+                return Err(FsError::Corrupt("cluster chain loops"));
             }
             if out.len() + clus_bytes > max {
-                return Err("file too large");
+                return Err(FsError::TooLarge);
             }
             let start = out.len();
             out.resize(start + clus_bytes, 0);
@@ -552,17 +668,18 @@ impl Fat {
                 self.cluster_lba(cluster),
                 self.sec_per_clus as usize,
                 &mut out[start..],
-            )?;
+            )
+            .map_err(io_err)?;
             let next = self.next_cluster(blk, cluster)?;
             if next >= self.kind.eoc() {
                 return Ok(out);
             }
             if next < 2 {
-                return Err("cluster chain hits free/reserved cluster");
+                return Err(FsError::Corrupt("cluster chain hits free/reserved cluster"));
             }
             cluster = next;
         }
-        Err("cluster out of range")
+        Err(FsError::Corrupt("cluster out of range"))
     }
 
     /// Raw directory bytes for root (cluster 0) or a subdirectory.
@@ -570,7 +687,7 @@ impl Fat {
         &self,
         blk: &mut VirtioBlk,
         first_cluster: u32,
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> FsResult<Vec<u8>> {
         const MAX_DIR_BYTES: usize = 1024 * 1024;
         if first_cluster == 0 {
             if self.kind == FatKind::Fat32 {
@@ -579,7 +696,7 @@ impl Fat {
             let sectors = self.root_sectors as usize;
             let mut out = alloc::vec![0u8; sectors * 512];
             // Chunked: read_sectors handles the bounce-buffer limit.
-            blk.read_sectors(self.root_start, sectors, &mut out)?;
+            blk.read_sectors(self.root_start, sectors, &mut out).map_err(io_err)?;
             Ok(out)
         } else {
             self.read_chain(blk, first_cluster, MAX_DIR_BYTES)
@@ -590,12 +707,14 @@ impl Fat {
         &self,
         blk: &mut VirtioBlk,
         first_cluster: u32,
-    ) -> Result<Vec<DirEntry>, &'static str> {
+    ) -> FsResult<Vec<DirEntry>> {
         let raw = self.read_dir_raw(blk, first_cluster)?;
         let mut entries = Vec::new();
         let mut lfn: Vec<u16> = Vec::new();
         let mut lfn_expected: u8 = 0;
-        for chunk in raw.chunks_exact(32) {
+        let mut lfn_off = usize::MAX;
+        for (idx, chunk) in raw.chunks_exact(32).enumerate() {
+            let entry_off = idx * 32;
             let first = chunk[0];
             if first == 0x00 {
                 break; // end of directory
@@ -603,6 +722,7 @@ impl Fat {
             if first == 0xE5 {
                 lfn.clear();
                 lfn_expected = 0;
+                lfn_off = usize::MAX;
                 continue; // deleted
             }
             let attr = chunk[11];
@@ -613,10 +733,12 @@ impl Fat {
                 if is_last {
                     lfn.clear();
                     lfn_expected = seq;
+                    lfn_off = entry_off;
                 }
                 if seq == 0 || seq != lfn_expected || seq > 20 {
                     lfn.clear();
                     lfn_expected = 0;
+                    lfn_off = usize::MAX;
                     continue;
                 }
                 lfn_expected = seq - 1;
@@ -640,6 +762,7 @@ impl Fat {
             if attr & 0x08 != 0 {
                 lfn.clear();
                 lfn_expected = 0;
+                lfn_off = usize::MAX;
                 continue; // volume label
             }
             let name = if !lfn.is_empty() && lfn_expected == 0 {
@@ -658,8 +781,10 @@ impl Fat {
             } else {
                 format_83(chunk)
             };
+            let this_lfn_off = if lfn_off == usize::MAX { entry_off } else { lfn_off };
             lfn.clear();
             lfn_expected = 0;
+            lfn_off = usize::MAX;
             if name.is_empty() {
                 continue;
             }
@@ -673,6 +798,9 @@ impl Fat {
                 is_dir: attr & 0x10 != 0,
                 size: rd32(chunk, 28),
                 first_cluster: cluster_hi | rd16(chunk, 26) as u32,
+                dir_cluster: first_cluster,
+                entry_off,
+                lfn_off: this_lfn_off,
             });
         }
         Ok(entries)
@@ -681,16 +809,19 @@ impl Fat {
     /// Resolve `path` ("/BIN/HELLO.ELF", "HELLO.ELF", "" or "/" for
     /// root). Returns the entry; root is a synthetic dir entry with
     /// first_cluster 0.
-    fn resolve(&self, blk: &mut VirtioBlk, path: &str) -> Result<DirEntry, &'static str> {
+    fn resolve(&self, blk: &mut VirtioBlk, path: &str) -> FsResult<DirEntry> {
         let mut current = DirEntry {
             name: String::from("/"),
             is_dir: true,
             size: 0,
             first_cluster: 0,
+            dir_cluster: 0,
+            entry_off: usize::MAX,
+            lfn_off: usize::MAX,
         };
         for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
             if !current.is_dir {
-                return Err("not a directory");
+                return Err(FsError::NotDir);
             }
             let entries = self.list_dir(blk, current.first_cluster)?;
             let found = entries.into_iter().find(|e| {
@@ -702,10 +833,375 @@ impl Fat {
                     // ".." pointing at cluster 0 means root on FAT.
                     current = e;
                 }
-                None => return Err("no such file or directory"),
+                None => return Err(FsError::NotFound),
             }
         }
         Ok(current)
+    }
+    // -----------------------------------------------------------------
+    // Write path. Strategy: load the whole FAT into memory, mutate
+    // it there, write data clusters first, then store every FAT copy,
+    // then update the directory entry, then flush. No journaling: a
+    // crash mid-write can corrupt the volume (documented limit), but
+    // every structure is validated so a corrupt volume errors out
+    // instead of panicking.
+    // -----------------------------------------------------------------
+
+    fn cluster_bytes(&self) -> usize {
+        self.sec_per_clus as usize * 512
+    }
+
+    fn load_fat(&self, blk: &mut VirtioBlk) -> FsResult<Vec<u8>> {
+        if self.fat_size > 16384 {
+            return Err(FsError::Corrupt("FAT too large to load"));
+        }
+        let mut bytes = alloc::vec![0u8; self.fat_size as usize * 512];
+        blk.read_sectors(self.fat_start, self.fat_size as usize, &mut bytes)
+            .map_err(io_err)?;
+        Ok(bytes)
+    }
+
+    fn store_fat(&self, blk: &mut VirtioBlk, bytes: &[u8]) -> FsResult<()> {
+        for copy in 0..self.nfats {
+            blk.write_sectors(self.fat_start + copy * self.fat_size, bytes)
+                .map_err(io_err)?;
+        }
+        blk.flush().map_err(io_err)
+    }
+
+    fn fat_get(&self, fat: &[u8], cluster: u32) -> u32 {
+        match self.kind {
+            FatKind::Fat12 => {
+                let off = cluster as usize + cluster as usize / 2;
+                if off + 1 >= fat.len() {
+                    return 0x0FFF;
+                }
+                let v = rd16(fat, off) as u32;
+                if cluster & 1 != 0 { v >> 4 } else { v & 0x0FFF }
+            }
+            FatKind::Fat16 => {
+                let off = cluster as usize * 2;
+                if off + 1 >= fat.len() {
+                    return 0xFFFF;
+                }
+                rd16(fat, off) as u32
+            }
+            FatKind::Fat32 => {
+                let off = cluster as usize * 4;
+                if off + 3 >= fat.len() {
+                    return 0x0FFF_FFFF;
+                }
+                rd32(fat, off) & 0x0FFF_FFFF
+            }
+        }
+    }
+
+    fn fat_set(&self, fat: &mut [u8], cluster: u32, val: u32) {
+        match self.kind {
+            FatKind::Fat12 => {
+                let off = cluster as usize + cluster as usize / 2;
+                if off + 1 >= fat.len() {
+                    return;
+                }
+                let cur = rd16(fat, off);
+                let new = if cluster & 1 != 0 {
+                    (cur & 0x000F) | ((val as u16 & 0x0FFF) << 4)
+                } else {
+                    (cur & 0xF000) | (val as u16 & 0x0FFF)
+                };
+                fat[off..off + 2].copy_from_slice(&new.to_le_bytes());
+            }
+            FatKind::Fat16 => {
+                let off = cluster as usize * 2;
+                if off + 1 < fat.len() {
+                    fat[off..off + 2].copy_from_slice(&(val as u16).to_le_bytes());
+                }
+            }
+            FatKind::Fat32 => {
+                let off = cluster as usize * 4;
+                if off + 3 < fat.len() {
+                    let cur = rd32(fat, off);
+                    let new = (cur & 0xF000_0000) | (val & 0x0FFF_FFFF);
+                    fat[off..off + 4].copy_from_slice(&new.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    fn eoc_value(&self) -> u32 {
+        match self.kind {
+            FatKind::Fat12 => 0x0FFF,
+            FatKind::Fat16 => 0xFFFF,
+            FatKind::Fat32 => 0x0FFF_FFFF,
+        }
+    }
+
+    /// Cluster chain from an in-memory FAT (bounded, validated).
+    fn chain_from_fat(&self, fat: &[u8], first: u32) -> FsResult<Vec<u32>> {
+        let mut chain = Vec::new();
+        let mut cluster = first;
+        while self.valid_cluster(cluster) {
+            chain.push(cluster);
+            if chain.len() as u32 > self.clusters + 2 {
+                return Err(FsError::Corrupt("cluster chain loops"));
+            }
+            let next = self.fat_get(fat, cluster);
+            if next >= self.kind.eoc() {
+                return Ok(chain);
+            }
+            if next < 2 {
+                return Err(FsError::Corrupt("cluster chain hits free cluster"));
+            }
+            cluster = next;
+        }
+        if first == 0 {
+            return Ok(chain);
+        }
+        Err(FsError::Corrupt("cluster out of range"))
+    }
+
+    /// Allocate one free cluster: mark EOC in `fat`, zero its data.
+    fn alloc_cluster(&self, blk: &mut VirtioBlk, fat: &mut [u8]) -> FsResult<u32> {
+        for cluster in 2..self.clusters + 2 {
+            if self.fat_get(fat, cluster) == 0 {
+                self.fat_set(fat, cluster, self.eoc_value());
+                let zeros = alloc::vec![0u8; self.cluster_bytes()];
+                blk.write_sectors(self.cluster_lba(cluster), &zeros)
+                    .map_err(io_err)?;
+                return Ok(cluster);
+            }
+        }
+        Err(FsError::NoSpace)
+    }
+
+    fn free_chain(&self, fat: &mut [u8], first: u32) {
+        let mut cluster = first;
+        let mut hops = 0u32;
+        while self.valid_cluster(cluster) {
+            hops += 1;
+            if hops > self.clusters + 2 {
+                break;
+            }
+            let next = self.fat_get(fat, cluster);
+            self.fat_set(fat, cluster, 0);
+            if next >= self.kind.eoc() || next < 2 {
+                break;
+            }
+            cluster = next;
+        }
+    }
+
+    /// Write raw directory bytes back (root region or subdir chain).
+    fn write_dir_raw(
+        &self,
+        blk: &mut VirtioBlk,
+        dir_cluster: u32,
+        raw: &[u8],
+    ) -> FsResult<()> {
+        if dir_cluster == 0 && self.kind != FatKind::Fat32 {
+            if raw.len() != self.root_sectors as usize * 512 {
+                return Err(FsError::Corrupt("root dir size mismatch"));
+            }
+            blk.write_sectors(self.root_start, raw).map_err(io_err)?;
+        } else {
+            let first = if dir_cluster == 0 {
+                self.root_cluster
+            } else {
+                dir_cluster
+            };
+            let fat = self.load_fat(blk)?;
+            let chain = self.chain_from_fat(&fat, first)?;
+            let cb = self.cluster_bytes();
+            if raw.len() > chain.len() * cb {
+                return Err(FsError::Corrupt("dir raw larger than chain"));
+            }
+            for (i, &cluster) in chain.iter().enumerate() {
+                let start = i * cb;
+                if start >= raw.len() {
+                    break;
+                }
+                let end = (start + cb).min(raw.len());
+                // Partial last cluster: pad to a full cluster write
+                // with what is already on disk beyond raw.len().
+                if end - start == cb {
+                    blk.write_sectors(self.cluster_lba(cluster), &raw[start..end])
+                        .map_err(io_err)?;
+                } else {
+                    let mut buf = alloc::vec![0u8; cb];
+                    blk.read_sectors(
+                        self.cluster_lba(cluster),
+                        self.sec_per_clus as usize,
+                        &mut buf,
+                    )
+                    .map_err(io_err)?;
+                    buf[..end - start].copy_from_slice(&raw[start..end]);
+                    blk.write_sectors(self.cluster_lba(cluster), &buf)
+                        .map_err(io_err)?;
+                }
+            }
+        }
+        blk.flush().map_err(io_err)
+    }
+
+    /// DOS date/time from the RTC, clamped to the FAT range.
+    fn dos_timestamp() -> (u16, u16) {
+        let (y, mo, d, h, mi, sec) = crate::kernel::rtc_time();
+        let year = y.clamp(1980, 2107);
+        let date = (((year - 1980) as u16) << 9)
+            | ((mo.clamp(1, 12) as u16) << 5)
+            | (d.clamp(1, 31) as u16);
+        let time = ((h.min(23) as u16) << 11)
+            | ((mi.min(59) as u16) << 5)
+            | ((sec.min(59) / 2) as u16);
+        (date, time)
+    }
+
+    fn stamp_entry(entry: &mut [u8]) {
+        let (date, time) = Self::dos_timestamp();
+        entry[14..16].copy_from_slice(&time.to_le_bytes()); // create time
+        entry[16..18].copy_from_slice(&date.to_le_bytes()); // create date
+        entry[18..20].copy_from_slice(&date.to_le_bytes()); // access date
+        entry[22..24].copy_from_slice(&time.to_le_bytes()); // write time
+        entry[24..26].copy_from_slice(&date.to_le_bytes()); // write date
+    }
+
+    /// Re-read a file's directory entry (size/cluster may have moved
+    /// under us if another fd wrote the same file).
+    fn refresh_entry(
+        &self,
+        blk: &mut VirtioBlk,
+        dir_cluster: u32,
+        entry_off: usize,
+    ) -> FsResult<(u32, u32, bool)> {
+        let raw = self.read_dir_raw(blk, dir_cluster)?;
+        let chunk = raw
+            .get(entry_off..entry_off + 32)
+            .ok_or(FsError::Corrupt("dir entry offset out of range"))?;
+        if chunk[0] == 0xE5 || chunk[0] == 0x00 {
+            return Err(FsError::NotFound);
+        }
+        let hi = if self.kind == FatKind::Fat32 {
+            (rd16(chunk, 20) as u32) << 16
+        } else {
+            0
+        };
+        Ok((
+            hi | rd16(chunk, 26) as u32,
+            rd32(chunk, 28),
+            chunk[11] & 0x10 != 0,
+        ))
+    }
+
+    /// Patch first-cluster + size (+ write timestamp) in place.
+    fn update_entry(
+        &self,
+        blk: &mut VirtioBlk,
+        dir_cluster: u32,
+        entry_off: usize,
+        first_cluster: u32,
+        size: u32,
+    ) -> FsResult<()> {
+        let mut raw = self.read_dir_raw(blk, dir_cluster)?;
+        let chunk = raw
+            .get_mut(entry_off..entry_off + 32)
+            .ok_or(FsError::Corrupt("dir entry offset out of range"))?;
+        if chunk[0] == 0xE5 || chunk[0] == 0x00 {
+            return Err(FsError::NotFound);
+        }
+        chunk[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+        chunk[26..28].copy_from_slice(&(first_cluster as u16).to_le_bytes());
+        chunk[28..32].copy_from_slice(&size.to_le_bytes());
+        let (date, time) = Self::dos_timestamp();
+        chunk[22..24].copy_from_slice(&time.to_le_bytes());
+        chunk[24..26].copy_from_slice(&date.to_le_bytes());
+        self.write_dir_raw(blk, dir_cluster, &raw)
+    }
+
+    /// Create a directory entry in `parent` (8.3 name only). Grows a
+    /// subdirectory chain when full; the FAT12/16 root region is
+    /// fixed-size and reports NoSpace. Returns entry offset.
+    fn create_entry(
+        &self,
+        blk: &mut VirtioBlk,
+        parent: &DirEntry,
+        name11: &[u8; 11],
+        attr: u8,
+        first_cluster: u32,
+        size: u32,
+    ) -> FsResult<usize> {
+        let dir_cluster = parent.first_cluster;
+        let mut raw = self.read_dir_raw(blk, dir_cluster)?;
+        let mut slot = None;
+        for (idx, chunk) in raw.chunks_exact(32).enumerate() {
+            if chunk[0] == 0x00 || chunk[0] == 0xE5 {
+                slot = Some(idx * 32);
+                break;
+            }
+        }
+        let slot = match slot {
+            Some(s) => s,
+            None => {
+                if dir_cluster == 0 && self.kind != FatKind::Fat32 {
+                    return Err(FsError::NoSpace); // fixed root region full
+                }
+                // Grow the directory by one cluster.
+                let first = if dir_cluster == 0 {
+                    self.root_cluster
+                } else {
+                    dir_cluster
+                };
+                let mut fat = self.load_fat(blk)?;
+                let chain = self.chain_from_fat(&fat, first)?;
+                let new_cluster = self.alloc_cluster(blk, &mut fat)?;
+                if let Some(&last) = chain.last() {
+                    self.fat_set(&mut fat, last, new_cluster);
+                }
+                self.store_fat(blk, &fat)?;
+                let old_len = raw.len();
+                raw.resize(old_len + self.cluster_bytes(), 0);
+                old_len
+            }
+        };
+        let entry = &mut raw[slot..slot + 32];
+        for b in entry.iter_mut() {
+            *b = 0;
+        }
+        entry[0..11].copy_from_slice(name11);
+        entry[11] = attr;
+        entry[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+        entry[26..28].copy_from_slice(&(first_cluster as u16).to_le_bytes());
+        entry[28..32].copy_from_slice(&size.to_le_bytes());
+        Self::stamp_entry(entry);
+        self.write_dir_raw(blk, dir_cluster, &raw)?;
+        Ok(slot)
+    }
+
+    /// Split "a/b/c.txt" into ("a/b", "c.txt"); "/" alone is Invalid.
+    fn split_parent(path: &str) -> FsResult<(&str, &str)> {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(FsError::Invalid);
+        }
+        match trimmed.rfind('/') {
+            Some(i) => Ok((&trimmed[..i], &trimmed[i + 1..])),
+            None => Ok(("", trimmed)),
+        }
+    }
+
+    fn resolve_parent<'a>(
+        &self,
+        blk: &mut VirtioBlk,
+        path: &'a str,
+    ) -> FsResult<(DirEntry, &'a str)> {
+        let (parent_path, name) = Self::split_parent(path)?;
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(FsError::Invalid);
+        }
+        let parent = self.resolve(blk, if parent_path.is_empty() { "/" } else { parent_path })?;
+        if !parent.is_dir {
+            return Err(FsError::NotDir);
+        }
+        Ok((parent, name))
     }
 }
 
@@ -823,13 +1319,13 @@ fn mount(blk: &mut VirtioBlk) -> Result<Fat, &'static str> {
 }
 
 fn with_storage<T>(
-    f: impl FnOnce(&mut VirtioBlk, &Fat) -> Result<T, &'static str>,
-) -> Result<T, &'static str> {
+    f: impl FnOnce(&mut VirtioBlk, &Fat) -> FsResult<T>,
+) -> FsResult<T> {
     disk_lock();
     let result = unsafe {
         match (*ptr::addr_of_mut!(STORAGE)).as_mut() {
             Some(s) => f(&mut s.blk, &s.fat),
-            None => Err("no disk mounted (virtio-blk not found)"),
+            None => Err(FsError::Io),
         }
     };
     disk_unlock();
@@ -840,10 +1336,11 @@ pub fn list_dir(path: &str) -> Result<Vec<DirEntry>, &'static str> {
     with_storage(|blk, fat| {
         let entry = fat.resolve(blk, path)?;
         if !entry.is_dir {
-            return Err("not a directory");
+            return Err(FsError::NotDir);
         }
         fat.list_dir(blk, entry.first_cluster)
     })
+    .map_err(|e| e.message())
 }
 
 /// Read a whole file (at most `max` bytes) from the FAT volume.
@@ -851,16 +1348,16 @@ pub fn read_file(path: &str, max: usize) -> Result<Vec<u8>, &'static str> {
     with_storage(|blk, fat| {
         let entry = fat.resolve(blk, path)?;
         if entry.is_dir {
-            return Err("is a directory");
+            return Err(FsError::IsDir);
         }
         if entry.size as usize > max {
-            return Err("file too large");
+            return Err(FsError::TooLarge);
         }
         if entry.size == 0 {
             return Ok(Vec::new());
         }
         if !fat.valid_cluster(entry.first_cluster) {
-            return Err("file has invalid first cluster");
+            return Err(FsError::Corrupt("file has invalid first cluster"));
         }
         let mut data = fat.read_chain(blk, entry.first_cluster, max + 512 * 128)?;
         data.truncate(entry.size as usize);
@@ -870,4 +1367,392 @@ pub fn read_file(path: &str, max: usize) -> Result<Vec<u8>, &'static str> {
         );
         Ok(data)
     })
+    .map_err(|e| e.message())
 }
+
+// ---------------------------------------------------------------------------
+// File API for the syscall layer (open/read/write/unlink/mkdir/stat)
+// ---------------------------------------------------------------------------
+
+/// Convert a name to an 8.3 directory name. Created files are 8.3
+/// only (no LFN creation); lowercase is folded to uppercase, the
+/// usual DOS way. Anything needing LFN is Invalid.
+fn name_to_83(name: &str) -> FsResult<[u8; 11]> {
+    fn valid(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'$' | b'%' | b'\'' | b'-' | b'_' | b'@' | b'~' | b'`' | b'!'
+                    | b'(' | b')' | b'{' | b'}' | b'^' | b'#' | b'&'
+            )
+    }
+    let (stem, ext) = match name.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (name, ""),
+    };
+    if stem.is_empty()
+        || stem.len() > 8
+        || ext.len() > 3
+        || ext.contains('.')
+        || !stem.bytes().all(valid)
+        || !ext.bytes().all(valid)
+    {
+        return Err(FsError::Invalid);
+    }
+    let mut out = [b' '; 11];
+    for (i, b) in stem.bytes().enumerate() {
+        out[i] = b.to_ascii_uppercase();
+    }
+    for (i, b) in ext.bytes().enumerate() {
+        out[8 + i] = b.to_ascii_uppercase();
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct OpenFlags {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub trunc: bool,
+    pub append: bool,
+    pub excl: bool,
+}
+
+/// An open file (or directory) on the FAT volume. The directory
+/// entry location is remembered so size/cluster updates land in
+/// place; there is no inode cache, so two handles to one file see
+/// each other's size changes on the next operation (refresh), but
+/// unlinking a file that is still open makes later ops fail with
+/// NotFound instead of POSIX keep-alive semantics.
+#[derive(Clone)]
+pub struct FileHandle {
+    pub is_dir: bool,
+    pub size: u32,
+    pub readable: bool,
+    pub writable: bool,
+    pub append: bool,
+    first_cluster: u32,
+    dir_cluster: u32,
+    entry_off: usize,
+}
+
+/// Largest file the write path will grow (keeps a runaway writer
+/// from eating the whole disk in one syscall loop).
+const MAX_FILE_SIZE: u64 = 32 * 1024 * 1024;
+
+pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
+    with_storage(|blk, fat| {
+        match fat.resolve(blk, path) {
+            Ok(entry) => {
+                if flags.create && flags.excl {
+                    return Err(FsError::Exists);
+                }
+                if entry.is_dir {
+                    if flags.write || flags.trunc {
+                        return Err(FsError::IsDir);
+                    }
+                    return Ok(FileHandle {
+                        is_dir: true,
+                        size: 0,
+                        readable: flags.read,
+                        writable: false,
+                        append: false,
+                        first_cluster: entry.first_cluster,
+                        dir_cluster: entry.dir_cluster,
+                        entry_off: entry.entry_off,
+                    });
+                }
+                let mut handle = FileHandle {
+                    is_dir: false,
+                    size: entry.size,
+                    readable: flags.read,
+                    writable: flags.write,
+                    append: flags.append,
+                    first_cluster: entry.first_cluster,
+                    dir_cluster: entry.dir_cluster,
+                    entry_off: entry.entry_off,
+                };
+                if flags.trunc && flags.write && (handle.size > 0 || handle.first_cluster != 0) {
+                    let mut fat_bytes = fat.load_fat(blk)?;
+                    fat.free_chain(&mut fat_bytes, handle.first_cluster);
+                    fat.store_fat(blk, &fat_bytes)?;
+                    fat.update_entry(blk, handle.dir_cluster, handle.entry_off, 0, 0)?;
+                    crate::klog!("[fat] truncate {} (was {} bytes)", path, handle.size);
+                    handle.size = 0;
+                    handle.first_cluster = 0;
+                }
+                Ok(handle)
+            }
+            Err(FsError::NotFound) => {
+                if !flags.create {
+                    return Err(FsError::NotFound);
+                }
+                let (parent, name) = fat.resolve_parent(blk, path)?;
+                let name11 = name_to_83(name)?;
+                let entry_off = fat.create_entry(blk, &parent, &name11, 0x20, 0, 0)?;
+                crate::klog!("[fat] create {} in dir cluster {}", path, parent.first_cluster);
+                Ok(FileHandle {
+                    is_dir: false,
+                    size: 0,
+                    readable: flags.read,
+                    writable: flags.write,
+                    append: flags.append,
+                    first_cluster: 0,
+                    dir_cluster: parent.first_cluster,
+                    entry_off,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    })
+}
+
+pub fn fs_read(handle: &mut FileHandle, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+    if handle.is_dir {
+        return Err(FsError::IsDir);
+    }
+    with_storage(|blk, fat| {
+        let (first, size, is_dir) =
+            fat.refresh_entry(blk, handle.dir_cluster, handle.entry_off)?;
+        if is_dir {
+            return Err(FsError::IsDir);
+        }
+        handle.first_cluster = first;
+        handle.size = size;
+        if offset >= size as u64 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf.len().min((size as u64 - offset) as usize);
+        let cb = fat.cluster_bytes();
+        let fat_bytes = fat.load_fat(blk)?;
+        let chain = fat.chain_from_fat(&fat_bytes, first)?;
+        let mut done = 0usize;
+        while done < want {
+            let pos = offset as usize + done;
+            let idx = pos / cb;
+            let within = pos % cb;
+            let cluster = *chain
+                .get(idx)
+                .ok_or(FsError::Corrupt("file chain shorter than size"))?;
+            let mut cluster_buf = alloc::vec![0u8; cb];
+            blk.read_sectors(
+                fat.cluster_lba(cluster),
+                fat.sec_per_clus as usize,
+                &mut cluster_buf,
+            )
+            .map_err(io_err)?;
+            let n = (cb - within).min(want - done);
+            buf[done..done + n].copy_from_slice(&cluster_buf[within..within + n]);
+            done += n;
+        }
+        Ok(done)
+    })
+}
+
+pub fn fs_write(handle: &mut FileHandle, offset: u64, data: &[u8]) -> FsResult<usize> {
+    if handle.is_dir {
+        return Err(FsError::IsDir);
+    }
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let end = offset
+        .checked_add(data.len() as u64)
+        .ok_or(FsError::TooLarge)?;
+    if end > MAX_FILE_SIZE {
+        return Err(FsError::TooLarge);
+    }
+    with_storage(|blk, fat| {
+        let (first, size, is_dir) =
+            fat.refresh_entry(blk, handle.dir_cluster, handle.entry_off)?;
+        if is_dir {
+            return Err(FsError::IsDir);
+        }
+        let cb = fat.cluster_bytes();
+        let mut fat_bytes = fat.load_fat(blk)?;
+        let mut chain = if first == 0 {
+            Vec::new()
+        } else {
+            fat.chain_from_fat(&fat_bytes, first)?
+        };
+        // Grow the chain to cover [0, end).
+        let needed = (end as usize).div_ceil(cb);
+        let old_chain_len = chain.len();
+        while chain.len() < needed {
+            let cluster = fat.alloc_cluster(blk, &mut fat_bytes)?;
+            if let Some(&last) = chain.last() {
+                fat.fat_set(&mut fat_bytes, last, cluster);
+            }
+            chain.push(cluster);
+        }
+        // Write the covered clusters (read-modify-write for partial
+        // clusters; zero the gap between old EOF and offset).
+        let start_idx = offset as usize / cb;
+        for idx in start_idx..needed {
+            let cluster_start = idx * cb;
+            let mut cluster_buf = if idx < old_chain_len {
+                let mut b = alloc::vec![0u8; cb];
+                blk.read_sectors(
+                    fat.cluster_lba(chain[idx]),
+                    fat.sec_per_clus as usize,
+                    &mut b,
+                )
+                .map_err(io_err)?;
+                b
+            } else {
+                alloc::vec![0u8; cb] // freshly allocated: already zeroed
+            };
+            // Zero [size, offset) inside this cluster (sparse gap).
+            let gap_lo = (size as usize).max(cluster_start);
+            let gap_hi = (offset as usize).min(cluster_start + cb);
+            if gap_lo < gap_hi {
+                for b in &mut cluster_buf[gap_lo - cluster_start..gap_hi - cluster_start] {
+                    *b = 0;
+                }
+            }
+            let data_lo = (offset as usize).max(cluster_start);
+            let data_hi = (end as usize).min(cluster_start + cb);
+            if data_lo < data_hi {
+                cluster_buf[data_lo - cluster_start..data_hi - cluster_start]
+                    .copy_from_slice(&data[data_lo - offset as usize..data_hi - offset as usize]);
+            }
+            blk.write_sectors(fat.cluster_lba(chain[idx]), &cluster_buf)
+                .map_err(io_err)?;
+        }
+        // Data first, then FAT copies, then the directory entry.
+        fat.store_fat(blk, &fat_bytes)?;
+        let new_size = (size as u64).max(end) as u32;
+        let new_first = chain.first().copied().unwrap_or(0);
+        fat.update_entry(
+            blk,
+            handle.dir_cluster,
+            handle.entry_off,
+            new_first,
+            new_size,
+        )?;
+        blk.flush().map_err(io_err)?;
+        handle.first_cluster = new_first;
+        handle.size = new_size;
+        crate::klog!(
+            "[fat] write {} bytes at {} -> size {} ({} clusters)",
+            data.len(),
+            offset,
+            new_size,
+            chain.len()
+        );
+        Ok(data.len())
+    })
+}
+
+pub fn fs_unlink(path: &str) -> FsResult<()> {
+    with_storage(|blk, fat| {
+        let entry = fat.resolve(blk, path)?;
+        if entry.is_dir {
+            return Err(FsError::IsDir);
+        }
+        if entry.entry_off == usize::MAX {
+            return Err(FsError::Invalid);
+        }
+        // Mark LFN run + entry deleted, then free the chain.
+        let mut raw = fat.read_dir_raw(blk, entry.dir_cluster)?;
+        let start = entry.lfn_off.min(entry.entry_off);
+        let mut off = start;
+        while off <= entry.entry_off && off + 32 <= raw.len() {
+            raw[off] = 0xE5;
+            off += 32;
+        }
+        fat.write_dir_raw(blk, entry.dir_cluster, &raw)?;
+        let mut fat_bytes = fat.load_fat(blk)?;
+        fat.free_chain(&mut fat_bytes, entry.first_cluster);
+        fat.store_fat(blk, &fat_bytes)?;
+        blk.flush().map_err(io_err)?;
+        crate::klog!("[fat] unlink {} ({} bytes freed)", path, entry.size);
+        Ok(())
+    })
+}
+
+pub fn fs_mkdir(path: &str) -> FsResult<()> {
+    with_storage(|blk, fat| {
+        match fat.resolve(blk, path) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let (parent, name) = fat.resolve_parent(blk, path)?;
+        let name11 = name_to_83(name)?;
+        // Allocate + initialise the directory cluster first so a
+        // failure below can roll the allocation back.
+        let mut fat_bytes = fat.load_fat(blk)?;
+        let cluster = fat.alloc_cluster(blk, &mut fat_bytes)?;
+        let cb = fat.cluster_bytes();
+        let mut raw = alloc::vec![0u8; cb];
+        let dot = |raw: &mut [u8], off: usize, name: &[u8; 11], clus: u32| {
+            raw[off..off + 11].copy_from_slice(name);
+            raw[off + 11] = 0x10;
+            raw[off + 20..off + 22]
+                .copy_from_slice(&((clus >> 16) as u16).to_le_bytes());
+            raw[off + 26..off + 28].copy_from_slice(&(clus as u16).to_le_bytes());
+            Fat::stamp_entry(&mut raw[off..off + 32]);
+        };
+        dot(&mut raw, 0, b".          ", cluster);
+        // ".." cluster 0 means root in our resolver (also on FAT32).
+        dot(&mut raw, 32, b"..         ", parent.first_cluster);
+        let init = blk
+            .write_sectors(fat.cluster_lba(cluster), &raw)
+            .map_err(io_err)
+            .and_then(|_| fat.store_fat(blk, &fat_bytes));
+        if let Err(e) = init {
+            fat.free_chain(&mut fat_bytes, cluster);
+            let _ = fat.store_fat(blk, &fat_bytes);
+            return Err(e);
+        }
+        match fat.create_entry(blk, &parent, &name11, 0x10, cluster, 0) {
+            Ok(_) => {
+                crate::klog!("[fat] mkdir {} (cluster {})", path, cluster);
+                Ok(())
+            }
+            Err(e) => {
+                let mut fat_bytes = fat.load_fat(blk)?;
+                fat.free_chain(&mut fat_bytes, cluster);
+                let _ = fat.store_fat(blk, &fat_bytes);
+                Err(e)
+            }
+        }
+    })
+}
+
+/// (size, is_dir) for stat.
+pub fn fs_stat(path: &str) -> FsResult<(u32, bool)> {
+    with_storage(|blk, fat| {
+        let entry = fat.resolve(blk, path)?;
+        Ok((entry.size, entry.is_dir))
+    })
+}
+
+/// Directory entries for getdents on an open directory handle.
+pub fn fs_list_handle(handle: &FileHandle) -> FsResult<Vec<DirEntry>> {
+    if !handle.is_dir {
+        return Err(FsError::NotDir);
+    }
+    with_storage(|blk, fat| fat.list_dir(blk, handle.first_cluster))
+}
+
+pub fn fs_sync() -> FsResult<()> {
+    with_storage(|blk, _fat| blk.flush().map_err(io_err))
+}
+
+// Shell-facing wrappers (message errors).
+pub fn remove_file(path: &str) -> Result<(), &'static str> {
+    fs_unlink(path).map_err(|e| e.message())
+}
+
+pub fn make_dir(path: &str) -> Result<(), &'static str> {
+    fs_mkdir(path).map_err(|e| e.message())
+}
+
+pub fn sync_disk() -> Result<(), &'static str> {
+    fs_sync().map_err(|e| e.message())
+}
+
+

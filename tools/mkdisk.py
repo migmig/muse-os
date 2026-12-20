@@ -5,13 +5,14 @@ FAT16 파일시스템 이미지를 직접 써서 macOS와 Linux에서 똑같이 
 커널의 virtio-blk + FAT 드라이버가 읽는 디스크이며, 내용은:
 
     /HELLO.ELF        유저랜드 hello (exec 데모)
+    /FILEDEMO.ELF     파일 시스템 콜 + FAT 쓰기 데모
     /README.TXT       안내 텍스트 (cat 데모)
     /long-name.txt    LFN(긴 파일 이름) 테스트 파일
     /BIN/HELLO.ELF    서브디렉터리 안의 복사본
     /BIN/NOTE.TXT     서브디렉터리 텍스트
 
 사용법:
-    python3 tools/mkdisk.py <hello.elf> <출력 이미지> [--size-mib 16]
+    python3 tools/mkdisk.py <hello.elf> [filedemo.elf] <출력 이미지> [--size-mib 16]
 """
 
 import argparse
@@ -46,6 +47,9 @@ Try:
   cat long-name.txt LFN (long file name) test
   exec HELLO.ELF    run the ELF program from disk (ring 3)
   exec BIN/HELLO.ELF hello from a subdirectory
+  exec FILEDEMO.ELF file syscalls + FAT write demo (creates OUTPUT.TXT)
+  cat OUTPUT.TXT    see what filedemo wrote
+  rm OUTPUT.TXT     delete it again
 """
 
 LONG_NAME_TXT = b"""\
@@ -264,21 +268,33 @@ def build_image(root_children, size_mib):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("hello_elf", help="입력 hello.elf 경로")
-    parser.add_argument("image", help="출력 디스크 이미지 경로")
+    parser.add_argument("inputs", nargs="+",
+                        help="hello.elf [filedemo.elf] 출력이미지")
     parser.add_argument("--size-mib", type=int, default=16,
                         help="이미지 크기 MiB (기본 16)")
     args = parser.parse_args(argv)
 
+    if len(args.inputs) == 2:
+        hello_path, image_path = args.inputs
+        filedemo_path = None
+    elif len(args.inputs) == 3:
+        hello_path, filedemo_path, image_path = args.inputs
+    else:
+        parser.error("hello.elf [filedemo.elf] 출력이미지 순서로 지정하세요")
+    args.image = image_path
+
+    def read_input(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        if not data:
+            raise ValueError("입력 파일이 비어 있습니다: %s" % path)
+        return data
+
     try:
-        with open(args.hello_elf, "rb") as f:
-            hello = f.read()
-    except OSError as e:
+        hello = read_input(hello_path)
+        filedemo = read_input(filedemo_path) if filedemo_path else None
+    except (OSError, ValueError) as e:
         print("mkdisk: %s" % e, file=sys.stderr)
-        return 1
-    if not hello:
-        print("mkdisk: 입력 파일이 비어 있습니다: %s" % args.hello_elf,
-              file=sys.stderr)
         return 1
 
     tree = [
@@ -286,6 +302,10 @@ def main(argv):
         Node("README.TXT", data=README_TXT),
         Node("long-name.txt", data=LONG_NAME_TXT,
              long_name="long-name.txt"),
+    ]
+    if filedemo is not None:
+        tree.append(Node("FILEDEMO.ELF", data=filedemo))
+    tree += [
         Node("BIN", children=[
             Node("HELLO.ELF", data=hello),
             Node("NOTE.TXT", data=NOTE_TXT),

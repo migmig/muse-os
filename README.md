@@ -1,10 +1,10 @@
-# MuseOS 0.7.0 — Rust로 만든 진짜 커널
+# MuseOS 0.8.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
 자체 커널로 기계를 인수합니다. 외부 크레이트는 하나도 쓰지 않습니다.
 
-![MuseOS 부팅 화면](boot-screenshot-fat.png)
+![MuseOS 부팅 화면](boot-screenshot-file-demo.png)
 
 ## 부팅 흐름
 
@@ -30,10 +30,12 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    링 3에서 읽으려 하면 페이지 폴트로 그 태스크만 종료됩니다.
    컨텍스트 스위치 때 CR3, TSS.RSP0, syscall 커널 스택이 함께 교체됩니다.
 6. **스토리지 (virtio-blk + FAT)**: PCI를 열거해 레거시 virtio-blk
-   디바이스를 찾고, 폴링 방식 split virtqueue로 섹터를 읽어
-   FAT12/16/32(읽기 전용, LFN·서브디렉터리·MBR 파티션 지원)를
-   마운트합니다. 셸에서 `ls`/`cat`/`exec`으로 디스크 안의 ELF를
-   링 3 프로세스로 실행할 수 있습니다.
+   디바이스를 찾고, 폴링 방식 split virtqueue로 섹터를 읽고 써서
+   (flush 포함) FAT12/16/32(LFN·서브디렉터리·MBR 파티션 지원)를
+   마운트합니다. 셸에서 `ls`/`cat`/`exec`/`rm`/`mkdir`/`sync`을 쓸 수
+   있고, 링 3 프로그램은 파일 시스템 콜로 직접 파일을 만들고
+   쓰고 지웁니다. 쓴 내용은 디스크 이미지에 남아 재부팅 후에도
+   보입니다.
 7. **ELF 로더 + 유저 힙**: 커널이 ELF64(ET_EXEC/ET_DYN)를 직접 파싱·검증해
    세그먼트별 W^X 권한으로 매핑하고, argc/argv/envp/auxv를 스택에 얹어
    링 3으로 진입합니다. 유저 프로그램은 별도 Rust 크레이트
@@ -56,6 +58,8 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `elfbad`(손상된 ELF 3종이 로더 검증에서 거부되는지 확인)
 `ls [경로]`(FAT 디스크 디렉터리 목록) `cat <파일>`(파일 출력)
 `exec <파일> [인자...]`(디스크의 ELF를 링 3로 실행)
+`rm <파일>`(파일 삭제) `mkdir <디렉터리>`(8.3 이름으로 생성)
+`sync`(디스크 쓰기 flush)
 `reboot`(PS/2 컨트롤러 리셋)
 `shutdown`(ACPI/QEMU 전원 포트)
 
@@ -65,10 +69,18 @@ alpha/beta 양쪽의 PROGRESS 카운터가 모두 증가하고 sleeper가 1초�
 
 스토리지 확인법: `make run`이 데이터 디스크(`disk.img`, FAT16)를
 virtio-blk로 붙여 부팅합니다. 배너에 디스크 용량과 마운트된 FAT이
-찍히고, `ls`로 HELLO.ELF/README.TXT/long-name.txt(LFN)/BIN을,
+찍히고, `ls`로 HELLO.ELF/FILEDEMO.ELF/README.TXT/long-name.txt(LFN)/BIN을,
 `cat README.TXT`로 파일 내용을, `exec HELLO.ELF`나
 `exec BIN/HELLO.ELF`로 디스크에서 읽은 ELF 실행을 확인할 수
 있습니다. 없는 파일이나 텍스트 파일 exec는 오류로 거부됩니다.
+
+파일 쓰기 확인법: `exec FILEDEMO.ELF`를 실행하면 링 3 프로그램이
+README.TXT를 읽고, OUTPUT.TXT를 만들어 멀티 클러스터로 쓰고,
+읽어서 바이트 단위로 검증하고, append/lseek/unlink/mkdir/getdents와
+오류 경로(ENOENT/EBADF/EFAULT)까지 22개 검사를 통과한 뒤 종료합니다.
+그다음 `ls`와 `cat OUTPUT.TXT`로 쓴 파일이 보이고, QEMU를 껐다
+켜도(같은 disk.img) OUTPUT.TXT와 DEMODIR/INNER.TXT가 남아 있습니다.
+다시 실행하면 기존 OUTPUT.TXT를 truncate하고 새로 씁니다.
 
 ELF 확인법: `elf`를 실행하면 Rust 유저 프로그램이 링 3에서
 pid/argc/argv0를 찍고, malloc(100) → malloc(204800)으로 brk 힙을
@@ -92,7 +104,7 @@ pid/업타임을 찍고, 잘못된 포인터 write와 없는 시스템 콜이 �
 
 | 번호 | 이름 | 인자 | 반환 |
 |---|---|---|---|
-| 0 | write | fd(1/2), buf, len(≤1024) | 쓴 바이트 수 / -9 EBADF / -14 EFAULT |
+| 0 | write | fd, buf, len | 쓴 바이트 수 / -9 EBADF / -14 EFAULT (fd 1/2 콘솔 ≤1024, 파일 fd는 FAT에 write-through) |
 | 1 | getpid | - | 태스크 id |
 | 2 | yield | - | 0 |
 | 3 | sleep_ms | ms | 0 |
@@ -102,6 +114,29 @@ pid/업타임을 찍고, 잘못된 포인터 write와 없는 시스템 콜이 �
 | 7 | brk | 새 브레이크 주소(0=조회) | 새 브레이크 / 실패 시 기존 브레이크 |
 | 8 | mmap | len, prot(1=R 2=W 4=X) | 주소 / -12 ENOMEM / -22 EINVAL(W+X 등) |
 | 9 | munmap | addr, len | 0 / -22 EINVAL |
+| 10 | open | path, flags | fd / -2 ENOENT / -17 EEXIST / -21 EISDIR / -24 EMFILE |
+| 11 | read | fd, buf, len | 읽은 바이트 수 / -9 EBADF / -14 EFAULT / -21 EISDIR |
+| 12 | close | fd | 0 / -9 EBADF |
+| 13 | lseek | fd, offset, whence(0/1/2) | 새 오프셋 / -22 EINVAL / -29 ESPIPE |
+| 14 | unlink | path | 0 / -2 ENOENT / -21 EISDIR |
+| 15 | mkdir | path | 0 / -17 EEXIST / -22 EINVAL |
+| 16 | stat | path, buf | 0 / -2 ENOENT. buf = {u64 size, u64 is_dir} |
+| 17 | fstat | fd, buf | stat과 같은 구조체 |
+| 18 | getdents | fd(디렉터리), buf, len | 64바이트 레코드들 {char name[48], u64 size, u64 is_dir}의 바이트 수 |
+
+파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 stdin(키보드,
+블로킹 읽기; 셸과 키보드 링을 공유)/stdout/stderr로 시작합니다.
+open 플래그는 Linux 값 그대로입니다: 접근 모드 하위 2비트
+(0=O_RDONLY, 1=O_WRONLY, 2=O_RDWR), O_CREAT=64, O_EXCL=128,
+O_TRUNC=512, O_APPEND=1024. 경로는 NUL 종료 문자열(최대 255바이트)이며
+커널 포인터면 -EFAULT입니다. 새로 만드는 파일/디렉터리 이름은
+8.3 형식만 됩니다(소문자는 대문자로 접힘, LFN 생성 없음).
+파일 쓰기는 write-through입니다: 데이터 클러스터 → FAT 복사본 전부 →
+디렉터리 엔트리 순으로 쓰고 virtio flush까지 마친 뒤 반환하므로,
+close나 종료 시 따로 flush할 게 없습니다. 종료/kill 시 열린 fd는
+전부 닫힙니다. 같은 파일을 두 fd로 열면 크기 변화는 다음 연산 때
+디렉터리 엔트리를 다시 읽어 반영되지만, 열린 파일을 unlink하면
+이후 연산은 -ENOENT입니다(POSIX식 유지 없음).
 
 유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
 검증한 뒤 물리 주소로 복사합니다. 커널 포인터를 넘기면 폴트가 아니라
@@ -158,7 +193,7 @@ filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거�
 ```bash
 make          # 유저랜드 ELF + 커널 빌드 + ESP/데이터 디스크 이미지 생성
 make build    # BOOTX64.EFI만 빌드 (hello.elf 먼저 빌드)
-make userland # 유저랜드 hello.elf만 빌드
+make userland # 유저랜드 ELF(hello/filedemo)만 빌드
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
 make run      # QEMU + UEFI 펌웨어로 부팅 (virtio-blk 데이터 디스크 포함)
@@ -199,27 +234,34 @@ PS/2 키보드가 없는 최신 노트북에서는 입력이 안 될 수 있습�
   스케줄러, 유저 모드(syscall 진입 스텁, 프로세스별 페이지 테이블,
   ELF 매핑, brk/mmap, 내장 링 3 프로그램)
 - `src/elf.rs` — ELF64 파서/검증 (매핑은 kernel.rs)
-- `src/storage.rs` — PCI 열거, 레거시 virtio-blk 드라이버(폴링),
-  FAT12/16/32 읽기 전용 파서 (LFN, 서브디렉터리, MBR 파티션)
+- `src/storage.rs` — PCI 열거, 레거시 virtio-blk 드라이버(폴링,
+  읽기/쓰기/flush), FAT12/16/32 파서+라이터 (LFN 읽기, 서브디렉터리,
+  MBR 파티션, 클러스터 할당/해제, 파일 생성·성장·삭제, mkdir)
 - `userland/hello/` — 링 3 유저 프로그램 (Rust no_std, 자체 링커
   스크립트, syscall 래퍼, brk free-list 힙). 빌드 산출물
   `userland/hello.elf`는 커널에 내장되며 git에는 넣지 않습니다
+- `userland/filedemo/` — 파일 시스템 콜 데모 (open/read/write/
+  append/lseek/unlink/mkdir/getdents + 오류 경로 검증).
+  `FILEDEMO.ELF`로 데이터 디스크에 들어갑니다
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
-- `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO.ELF, README.TXT,
-  long-name.txt, BIN/)를 만드는 Python 스크립트
+- `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO.ELF, FILEDEMO.ELF,
+  README.TXT, long-name.txt, BIN/)를 만드는 Python 스크립트
 
 ## 한계 (아직 없는 것)
 
 - 가상 주소 공간은 여전히 identity 매핑 (KASLR·스택 가드 페이지 없음)
 - APIC 대신 레거시 PIC, 단일 CPU, 태스크 스택 가드 페이지 없음
   (스택 하단 카나리로 감지만)
-- 유저 프로그램은 내장 hello.elf와 디스크의 HELLO.ELF뿐
+- 유저 프로그램은 내장 hello.elf와 디스크의 HELLO/FILEDEMO.ELF뿐
   (fork, 동적 링킹 없음). ELF는 정적 ET_EXEC/ET_DYN만,
-  유저 힙은 brk 최대 4MiB, 파일 디스크립터는 콘솔 write만
-- 스토리지는 레거시 virtio-blk(폴링) + FAT 읽기 전용만
-  (쓰기, AHCI/NVMe/USB 스토리지, 현대 virtio 1.0 없음).
+  유저 힙은 brk 최대 4MiB
+- 스토리지는 레거시 virtio-blk(폴링) + FAT12/16/32 읽기/쓰기만
+  (AHCI/NVMe/USB 스토리지, 현대 virtio 1.0 없음). 새로 만드는 이름은
+  8.3만 되고 LFN 생성은 없습니다. 저널링이 없어 쓰기 도중 크래시가
+  나면 볼륨이 깨질 수 있습니다. 디스크는 하나만 마운트하고,
+  파일 크기 상한은 32MiB입니다.
   `make run`은 `disable-modern=on`으로 레거시 인터페이스를 씁니다
 - 마우스 입력, 네트워크 없음
 - 프레임 할당자는 4GiB까지의 물리 메모리만 관리
@@ -227,5 +269,4 @@ PS/2 키보드가 없는 최신 노트북에서는 입력이 안 될 수 있습�
 ## 다음 단계 로드맵
 
 커널 고위 주소 매핑 → APIC 타이머 → PS/2 마우스 →
-FAT 쓰기/open·read 시스템 콜 → fork/exec →
-우선순위/멀티코어(SMP) 스케줄링
+fork/exec → 우선순위/멀티코어(SMP) 스케줄링

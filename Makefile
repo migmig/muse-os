@@ -4,7 +4,7 @@
 #   make build    BOOTX64.EFI만 빌드 (유저랜드 hello.elf 먼저 빌드)
 #   make userland 유저랜드 ELF만 빌드
 #   make img      muse-os.img (FAT16 ESP) 생성
-#   make disk     disk.img (FAT16 데이터 디스크, HELLO.ELF 포함) 생성
+#   make disk     disk.img (FAT16 데이터 디스크, HELLO/FILEDEMO.ELF 포함) 생성
 #   make run      QEMU + UEFI 펌웨어(OVMF/edk2)로 부팅 (데이터 디스크 포함)
 #   make clean    빌드 산출물 삭제
 #   make help     도움말
@@ -19,6 +19,8 @@ TARGET  := x86_64-unknown-uefi
 USER_TARGET := x86_64-unknown-none
 HELLO_ELF := userland/hello.elf
 HELLO_SRC := userland/hello/target/$(USER_TARGET)/release/hello
+FILEDEMO_ELF := userland/filedemo.elf
+FILEDEMO_SRC := userland/filedemo/target/$(USER_TARGET)/release/filedemo
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
@@ -39,14 +41,20 @@ all: img disk
 
 build: $(EFI)
 
-# 유저랜드 ELF (커널에 include_bytes!로 내장됨)
-userland: $(HELLO_ELF)
+# 유저랜드 ELF (hello는 커널에 include_bytes!로 내장, filedemo는 디스크행)
+userland: $(HELLO_ELF) $(FILEDEMO_ELF)
 
 $(HELLO_ELF): userland/hello/src/main.rs userland/hello/Cargo.toml \
 		userland/hello/linker.ld userland/hello/.cargo/config.toml | check-rust
 	cd userland/hello && cargo build --release
 	cp $(HELLO_SRC) $(HELLO_ELF)
 	@echo "OK: $(HELLO_ELF)"
+
+$(FILEDEMO_ELF): userland/filedemo/src/main.rs userland/filedemo/Cargo.toml \
+		userland/filedemo/linker.ld userland/filedemo/.cargo/config.toml | check-rust
+	cd userland/filedemo && cargo build --release
+	cp $(FILEDEMO_SRC) $(FILEDEMO_ELF)
+	@echo "OK: $(FILEDEMO_ELF)"
 
 img: $(IMG)
 
@@ -60,8 +68,8 @@ $(IMG): $(EFI) tools/mkesp.py | check-python
 
 disk: $(DISK)
 
-$(DISK): $(HELLO_ELF) tools/mkdisk.py | check-python
-	$(PYTHON) tools/mkdisk.py $(HELLO_ELF) $(DISK)
+$(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) tools/mkdisk.py | check-python
+	$(PYTHON) tools/mkdisk.py $(HELLO_ELF) $(FILEDEMO_ELF) $(DISK)
 
 check-rust:
 	@command -v cargo >/dev/null 2>&1 || { \
@@ -161,13 +169,14 @@ run: $(IMG) $(DISK)
 clean:
 	cargo clean 2>/dev/null || rm -rf target
 	(cd userland/hello && cargo clean) 2>/dev/null || rm -rf userland/hello/target
-	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF)
+	(cd userland/filedemo && cargo clean) 2>/dev/null || rm -rf userland/filedemo/target
+	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF)
 
 help:
 	@echo "MuseOS — make 타깃"
 	@echo "  make          커널 빌드 + ESP 이미지 생성 (기본)"
 	@echo "  make build    BOOTX64.EFI만 빌드 (유저랜드 ELF 포함)"
-	@echo "  make userland 유저랜드 hello.elf만 빌드"
+	@echo "  make userland 유저랜드 ELF(hello/filedemo)만 빌드"
 	@echo "  make img      muse-os.img (FAT16 ESP) 생성"
 	@echo "  make disk     disk.img (FAT16 데이터 디스크) 생성"
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 포함)"

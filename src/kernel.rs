@@ -1863,6 +1863,33 @@ pub struct UserSpace {
     pub mmap_next: u64,
 }
 
+/// One open file descriptor. 0/1/2 start as stdin/stdout/stderr
+/// for ring-3 tasks; open() fills the lowest free slot.
+#[derive(Clone)]
+enum OpenFd {
+    Stdin,
+    Stdout,
+    Stderr,
+    File {
+        handle: crate::storage::FileHandle,
+        offset: u64,
+    },
+}
+
+const MAX_FDS: usize = 16;
+
+fn empty_fds() -> [Option<OpenFd>; MAX_FDS] {
+    [const { None }; MAX_FDS]
+}
+
+fn stdio_fds() -> [Option<OpenFd>; MAX_FDS] {
+    let mut fds = empty_fds();
+    fds[0] = Some(OpenFd::Stdin);
+    fds[1] = Some(OpenFd::Stdout);
+    fds[2] = Some(OpenFd::Stderr);
+    fds
+}
+
 struct Task {
     id: usize,
     name: &'static str,
@@ -1892,6 +1919,8 @@ struct Task {
     exit_code: i64,
     /// True for ring-3 tasks (kept after reap clears cr3, for `ps`).
     ring3: bool,
+    /// Open file descriptors (ring-3 tasks; cleared on reap).
+    fds: [Option<OpenFd>; MAX_FDS],
 }
 
 impl Task {
@@ -2068,6 +2097,7 @@ fn init_scheduler() {
             mmap_next: 0,
             exit_code: 0,
             ring3: false,
+            fds: empty_fds(),
         });
         *ptr::addr_of_mut!(CURRENT) = 0;
     }
@@ -2182,6 +2212,7 @@ fn spawn_inner(
                     mmap_next,
                     exit_code: 0,
                     ring3: cr3 != 0,
+                    fds: if cr3 != 0 { stdio_fds() } else { empty_fds() },
                 });
                 slot = Some(i);
                 break;
@@ -2370,6 +2401,11 @@ pub fn reap_finished() {
                     // The finished task is not running, so its CR3 is
                     // not loaded anywhere: freeing its page tables and
                     // user pages here cannot pull the rug out.
+                    // Close any open fds (writes are write-through,
+                    // so closing is just dropping the handles).
+                    for fd in t.fds.iter_mut() {
+                        *fd = None;
+                    }
                     to_free.push((
                         t.stack_base,
                         core::mem::take(&mut t.user_frames),
@@ -2508,6 +2544,21 @@ fn sched_tick() {
 //   7 brk(addr)             -> new break (0 = query; failure = old break)
 //   8 mmap(len, prot)       -> addr / -errno (prot 1=R 2=W 4=X, no W+X)
 //   9 munmap(addr, len)     -> 0 / -errno (mmap region only)
+//  10 open(path, flags)     -> fd / -errno (flags: acc 0/1/2 = R/W/RW,
+//                              O_CREAT 64, O_EXCL 128, O_TRUNC 512,
+//                              O_APPEND 1024; created names must be 8.3)
+//  11 read(fd, buf, len)    -> bytes / -errno (fd 0 = keyboard, blocking)
+//  12 close(fd)             -> 0 / -errno
+//  13 lseek(fd, off, whence)-> new offset / -errno (whence 0/1/2)
+//  14 unlink(path)          -> 0 / -errno
+//  15 mkdir(path)           -> 0 / -errno (8.3 name)
+//  16 stat(path, buf)       -> 0 / -errno; buf = {u64 size, u64 is_dir}
+//  17 fstat(fd, buf)        -> same struct for an open fd
+//  18 getdents(fd, buf, len)-> bytes of 64-byte records
+//                              {char name[48], u64 size, u64 is_dir},
+//                              fd offset = entry index
+//  write(fd,...) is generalised: fd 1/2 console, file fds write to
+//  the FAT disk (write-through, flushed before returning).
 // ---------------------------------------------------------------------------
 
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -2536,12 +2587,24 @@ const SYS_PROGRESS: u64 = 6;
 const SYS_BRK: u64 = 7;
 const SYS_MMAP: u64 = 8;
 const SYS_MUNMAP: u64 = 9;
+const SYS_OPEN: u64 = 10;
+const SYS_READ: u64 = 11;
+const SYS_CLOSE: u64 = 12;
+const SYS_LSEEK: u64 = 13;
+const SYS_UNLINK: u64 = 14;
+const SYS_MKDIR: u64 = 15;
+const SYS_STAT: u64 = 16;
+const SYS_FSTAT: u64 = 17;
+const SYS_GETDENTS: u64 = 18;
 
 const ERR_EBADF: i64 = -9;
 const ERR_EFAULT: i64 = -14;
 const ERR_EINVAL: i64 = -22;
 const ERR_ENOSYS: i64 = -38;
 const ERR_ENOMEM: i64 = -12;
+const ERR_EMFILE: i64 = -24;
+const ERR_ESPIPE: i64 = -29;
+const ERR_ENAMETOOLONG: i64 = -36;
 
 static SYSCALL_READY: AtomicBool = AtomicBool::new(false);
 
@@ -2703,6 +2766,10 @@ pub fn user_mode_ready() -> bool {
 /// Returns the physical address only if every level is present and
 /// user-accessible; kernel pointers therefore never validate.
 fn translate_user(va: u64) -> Option<u64> {
+    translate_user_perm(va, false)
+}
+
+fn translate_user_perm(va: u64, need_write: bool) -> Option<u64> {
     let cur = unsafe { *ptr::addr_of!(CURRENT) };
     let cr3 = unsafe {
         match &(*ptr::addr_of!(TASKS))[cur] {
@@ -2719,6 +2786,9 @@ fn translate_user(va: u64) -> Option<u64> {
             return None;
         }
         if level == 3 {
+            if need_write && entry & PTE_W == 0 {
+                return None;
+            }
             return Some((entry & PTE_ADDR) | (va & (FRAME_SIZE - 1)));
         }
         if entry & PTE_PS != 0 {
@@ -2759,6 +2829,87 @@ fn copy_from_user(dst: &mut [u8], user_ptr: u64, len: usize) -> bool {
     true
 }
 
+/// Copy `src` to user memory, validating every page is present,
+/// user-accessible and writable; writes through the physical
+/// (identity) address like copy_from_user.
+fn copy_to_user(user_ptr: u64, src: &[u8]) -> bool {
+    let len = src.len();
+    let end = match user_ptr.checked_add(len as u64) {
+        Some(e) => e,
+        None => return false,
+    };
+    if user_ptr < USER_BASE || end > USER_LIMIT {
+        return false;
+    }
+    let mut done = 0usize;
+    while done < len {
+        let va = user_ptr + done as u64;
+        let phys = match translate_user_perm(va, true) {
+            Some(p) => p,
+            None => return false,
+        };
+        let chunk = ((FRAME_SIZE - (va & (FRAME_SIZE - 1))) as usize).min(len - done);
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr().add(done), phys as *mut u8, chunk);
+        }
+        done += chunk;
+    }
+    true
+}
+
+/// Check a user range is fully mapped (and writable if asked)
+/// without copying. Used before read() touches the disk so a bad
+/// buffer fails with EFAULT and the fd offset stays put.
+fn validate_user_range(user_ptr: u64, len: usize, writable: bool) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let end = match user_ptr.checked_add(len as u64) {
+        Some(e) => e,
+        None => return false,
+    };
+    if user_ptr < USER_BASE || end > USER_LIMIT {
+        return false;
+    }
+    let mut va = user_ptr & !(FRAME_SIZE - 1);
+    while va < end {
+        if translate_user_perm(va, writable).is_none() {
+            return false;
+        }
+        va += FRAME_SIZE;
+    }
+    true
+}
+
+/// Copy a NUL-terminated path from user memory (max 255 bytes).
+/// Err is a negative errno: EFAULT for kernel/unmapped pointers,
+/// ENAMETOOLONG when no NUL shows up, EINVAL for non-UTF8/empty.
+fn copy_path_from_user(user_ptr: u64) -> Result<alloc::string::String, i64> {
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    loop {
+        if len >= buf.len() {
+            return Err(ERR_ENAMETOOLONG);
+        }
+        let mut byte = [0u8; 1];
+        if !copy_from_user(&mut byte, user_ptr + len as u64, 1) {
+            return Err(ERR_EFAULT);
+        }
+        if byte[0] == 0 {
+            break;
+        }
+        buf[len] = byte[0];
+        len += 1;
+    }
+    if len == 0 {
+        return Err(ERR_EINVAL);
+    }
+    match core::str::from_utf8(&buf[..len]) {
+        Ok(s) => Ok(alloc::string::String::from(s)),
+        Err(_) => Err(ERR_EINVAL),
+    }
+}
+
 /// Terminate the current user task (exit syscall or ring-3 fault).
 /// Never returns: the task is marked finished and we switch away;
 /// its stack and address space are reaped by another task.
@@ -2782,26 +2933,348 @@ fn user_task_terminate(code: i64, why: &str) -> ! {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// File syscalls. The current task's fd table is only ever touched by
+// that task (single CPU; kill/reap clear it from outside only once
+// the task is finished), so handles are cloned out, the disk op runs
+// under the storage lock, and offset/handle are written back.
+// ---------------------------------------------------------------------------
+
+fn current_fd(fd: u64) -> Option<OpenFd> {
+    if fd as usize >= MAX_FDS {
+        return None;
+    }
+    let flags = irq_save();
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let out = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) => t.fds[fd as usize].clone(),
+            None => None,
+        }
+    };
+    irq_restore(flags);
+    out
+}
+
+fn store_fd(fd: u64, value: Option<OpenFd>) {
+    if fd as usize >= MAX_FDS {
+        return;
+    }
+    let flags = irq_save();
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.fds[fd as usize] = value;
+        }
+    }
+    irq_restore(flags);
+}
+
+fn sys_open(path_ptr: u64, flags: u64) -> i64 {
+    let path = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let access = flags & 3;
+    if access == 3 {
+        return ERR_EINVAL;
+    }
+    let open_flags = crate::storage::OpenFlags {
+        read: access == 0 || access == 2,
+        write: access == 1 || access == 2,
+        create: flags & 64 != 0,    // O_CREAT
+        excl: flags & 128 != 0,     // O_EXCL
+        trunc: flags & 512 != 0,    // O_TRUNC
+        append: flags & 1024 != 0,  // O_APPEND
+    };
+    // Check for a free fd before creating/truncating anything.
+    let mut free_fd = None;
+    for fd in 0..MAX_FDS as u64 {
+        if current_fd(fd).is_none() {
+            free_fd = Some(fd);
+            break;
+        }
+    }
+    let fd = match free_fd {
+        Some(f) => f,
+        None => return ERR_EMFILE,
+    };
+    match crate::storage::fs_open(&path, open_flags) {
+        Ok(handle) => {
+            crate::klog!("[file] open {} -> fd {}", path, fd);
+            store_fd(fd, Some(OpenFd::File { handle, offset: 0 }));
+            fd as i64
+        }
+        Err(e) => e.errno(),
+    }
+}
+
+fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    if len > 64 * 1024 {
+        return ERR_EINVAL;
+    }
+    let len = len as usize;
+    match current_fd(fd) {
+        None => ERR_EBADF,
+        Some(OpenFd::Stdout) | Some(OpenFd::Stderr) => ERR_EBADF,
+        Some(OpenFd::Stdin) => {
+            // Blocking keyboard read: wait for the first key, then
+            // collect what is available up to len / newline. The
+            // keyboard ring is shared with the shell (documented).
+            if !validate_user_range(buf_ptr, len, true) {
+                return ERR_EFAULT;
+            }
+            let mut buf = alloc::vec![0u8; len];
+            let mut n = 0usize;
+            while n < len {
+                match read_key() {
+                    Some(b) => {
+                        buf[n] = b;
+                        n += 1;
+                        if b == b'\n' {
+                            break;
+                        }
+                    }
+                    None => {
+                        if n > 0 {
+                            break;
+                        }
+                        sleep_ms(10);
+                    }
+                }
+            }
+            if copy_to_user(buf_ptr, &buf[..n]) {
+                n as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
+        Some(OpenFd::File { mut handle, offset }) => {
+            if !handle.readable {
+                return ERR_EBADF;
+            }
+            if handle.is_dir {
+                return -21; // EISDIR (use getdents)
+            }
+            if !validate_user_range(buf_ptr, len, true) {
+                return ERR_EFAULT;
+            }
+            let mut buf = alloc::vec![0u8; len];
+            match crate::storage::fs_read(&mut handle, offset, &mut buf) {
+                Ok(n) => {
+                    if !copy_to_user(buf_ptr, &buf[..n]) {
+                        return ERR_EFAULT;
+                    }
+                    store_fd(
+                        fd,
+                        Some(OpenFd::File {
+                            handle,
+                            offset: offset + n as u64,
+                        }),
+                    );
+                    n as i64
+                }
+                Err(e) => e.errno(),
+            }
+        }
+    }
+}
+
+fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    if len > 64 * 1024 {
+        return ERR_EINVAL;
+    }
+    let len = len as usize;
+    match current_fd(fd) {
+        None => ERR_EBADF,
+        Some(OpenFd::Stdin) => ERR_EBADF,
+        Some(OpenFd::Stdout) | Some(OpenFd::Stderr) => {
+            if len > 1024 {
+                return ERR_EINVAL; // console writes stay small
+            }
+            let mut buf = [0u8; 1024];
+            if copy_from_user(&mut buf, buf_ptr, len) {
+                crate::user_write(&buf[..len]);
+                len as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
+        Some(OpenFd::File { mut handle, offset }) => {
+            if !handle.writable {
+                return ERR_EBADF;
+            }
+            if handle.is_dir {
+                return -21; // EISDIR
+            }
+            let mut buf = alloc::vec![0u8; len];
+            if !copy_from_user(&mut buf, buf_ptr, len) {
+                return ERR_EFAULT;
+            }
+            let at = if handle.append {
+                handle.size as u64
+            } else {
+                offset
+            };
+            match crate::storage::fs_write(&mut handle, at, &buf) {
+                Ok(n) => {
+                    store_fd(
+                        fd,
+                        Some(OpenFd::File {
+                            handle,
+                            offset: at + n as u64,
+                        }),
+                    );
+                    n as i64
+                }
+                Err(e) => e.errno(),
+            }
+        }
+    }
+}
+
+fn sys_close(fd: u64) -> i64 {
+    match current_fd(fd) {
+        None => ERR_EBADF,
+        Some(_) => {
+            store_fd(fd, None);
+            0
+        }
+    }
+}
+
+fn sys_lseek(fd: u64, off: i64, whence: u64) -> i64 {
+    match current_fd(fd) {
+        None => ERR_EBADF,
+        Some(OpenFd::File { handle, offset }) => {
+            if handle.is_dir && whence != 0 {
+                // Directory offset is a getdents index; only rewind.
+                if off == 0 && whence == 0 {
+                    store_fd(fd, Some(OpenFd::File { handle, offset: 0 }));
+                    return 0;
+                }
+                return ERR_EINVAL;
+            }
+            let base: i64 = match whence {
+                0 => 0,
+                1 => offset as i64,
+                2 => handle.size as i64,
+                _ => return ERR_EINVAL,
+            };
+            let new = base.checked_add(off).unwrap_or(-1);
+            if new < 0 || new > 64 * 1024 * 1024 {
+                return ERR_EINVAL;
+            }
+            store_fd(
+                fd,
+                Some(OpenFd::File {
+                    handle,
+                    offset: new as u64,
+                }),
+            );
+            new
+        }
+        Some(_) => ERR_ESPIPE,
+    }
+}
+
+fn write_stat(buf_ptr: u64, size: u32, is_dir: bool) -> i64 {
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&(size as u64).to_le_bytes());
+    buf[8..16].copy_from_slice(&(is_dir as u64).to_le_bytes());
+    if copy_to_user(buf_ptr, &buf) {
+        0
+    } else {
+        ERR_EFAULT
+    }
+}
+
+fn sys_getdents(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    // 64-byte records: name[48] NUL-padded, u64 size, u64 is_dir.
+    const REC: usize = 64;
+    if len < REC as u64 || len > 64 * 1024 {
+        return ERR_EINVAL;
+    }
+    match current_fd(fd) {
+        None => ERR_EBADF,
+        Some(OpenFd::File { handle, offset }) => {
+            if !handle.is_dir {
+                return -20; // ENOTDIR
+            }
+            let entries = match crate::storage::fs_list_handle(&handle) {
+                Ok(e) => e,
+                Err(e) => return e.errno(),
+            };
+            let max_recs = (len as usize) / REC;
+            let start = offset as usize;
+            if start >= entries.len() {
+                return 0;
+            }
+            let count = max_recs.min(entries.len() - start);
+            let mut buf = alloc::vec![0u8; count * REC];
+            for (i, e) in entries[start..start + count].iter().enumerate() {
+                let rec = &mut buf[i * REC..(i + 1) * REC];
+                let name = e.name.as_bytes();
+                let n = name.len().min(47);
+                rec[..n].copy_from_slice(&name[..n]);
+                rec[48..56].copy_from_slice(&(e.size as u64).to_le_bytes());
+                rec[56..64].copy_from_slice(&(e.is_dir as u64).to_le_bytes());
+            }
+            if !copy_to_user(buf_ptr, &buf) {
+                return ERR_EFAULT;
+            }
+            store_fd(
+                fd,
+                Some(OpenFd::File {
+                    handle,
+                    offset: (start + count) as u64,
+                }),
+            );
+            (count * REC) as i64
+        }
+        Some(_) => -20, // ENOTDIR
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
     let f = unsafe { &mut *frame };
     let ret: i64 = match f.rax {
-        SYS_WRITE => {
-            if f.rdi != 1 && f.rdi != 2 {
-                ERR_EBADF
-            } else if f.rdx > 1024 {
-                ERR_EINVAL
-            } else {
-                let mut buf = [0u8; 1024];
-                let len = f.rdx as usize;
-                if copy_from_user(&mut buf, f.rsi, len) {
-                    crate::user_write(&buf[..len]);
-                    len as i64
-                } else {
-                    ERR_EFAULT
-                }
+        SYS_WRITE => sys_write(f.rdi, f.rsi, f.rdx),
+        SYS_OPEN => sys_open(f.rdi, f.rsi),
+        SYS_READ => sys_read(f.rdi, f.rsi, f.rdx),
+        SYS_CLOSE => sys_close(f.rdi),
+        SYS_LSEEK => sys_lseek(f.rdi, f.rsi as i64, f.rdx),
+        SYS_UNLINK => match copy_path_from_user(f.rdi) {
+            Ok(path) => match crate::storage::fs_unlink(&path) {
+                Ok(()) => 0,
+                Err(e) => e.errno(),
+            },
+            Err(e) => e,
+        },
+        SYS_MKDIR => match copy_path_from_user(f.rdi) {
+            Ok(path) => match crate::storage::fs_mkdir(&path) {
+                Ok(()) => 0,
+                Err(e) => e.errno(),
+            },
+            Err(e) => e,
+        },
+        SYS_STAT => match copy_path_from_user(f.rdi) {
+            Ok(path) => match crate::storage::fs_stat(&path) {
+                Ok((size, is_dir)) => write_stat(f.rsi, size, is_dir),
+                Err(e) => e.errno(),
+            },
+            Err(e) => e,
+        },
+        SYS_FSTAT => match current_fd(f.rdi) {
+            None => ERR_EBADF,
+            Some(OpenFd::File { handle, .. }) => {
+                write_stat(f.rsi, handle.size, handle.is_dir)
             }
-        }
+            Some(_) => write_stat(f.rsi, 0, false),
+        },
+        SYS_GETDENTS => sys_getdents(f.rdi, f.rsi, f.rdx),
         SYS_GETPID => current_task_id() as i64,
         SYS_YIELD => {
             yield_now();
@@ -3729,3 +4202,4 @@ pub fn init(info: BootInfo) {
     sti();
     crate::klog!("[kernel] interrupts enabled (sti) - kernel is live");
 }
+

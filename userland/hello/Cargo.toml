@@ -1,6 +1,6 @@
 [package]
 name = "hello"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "MuseOS userland demo: ELF ring-3 program with brk heap (no external crates)"
 
