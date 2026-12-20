@@ -1,4 +1,4 @@
-//! MuseOS 0.5.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.6.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+mod elf;
 mod font;
 mod kernel;
 
@@ -492,7 +493,7 @@ fn draw_scene(s: &Screen) {
         dot_x += (18 * s.scale) as i32;
     }
     // Title text (vertically centred in the title bar).
-    let title = "MuseOS 0.5.0 - Rust Kernel Shell";
+    let title = "MuseOS 0.6.0 - Rust Kernel Shell";
     let ty = s.win_y + (title_h - 7 * s.scale) / 2;
     s.draw_text(s.win_x + 62 * s.scale, ty, title, COL_WHITE, s.scale);
 
@@ -971,11 +972,12 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.5.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.6.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
     print("Ring-3 user mode + syscalls: try 'user', 'userbad', 'userbusy'.\n");
+    print("ELF loader + user heap: try 'elf' (hello.elf), 'elfbad'.\n");
     if let Some(s) = gfx() {
         print("Graphics: GOP framebuffer ");
         print_u32(s.width);
@@ -1021,6 +1023,8 @@ fn print_help() {
     print("  user            run ring-3 hello program (syscalls)\n");
     print("  userbad         ring-3 program reads kernel memory (killed)\n");
     print("  userbusy        ring-3 busy loop (preemption + kill test)\n");
+    print("  elf             run embedded hello.elf (ELF loader + brk heap)\n");
+    print("  elfbad          corrupt ELF rejection test (loader validation)\n");
     print("  shutdown        power off (ACPI/QEMU port, alias: halt)\n");
 }
 
@@ -1061,6 +1065,7 @@ fn print_info() {
     print("CPU     : own GDT+TSS(IST1), IDT exceptions, PIC 32/40, PIT 100Hz\n");
     if kernel::user_mode_ready() {
         print("User    : ring 3 + syscall/sysret, per-process page tables\n");
+        print("ELF     : ELF64 loader (W^X validation) + brk/mmap user heap\n");
     } else {
         print("User    : unavailable (no syscall CPU or firmware page tables)\n");
     }
@@ -1272,7 +1277,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.5.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.6.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -1389,6 +1394,35 @@ fn run_command(line: &str) {
             }
             None => print("userbusy spawn failed (user mode unavailable?)\n"),
         },
+        "elf" => match kernel::spawn_user_elf() {
+            Ok(id) => {
+                print("spawned ELF hello task ");
+                print_u64(id as u64);
+                print(" (ring 3, brk heap + mmap demo)\n");
+            }
+            Err(why) => {
+                set_color(COL_YELLOW);
+                print("elf load failed: ");
+                print(why);
+                print("\n");
+                set_color(COL_WHITE);
+            }
+        },
+        "elfbad" => {
+            let reasons = kernel::elf_reject_demo();
+            print("corrupt ELF tests (all must be rejected):\n");
+            for (label, why) in [
+                ("truncated", reasons[0]),
+                ("bad magic", reasons[1]),
+                ("W+X segment", reasons[2]),
+            ] {
+                print("  ");
+                print(label);
+                print(" -> rejected: ");
+                print(why);
+                print("\n");
+            }
+        }
         "reboot" => {
             print("Rebooting...\n");
             kernel::reboot();
@@ -1539,7 +1573,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.5.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.6.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

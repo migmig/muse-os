@@ -2,3 +2,5 @@
 *.img
 BOOTX64.EFI
 .ovmf-vars.fd
+userland/hello.elf
+userland/hello/target/

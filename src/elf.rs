@@ -1,0 +1,238 @@
+//! ELF64 loader front-end: parse + validate, no mapping here.
+//!
+//! The kernel (kernel.rs) turns a validated [`ElfImage`] into a user
+//! address space. Validation is deliberately strict — a malformed ELF
+//! must produce a clean `Err`, never a kernel panic:
+//!   * ELF64, little-endian, x86-64, ET_EXEC or ET_DYN (PIE), no PT_INTERP
+//!   * program-header table fully inside the file, bounded count
+//!   * every PT_LOAD: filesz <= memsz, file range inside the image,
+//!     virtual range inside the user window, alignment congruence,
+//!     permission bits sane and never W+X (W^X)
+//!   * entry point inside an executable PT_LOAD
+//!
+//! ET_DYN images linked below the user window are relocated by a load
+//! bias so their lowest segment lands at the window base.
+
+/// One PT_LOAD segment, already relocated by the load bias.
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub filesz: u64,
+    pub offset: u64,
+    /// ELF p_flags: 4=R, 2=W, 1=X.
+    pub flags: u32,
+}
+
+pub const MAX_SEGMENTS: usize = 8;
+
+pub struct ElfImage {
+    pub entry: u64,
+    pub segments: [Segment; MAX_SEGMENTS],
+    pub count: usize,
+    /// Page-aligned end of the highest segment: the initial brk.
+    pub brk_base: u64,
+    pub is_dyn: bool,
+}
+
+const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+fn rd16(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+
+fn rd32(b: &[u8], off: usize) -> Option<u32> {
+    let mut v = [0u8; 4];
+    v.copy_from_slice(b.get(off..off + 4)?);
+    Some(u32::from_le_bytes(v))
+}
+
+fn rd64(b: &[u8], off: usize) -> Option<u64> {
+    let mut v = [0u8; 8];
+    v.copy_from_slice(b.get(off..off + 8)?);
+    Some(u64::from_le_bytes(v))
+}
+
+/// Parse and validate `bytes` as an ELF64 executable whose segments
+/// must land in `[user_base, user_limit)`. `max_span` caps the total
+/// virtual footprint of the loaded image (segments only, not heap).
+pub fn parse(
+    bytes: &[u8],
+    user_base: u64,
+    user_limit: u64,
+    max_span: u64,
+) -> Result<ElfImage, &'static str> {
+    // ---- ELF header (64 bytes) ----
+    if bytes.len() < 64 {
+        return Err("file too small for ELF header");
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err("bad ELF magic");
+    }
+    if bytes[4] != 2 {
+        return Err("not ELF64 (EI_CLASS)");
+    }
+    if bytes[5] != 1 {
+        return Err("not little-endian (EI_DATA)");
+    }
+    if bytes[6] != 1 {
+        return Err("bad EI_VERSION");
+    }
+    let e_type = rd16(bytes, 16).ok_or("truncated header")?;
+    let is_dyn = match e_type {
+        2 => false, // ET_EXEC
+        3 => true,  // ET_DYN
+        _ => return Err("not ET_EXEC/ET_DYN"),
+    };
+    if rd16(bytes, 18).ok_or("truncated header")? != 0x3E {
+        return Err("not x86-64 (e_machine)");
+    }
+    if rd32(bytes, 20).ok_or("truncated header")? != 1 {
+        return Err("bad e_version");
+    }
+    let entry_raw = rd64(bytes, 24).ok_or("truncated header")?;
+    let phoff = rd64(bytes, 32).ok_or("truncated header")?;
+    if rd16(bytes, 52).ok_or("truncated header")? != 64 {
+        return Err("bad e_ehsize");
+    }
+    let phentsize = rd16(bytes, 54).ok_or("truncated header")? as u64;
+    let phnum = rd16(bytes, 56).ok_or("truncated header")? as u64;
+    if phentsize != 56 {
+        return Err("bad e_phentsize");
+    }
+    if phnum == 0 || phnum > 32 {
+        return Err("bad e_phnum");
+    }
+    let ph_end = phoff
+        .checked_add(phnum * phentsize)
+        .ok_or("program header overflow")?;
+    if phoff < 64 || ph_end > bytes.len() as u64 {
+        return Err("program headers outside file");
+    }
+
+    // ---- Program headers: collect PT_LOAD, reject PT_INTERP ----
+    let mut segments = [Segment {
+        vaddr: 0,
+        memsz: 0,
+        filesz: 0,
+        offset: 0,
+        flags: 0,
+    }; MAX_SEGMENTS];
+    let mut count = 0usize;
+    let mut min_vaddr = u64::MAX;
+    for i in 0..phnum {
+        let off = (phoff + i * phentsize) as usize;
+        let p_type = rd32(bytes, off).ok_or("truncated phdr")?;
+        if p_type == PT_INTERP {
+            return Err("PT_INTERP: dynamic linking unsupported");
+        }
+        if p_type != PT_LOAD {
+            continue;
+        }
+        if count >= MAX_SEGMENTS {
+            return Err("too many PT_LOAD segments");
+        }
+        let flags = rd32(bytes, off + 4).ok_or("truncated phdr")?;
+        let offset = rd64(bytes, off + 8).ok_or("truncated phdr")?;
+        let vaddr = rd64(bytes, off + 16).ok_or("truncated phdr")?;
+        let filesz = rd64(bytes, off + 32).ok_or("truncated phdr")?;
+        let memsz = rd64(bytes, off + 40).ok_or("truncated phdr")?;
+        let align = rd64(bytes, off + 48).ok_or("truncated phdr")?;
+        if memsz == 0 {
+            continue;
+        }
+        if filesz > memsz {
+            return Err("segment filesz > memsz");
+        }
+        let file_end = offset.checked_add(filesz).ok_or("segment file overflow")?;
+        if file_end > bytes.len() as u64 {
+            return Err("segment file range outside image");
+        }
+        if align > 1 {
+            if !align.is_power_of_two() || align > 0x10_0000 {
+                return Err("bad segment alignment");
+            }
+            if vaddr % align != offset % align {
+                return Err("segment vaddr/offset not congruent");
+            }
+        }
+        if flags & !(PF_R | PF_W | PF_X) != 0 {
+            return Err("unknown segment permission bits");
+        }
+        if flags & PF_W != 0 && flags & PF_X != 0 {
+            return Err("segment is writable AND executable (W^X)");
+        }
+        if flags == 0 {
+            return Err("segment with no permissions");
+        }
+        vaddr.checked_add(memsz).ok_or("segment vaddr overflow")?;
+        min_vaddr = min_vaddr.min(vaddr & !0xFFF);
+        segments[count] = Segment {
+            vaddr,
+            memsz,
+            filesz,
+            offset,
+            flags,
+        };
+        count += 1;
+    }
+    if count == 0 {
+        return Err("no PT_LOAD segments");
+    }
+
+    // ---- Load bias (ET_DYN linked below the user window) ----
+    let bias = if is_dyn && min_vaddr < user_base {
+        user_base - min_vaddr
+    } else {
+        0
+    };
+    let entry = entry_raw.checked_add(bias).ok_or("entry overflow")?;
+
+    // ---- Relocated ranges must fit the user window + span cap ----
+    let mut highest_end = 0u64;
+    let mut entry_ok = false;
+    for seg in segments[..count].iter_mut() {
+        seg.vaddr = seg.vaddr.checked_add(bias).ok_or("segment vaddr overflow")?;
+        let end = seg
+            .vaddr
+            .checked_add(seg.memsz)
+            .ok_or("segment vaddr overflow")?;
+        if seg.vaddr < user_base || end > user_limit {
+            return Err("segment outside user address window");
+        }
+        if end - user_base > max_span {
+            return Err("image span too large");
+        }
+        highest_end = highest_end.max(end);
+        if seg.flags & PF_X != 0 && entry >= seg.vaddr && entry < end {
+            entry_ok = true;
+        }
+    }
+    if !entry_ok {
+        return Err("entry point not in an executable segment");
+    }
+
+    // Overlapping segment *byte* ranges are always a bug; sharing a
+    // page is handled by the mapper (which checks permission match).
+    for i in 0..count {
+        for j in i + 1..count {
+            let (a, b) = (segments[i], segments[j]);
+            if a.vaddr < b.vaddr + b.memsz && b.vaddr < a.vaddr + a.memsz {
+                return Err("overlapping PT_LOAD segments");
+            }
+        }
+    }
+
+    let brk_base = (highest_end + 0xFFF) & !0xFFF;
+    Ok(ElfImage {
+        entry,
+        segments,
+        count,
+        brk_base,
+        is_dyn,
+    })
+}

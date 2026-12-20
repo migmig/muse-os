@@ -1,7 +1,8 @@
 # MuseOS Makefile — macOS (GNU make 3.81) / Linux 공용
 #
 #   make          커널 빌드 + ESP 이미지 생성 (기본)
-#   make build    BOOTX64.EFI만 빌드
+#   make build    BOOTX64.EFI만 빌드 (유저랜드 hello.elf 먼저 빌드)
+#   make userland 유저랜드 ELF만 빌드
 #   make img      muse-os.img (FAT16 ESP) 생성
 #   make run      QEMU + UEFI 펌웨어(OVMF/edk2)로 부팅
 #   make clean    빌드 산출물 삭제
@@ -14,6 +15,9 @@
 #   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
 
 TARGET  := x86_64-unknown-uefi
+USER_TARGET := x86_64-unknown-none
+HELLO_ELF := userland/hello.elf
+HELLO_SRC := userland/hello/target/$(USER_TARGET)/release/hello
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
@@ -27,15 +31,24 @@ UNAME_M := $(shell uname -m)
 # rustup으로 설치한 cargo가 PATH에 없을 수 있다 (특히 macOS 새 셸)
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all build img run clean help check-rust check-python
+.PHONY: all build img run clean help check-rust check-python userland
 
 all: img
 
 build: $(EFI)
 
+# 유저랜드 ELF (커널에 include_bytes!로 내장됨)
+userland: $(HELLO_ELF)
+
+$(HELLO_ELF): userland/hello/src/main.rs userland/hello/Cargo.toml \
+		userland/hello/linker.ld userland/hello/.cargo/config.toml | check-rust
+	cd userland/hello && cargo build --release
+	cp $(HELLO_SRC) $(HELLO_ELF)
+	@echo "OK: $(HELLO_ELF)"
+
 img: $(IMG)
 
-$(EFI): src/main.rs src/kernel.rs src/font.rs Cargo.toml .cargo/config.toml | check-rust
+$(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs Cargo.toml .cargo/config.toml $(HELLO_ELF) | check-rust
 	cargo build --release
 	cp $(EFI_SRC) $(EFI)
 	@echo "OK: $(EFI)"
@@ -49,10 +62,12 @@ check-rust:
 		echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2; \
 		exit 1; }
 	@if command -v rustup >/dev/null 2>&1; then \
-		rustup target list --installed | grep -qx "$(TARGET)" || { \
-			echo "오류: Rust 타깃 $(TARGET)이 없습니다. 설치하세요:" >&2; \
-			echo "  rustup target add $(TARGET)" >&2; \
-			exit 1; }; \
+		for t in $(TARGET) $(USER_TARGET); do \
+			rustup target list --installed | grep -qx "$$t" || { \
+				echo "오류: Rust 타깃 $$t이(가) 없습니다. 설치하세요:" >&2; \
+				echo "  rustup target add $$t" >&2; \
+				exit 1; }; \
+		done; \
 	fi
 
 check-python:
@@ -136,18 +151,20 @@ run: $(IMG)
 
 clean:
 	cargo clean 2>/dev/null || rm -rf target
-	rm -f $(EFI) $(IMG) $(VARS)
+	(cd userland/hello && cargo clean) 2>/dev/null || rm -rf userland/hello/target
+	rm -f $(EFI) $(IMG) $(VARS) $(HELLO_ELF)
 
 help:
 	@echo "MuseOS — make 타깃"
 	@echo "  make          커널 빌드 + ESP 이미지 생성 (기본)"
-	@echo "  make build    BOOTX64.EFI만 빌드"
+	@echo "  make build    BOOTX64.EFI만 빌드 (유저랜드 ELF 포함)"
+	@echo "  make userland 유저랜드 hello.elf만 빌드"
 	@echo "  make img      muse-os.img (FAT16 ESP) 생성"
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅"
 	@echo "  make clean    빌드 산출물 삭제"
 	@echo ""
 	@echo "준비물:"
-	@echo "  Rust:  rustup target add $(TARGET)"
+	@echo "  Rust:  rustup target add $(TARGET) $(USER_TARGET)"
 	@echo "  QEMU:  macOS 'brew install qemu' / Linux 'sudo apt install qemu-system-x86 ovmf'"
 	@echo "  Python 3 (ESP 이미지 생성, 표준 라이브러리만 사용)"
 	@echo ""

@@ -1,10 +1,10 @@
-# MuseOS 0.5.0 — Rust로 만든 진짜 커널
+# MuseOS 0.6.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
 자체 커널로 기계를 인수합니다. 외부 크레이트는 하나도 쓰지 않습니다.
 
-![MuseOS 부팅 화면](boot-screenshot-user.png)
+![MuseOS 부팅 화면](boot-screenshot-elf.png)
 
 ## 부팅 흐름
 
@@ -29,6 +29,12 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    커널 메모리·프레임버퍼·MMIO는 supervisor 전용으로 매핑돼 있어
    링 3에서 읽으려 하면 페이지 폴트로 그 태스크만 종료됩니다.
    컨텍스트 스위치 때 CR3, TSS.RSP0, syscall 커널 스택이 함께 교체됩니다.
+6. **ELF 로더 + 유저 힙**: 커널이 ELF64(ET_EXEC/ET_DYN)를 직접 파싱·검증해
+   세그먼트별 W^X 권한으로 매핑하고, argc/argv/envp/auxv를 스택에 얹어
+   링 3으로 진입합니다. 유저 프로그램은 별도 Rust 크레이트
+   (`userland/hello`, x86_64-unknown-none, 외부 크레이트 없음)로 빌드돼
+   커널 이미지에 내장되며, `brk` 위에 free-list malloc/free 힙을
+   구현해 힙 성장·병합·축소와 익명 `mmap`/`munmap`을 시연합니다.
 
 ## 명령어
 
@@ -41,12 +47,21 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `user`(링 3 hello 프로그램: write/getpid/uptime/sleep/exit 시스템 콜)
 `userbad`(링 3에서 커널 메모리 읽기 시도 → 폴트로 태스크만 종료)
 `userbusy`(링 3 바쁜 루프: 선점 확인 + `kill` 대상)
+`elf`(내장 hello.elf 실행: ELF 로더 + brk 힙 malloc/free + mmap 데모)
+`elfbad`(손상된 ELF 3종이 로더 검증에서 거부되는지 확인)
 `reboot`(PS/2 컨트롤러 리셋)
 `shutdown`(ACPI/QEMU 전원 포트)
 
 선점 확인법: `spawn` 후 `ps`를 몇 번 실행하면, yield를 전혀 하지 않는
 alpha/beta 양쪽의 PROGRESS 카운터가 모두 증가하고 sleeper가 1초마다
 `[sleeper] wake`를 찍습니다. 그 와중에도 셸 입력은 계속 동작합니다.
+
+ELF 확인법: `elf`를 실행하면 Rust 유저 프로그램이 링 3에서
+pid/argc/argv0를 찍고, malloc(100) → malloc(204800)으로 brk 힙을
+키우고 체크섬을 검증한 뒤, free로 힙을 커널에 반납(brk 축소)하고,
+mmap/munmap과 W+X mmap 거부까지 보여준 뒤 exit 코드 7로 종료합니다.
+`elfbad`는 잘린 파일·잘못된 매직·W+X 세그먼트가 각각 거부 사유와
+함께 표시됩니다.
 
 유저 모드 확인법: `user`를 실행하면 링 3 프로그램이 시스템 콜만으로
 pid/업타임을 찍고, 잘못된 포인터 write와 없는 시스템 콜이 각각
@@ -70,16 +85,30 @@ pid/업타임을 찍고, 잘못된 포인터 write와 없는 시스템 콜이 �
 | 4 | exit | code | (돌아오지 않음) |
 | 5 | uptime_ticks | - | 부팅 후 PIT 틱 |
 | 6 | progress | - | `ps` PROGRESS 카운터 증가 후 값 |
+| 7 | brk | 새 브레이크 주소(0=조회) | 새 브레이크 / 실패 시 기존 브레이크 |
+| 8 | mmap | len, prot(1=R 2=W 4=X) | 주소 / -12 ENOMEM / -22 EINVAL(W+X 등) |
+| 9 | munmap | addr, len | 0 / -22 EINVAL |
 
 유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
 검증한 뒤 물리 주소로 복사합니다. 커널 포인터를 넘기면 폴트가 아니라
 -EFAULT가 돌아옵니다.
 
-유저 주소 공간 (프로세스별 PML4, 커널 매핑은 supervisor 전용으로 복제):
+유저 주소 공간 (프로세스별 PML4, 커널 매핑은 supervisor 전용으로 복제,
+32MiB 윈도우):
 
-- `0x8000000000` 코드 페이지 (R-X, user) — 내장 프로그램
-- `0x80000FB000` 가드 페이지 (미매핑)
-- `0x80000FC000`~`0x8000100000` 스택 4페이지 (RW, NX, user)
+- `0x8000000000`~ ELF 세그먼트 (text R-X, rodata R, data/bss RW+NX)
+  또는 내장 asm 블롭 코드 페이지 (R-X)
+- 이미지 끝 ~ +4MiB `brk` 힙 (RW, NX, 페이지 단위 성장/축소, 0으로 채움)
+- `0x8010000000`~ 익명 `mmap` 영역 (스택 가드 전까지 bump 할당)
+- `0x801FFB000` 가드 페이지 (미매핑)
+- `0x801FFC000`~`0x8020000000` 스택 4페이지 (RW, NX, user)
+
+ELF 로더 검증: ELF64/리틀엔디언/x86-64, ET_EXEC/ET_DYN(PIE는 로드
+바이어스 재배치), PT_INTERP 거부, 프로그램 헤더·세그먼트 파일 범위,
+filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거부,
+진입점이 실행 가능 세그먼트 안인지, 세그먼트 겹침 거부. 어느 하나라도
+어긋나면 패닉 없이 오류로 거부합니다 (`elfbad`로 확인 가능).
+공유 페이지에 서로 다른 권한이 걸리면 역시 거부합니다.
 
 치명적 CPU 예외(#PF/#GP/#DF 등)는 레지스터 덤프를 시리얼과 화면에
 찍고 멈춥니다. 패닉도 마찬가지입니다. 단, 링 3에서 난 예외는 해당
@@ -104,15 +133,18 @@ pid/업타임을 찍고, 잘못된 포인터 write와 없는 시스템 콜이 �
 
 준비물:
 
-- Rust (rustup) + UEFI 타깃: `rustup target add x86_64-unknown-uefi`
+- Rust (rustup) + 타깃 2개:
+  `rustup target add x86_64-unknown-uefi x86_64-unknown-none`
+  (뒤쪽은 유저랜드 ELF 빌드용)
 - Python 3 — ESP 이미지 생성용 (표준 라이브러리만 사용, mtools 불필요)
 - QEMU + UEFI 펌웨어
   - macOS: `brew install qemu` (edk2 펌웨어가 함께 설치됨)
   - Linux: `sudo apt install qemu-system-x86 ovmf`
 
 ```bash
-make          # 커널 빌드 + ESP 이미지(muse-os.img) 생성
-make build    # BOOTX64.EFI만 빌드
+make          # 유저랜드 ELF + 커널 빌드 + ESP 이미지(muse-os.img) 생성
+make build    # BOOTX64.EFI만 빌드 (hello.elf 먼저 빌드)
+make userland # 유저랜드 hello.elf만 빌드
 make img      # ESP 이미지만 생성
 make run      # QEMU + UEFI 펌웨어로 부팅
 make clean    # 빌드 산출물 삭제
@@ -150,7 +182,11 @@ PS/2 키보드가 없는 최신 노트북에서는 입력이 안 될 수 있습�
 - `src/kernel.rs` — GDT/IDT/인터럽트 스텁(global_asm), PIC/PIT,
   PS/2 키보드, 시리얼, 프레임·힙 할당자, RTC, 전원 제어,
   스케줄러, 유저 모드(syscall 진입 스텁, 프로세스별 페이지 테이블,
-  내장 링 3 프로그램)
+  ELF 매핑, brk/mmap, 내장 링 3 프로그램)
+- `src/elf.rs` — ELF64 파서/검증 (매핑은 kernel.rs)
+- `userland/hello/` — 링 3 유저 프로그램 (Rust no_std, 자체 링커
+  스크립트, syscall 래퍼, brk free-list 힙). 빌드 산출물
+  `userland/hello.elf`는 커널에 내장되며 git에는 넣지 않습니다
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
@@ -160,13 +196,15 @@ PS/2 키보드가 없는 최신 노트북에서는 입력이 안 될 수 있습�
 - 가상 주소 공간은 여전히 identity 매핑 (KASLR·스택 가드 페이지 없음)
 - APIC 대신 레거시 PIC, 단일 CPU, 태스크 스택 가드 페이지 없음
   (스택 하단 카나리로 감지만)
-- 유저 프로그램은 커널에 내장된 asm 블롭뿐 (ELF 로더·fork/exec 없음,
-  유저 힙/파일 디스크립터 없음)
+- 유저 프로그램은 커널 이미지에 내장된 hello.elf 하나뿐
+  (파일시스템에서 exec, fork, 동적 링킹 없음). ELF는 정적
+  ET_EXEC/ET_DYN만, 유저 힙은 brk 최대 4MiB, 파일 디스크립터는
+  콘솔 write만
 - 파일시스템 드라이버, 마우스 입력, 네트워크 없음
 - 프레임 할당자는 4GiB까지의 물리 메모리만 관리
 
 ## 다음 단계 로드맵
 
-ELF 로더와 유저 힙 → 커널 고위 주소 매핑 → APIC 타이머 →
-PS/2 마우스 → ATA/NVMe 드라이버와 FAT 읽기 →
+커널 고위 주소 매핑 → APIC 타이머 → PS/2 마우스 →
+ATA/NVMe 드라이버와 FAT 읽기(파일시스템 exec) → fork/exec →
 우선순위/멀티코어(SMP) 스케줄링

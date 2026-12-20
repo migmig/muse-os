@@ -1843,11 +1843,19 @@ impl TaskState {
     }
 }
 
-/// Frames owned by a user process (page tables + code + stack),
-/// freed on reap. Fixed-size: the user address-space layout is fixed.
-const MAX_USER_FRAMES: usize = 9;
+/// Everything needed to run (and later reap) a ring-3 process.
+/// Owned frames are tracked dynamically: ELF segments + page tables +
+/// stack + however many heap (brk) / mmap pages it grows into.
+pub struct UserSpace {
+    pub cr3: u64,
+    pub frames: alloc::vec::Vec<u64>,
+    pub entry: u64,
+    pub rsp: u64,
+    pub brk_base: u64, // 0 = no heap (embedded asm blobs)
+    pub brk_max: u64,
+    pub mmap_next: u64,
+}
 
-#[derive(Clone, Copy)]
 struct Task {
     id: usize,
     name: &'static str,
@@ -1864,8 +1872,16 @@ struct Task {
     /// 0 = kernel thread (kernel CR3); otherwise the user process's
     /// own PML4 physical address, loaded into CR3 on switch.
     cr3: u64,
-    user_frames: [u64; MAX_USER_FRAMES],
-    user_frame_count: usize,
+    user_frames: alloc::vec::Vec<u64>,
+    /// Ring-3 entry point / initial user RSP (user tasks only).
+    entry: u64,
+    user_rsp: u64,
+    /// Program break state for the brk syscall (0 base = no heap).
+    brk_base: u64,
+    brk_cur: u64,
+    brk_max: u64,
+    /// Next anonymous-mmap address (bump allocator region).
+    mmap_next: u64,
     exit_code: i64,
     /// True for ring-3 tasks (kept after reap clears cr3, for `ps`).
     ring3: bool,
@@ -1892,7 +1908,7 @@ pub struct TaskInfo {
     pub exit_code: i64,
 }
 
-static mut TASKS: [Option<Task>; MAX_TASKS] = [None; MAX_TASKS];
+static mut TASKS: [Option<Task>; MAX_TASKS] = [const { None }; MAX_TASKS];
 static mut CURRENT: usize = 0;
 static mut SCHED_STARTED: bool = false;
 static mut QUANTUM_LEFT: u64 = QUANTUM_TICKS;
@@ -2036,8 +2052,13 @@ fn init_scheduler() {
             // enters ring 3, so RSP0 is never actually loaded for it.
             kstack_top: ptr::addr_of!(KERNEL_STACK) as u64 + 16384,
             cr3: 0,
-            user_frames: [0; MAX_USER_FRAMES],
-            user_frame_count: 0,
+            user_frames: alloc::vec::Vec::new(),
+            entry: 0,
+            user_rsp: 0,
+            brk_base: 0,
+            brk_cur: 0,
+            brk_max: 0,
+            mmap_next: 0,
             exit_code: 0,
             ring3: false,
         });
@@ -2061,16 +2082,33 @@ pub fn spawn(name: &'static str, entry: fn(u64), arg: u64) -> Option<usize> {
     spawn_inner(name, entry, arg, None)
 }
 
-/// `user` carries (cr3, owned frames, frame count) for a ring-3 task;
-/// on failure the caller still owns those frames.
+/// Free every frame a user address space owns.
+fn free_user_frames(frames: &[u64]) {
+    for f in frames {
+        if *f != 0 {
+            let _ = free_frames_at(*f, 1);
+        }
+    }
+}
+
+/// `user` carries the address space for a ring-3 task; on failure its
+/// frames are freed here, so the caller never has to clean up.
 fn spawn_inner(
     name: &'static str,
     entry: fn(u64),
     arg: u64,
-    user: Option<(u64, [u64; MAX_USER_FRAMES], usize)>,
+    mut user: Option<UserSpace>,
 ) -> Option<usize> {
     reap_finished();
-    let stack_base = alloc_frames(TASK_STACK_FRAMES)?;
+    let stack_base = match alloc_frames(TASK_STACK_FRAMES) {
+        Some(b) => b,
+        None => {
+            if let Some(u) = user.take() {
+                free_user_frames(&u.frames);
+            }
+            return None;
+        }
+    };
     let stack_top = stack_base + (TASK_STACK_FRAMES as u64) * FRAME_SIZE;
     // Plant the initial context frame (see muse_context_switch pops):
     //   [rsp] xmm6-15 area (160 B), r15, r14, r13, r12, rsi, rdi,
@@ -2103,10 +2141,19 @@ fn spawn_inner(
                 Some(t) => t.state == TaskState::Finished && t.stack_base == 0,
             };
             if free {
-                let (cr3, user_frames, user_frame_count) = match user {
-                    Some((c, f, n)) => (c, f, n),
-                    None => (0, [0; MAX_USER_FRAMES], 0),
-                };
+                let (cr3, user_frames, uentry, ursp, brk_base, brk_max, mmap_next) =
+                    match user.take() {
+                        Some(u) => (
+                            u.cr3,
+                            u.frames,
+                            u.entry,
+                            u.rsp,
+                            u.brk_base,
+                            u.brk_max,
+                            u.mmap_next,
+                        ),
+                        None => (0, alloc::vec::Vec::new(), 0, 0, 0, 0, 0),
+                    };
                 tasks[i] = Some(Task {
                     id: i,
                     name,
@@ -2120,7 +2167,12 @@ fn spawn_inner(
                     kstack_top: stack_top,
                     cr3,
                     user_frames,
-                    user_frame_count,
+                    entry: uentry,
+                    user_rsp: ursp,
+                    brk_base,
+                    brk_cur: brk_base,
+                    brk_max,
+                    mmap_next,
                     exit_code: 0,
                     ring3: cr3 != 0,
                 });
@@ -2137,6 +2189,9 @@ fn spawn_inner(
         }
         None => {
             let _ = free_frames_at(stack_base, TASK_STACK_FRAMES);
+            if let Some(u) = user.take() {
+                free_user_frames(&u.frames);
+            }
             None
         }
     }
@@ -2282,9 +2337,9 @@ pub fn kill(id: usize) -> bool {
 pub fn reap_finished() {
     let flags = irq_save();
     let cur = unsafe { *ptr::addr_of!(CURRENT) };
-    // (kernel stack base, user frames, user frame count)
-    let mut to_free = [(0u64, [0u64; MAX_USER_FRAMES], 0usize); MAX_TASKS];
-    let mut n = 0;
+    // (kernel stack base, owned user frames)
+    let mut to_free: alloc::vec::Vec<(u64, alloc::vec::Vec<u64>)> =
+        alloc::vec::Vec::new();
     unsafe {
         let tasks = &mut *ptr::addr_of_mut!(TASKS);
         for i in 0..MAX_TASKS {
@@ -2293,7 +2348,7 @@ pub fn reap_finished() {
             }
             if let Some(t) = &mut tasks[i] {
                 if t.state == TaskState::Finished
-                    && (t.stack_base != 0 || t.user_frame_count != 0)
+                    && (t.stack_base != 0 || !t.user_frames.is_empty())
                 {
                     if t.stack_base != 0 {
                         let canary_ok =
@@ -2308,23 +2363,23 @@ pub fn reap_finished() {
                     // The finished task is not running, so its CR3 is
                     // not loaded anywhere: freeing its page tables and
                     // user pages here cannot pull the rug out.
-                    to_free[n] = (t.stack_base, t.user_frames, t.user_frame_count);
-                    n += 1;
+                    to_free.push((
+                        t.stack_base,
+                        core::mem::take(&mut t.user_frames),
+                    ));
                     t.stack_base = 0;
                     t.rsp = 0;
                     t.cr3 = 0;
-                    t.user_frames = [0; MAX_USER_FRAMES];
-                    t.user_frame_count = 0;
                 }
             }
         }
     }
     irq_restore(flags);
-    for (base, frames, count) in to_free[..n].iter() {
+    for (base, frames) in to_free.iter() {
         if *base != 0 {
             let _ = free_frames_at(*base, TASK_STACK_FRAMES);
         }
-        for f in frames[..*count].iter() {
+        for f in frames.iter() {
             if *f != 0 {
                 let _ = free_frames_at(*f, 1);
             }
@@ -2421,10 +2476,12 @@ fn sched_tick() {
 // memory, the framebuffer and MMIO are mapped but ring 3 cannot touch
 // them (U/S=0 at every leaf). User pages live in a separate PML4 slot:
 //
-//   0x0000_0080_0000_0000  code page (R-X, user), the embedded program
-//   0x0000_0080_000F_B000  guard page (not mapped)
-//   0x0000_0080_000F_C000  stack, 4 pages (RW, NX, user)
-//   0x0000_0080_0010_0000  stack top (initial RSP)
+//   0x0000_0080_0000_0000  ELF segments / embedded blob code (W^X per segment)
+//   ...                    brk heap right after the image (RW, NX, grows up)
+//   0x0000_0080_0100_0000  anonymous mmap region (bump, up to stack guard)
+//   0x0000_0080_01FF_B000  guard page (not mapped)
+//   0x0000_0080_01FF_C000  stack, 4 pages (RW, NX, user)
+//   0x0000_0080_0200_0000  stack top / user window limit (32 MiB window)
 //
 // CR3 is switched in schedule_locked(); TSS.RSP0 and the syscall stack
 // slot follow the current task, so interrupts and syscalls from ring 3
@@ -2441,13 +2498,26 @@ fn sched_tick() {
 //   4 exit(code)            -> never returns
 //   5 uptime_ticks()        -> PIT ticks since boot
 //   6 progress()            -> bump ps PROGRESS counter, returns it
+//   7 brk(addr)             -> new break (0 = query; failure = old break)
+//   8 mmap(len, prot)       -> addr / -errno (prot 1=R 2=W 4=X, no W+X)
+//   9 munmap(addr, len)     -> 0 / -errno (mmap region only)
 // ---------------------------------------------------------------------------
 
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
 const USER_CODE_VA: u64 = USER_BASE;
-const USER_STACK_TOP: u64 = USER_BASE + 0x10_0000;
+/// End of the user window (exclusive). Everything user-accessible
+/// lives in [USER_BASE, USER_LIMIT); the stack top is the limit.
+const USER_LIMIT: u64 = USER_BASE + 0x200_0000; // 32 MiB window
+const USER_STACK_TOP: u64 = USER_LIMIT;
 const USER_STACK_PAGES: u64 = 4;
 const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_PAGES * FRAME_SIZE;
+const USER_STACK_GUARD: u64 = USER_STACK_BASE - FRAME_SIZE;
+/// ELF image footprint cap (segments only) and brk heap cap.
+const ELF_MAX_SPAN: u64 = 0x80_0000; // 8 MiB
+const BRK_MAX_SIZE: u64 = 0x40_0000; // 4 MiB of heap pages
+/// Anonymous mmap bump region: [USER_MMAP_BASE, USER_STACK_GUARD).
+const USER_MMAP_BASE: u64 = USER_BASE + 0x100_0000; // +16 MiB
+const MMAP_MAX_LEN: u64 = 0x40_0000; // 4 MiB per mapping
 
 const SYS_WRITE: u64 = 0;
 const SYS_GETPID: u64 = 1;
@@ -2456,11 +2526,15 @@ const SYS_SLEEP_MS: u64 = 3;
 const SYS_EXIT: u64 = 4;
 const SYS_UPTIME: u64 = 5;
 const SYS_PROGRESS: u64 = 6;
+const SYS_BRK: u64 = 7;
+const SYS_MMAP: u64 = 8;
+const SYS_MUNMAP: u64 = 9;
 
 const ERR_EBADF: i64 = -9;
 const ERR_EFAULT: i64 = -14;
 const ERR_EINVAL: i64 = -22;
 const ERR_ENOSYS: i64 = -38;
+const ERR_ENOMEM: i64 = -12;
 
 static SYSCALL_READY: AtomicBool = AtomicBool::new(false);
 
@@ -2659,7 +2733,7 @@ fn copy_from_user(dst: &mut [u8], user_ptr: u64, len: usize) -> bool {
         Some(e) => e,
         None => return false,
     };
-    if user_ptr < USER_BASE || end > USER_STACK_TOP {
+    if user_ptr < USER_BASE || end > USER_LIMIT {
         return false;
     }
     let mut done = 0usize;
@@ -2742,6 +2816,9 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
                 }
             }
         }
+        SYS_BRK => sys_brk(f.rdi),
+        SYS_MMAP => sys_mmap(f.rdi, f.rsi),
+        SYS_MUNMAP => sys_munmap(f.rdi, f.rsi),
         n => {
             crate::klog!("[user] unknown syscall {} -> ENOSYS", n);
             ERR_ENOSYS
@@ -2750,87 +2827,540 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
     f.rax = ret as u64;
 }
 
-/// Build a user address space around an embedded program blob.
-/// Returns (cr3, owned frames, frame count); frees everything on error.
-fn build_user_space(code: &[u8]) -> Option<(u64, [u64; MAX_USER_FRAMES], usize)> {
-    if code.len() as u64 > FRAME_SIZE {
+/// Allocate one zeroed frame and record ownership in `frames`.
+fn user_alloc_frame(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
+    let f = alloc_frames(1)?;
+    unsafe { ptr::write_bytes(f as *mut u8, 0, FRAME_SIZE as usize) };
+    frames.push(f);
+    Some(f)
+}
+
+/// Map one user page (va -> frame) with leaf `flags` (PTE_W/PTE_NX;
+/// PTE_P|PTE_U are added) in the given PML4, creating intermediate
+/// tables as needed. Every level gets U/S so ring 3 can walk it.
+/// Fails if the leaf is already present (overlap) or out of frames.
+/// Intermediate tables are recorded in `frames` for reaping.
+fn map_user_page(
+    pml4: u64,
+    va: u64,
+    frame: u64,
+    flags: u64,
+    frames: &mut alloc::vec::Vec<u64>,
+) -> Option<()> {
+    if va < USER_BASE || va >= USER_LIMIT || va % FRAME_SIZE != 0 {
         return None;
     }
+    let mut table = pml4;
+    for level in 0..3 {
+        let shift = 39 - level * 9;
+        let idx = ((va >> shift) & 511) as usize;
+        let entry = unsafe { &mut *(table as *mut u64).add(idx) };
+        if *entry & PTE_P == 0 {
+            let child = user_alloc_frame(frames)?;
+            *entry = child | PTE_P | PTE_W | PTE_U;
+            table = child;
+        } else {
+            if *entry & PTE_PS != 0 || *entry & PTE_U == 0 {
+                return None; // huge page or supervisor subtree: refuse
+            }
+            table = *entry & PTE_ADDR;
+        }
+    }
+    let leaf = unsafe { &mut *(table as *mut u64).add(((va >> 12) & 511) as usize) };
+    if *leaf & PTE_P != 0 {
+        return None; // already mapped
+    }
+    *leaf = (frame & PTE_ADDR) | PTE_P | PTE_U | flags;
+    Some(())
+}
+
+/// Unmap one user page; returns its frame for freeing.
+fn unmap_user_page(pml4: u64, va: u64) -> Option<u64> {
+    let mut table = pml4;
+    for level in 0..3 {
+        let shift = 39 - level * 9;
+        let idx = ((va >> shift) & 511) as usize;
+        let entry = unsafe { *(table as *const u64).add(idx) };
+        if entry & PTE_P == 0 || entry & PTE_PS != 0 || entry & PTE_U == 0 {
+            return None;
+        }
+        table = entry & PTE_ADDR;
+    }
+    let leaf = unsafe { &mut *(table as *mut u64).add(((va >> 12) & 511) as usize) };
+    if *leaf & PTE_P == 0 {
+        return None;
+    }
+    let frame = *leaf & PTE_ADDR;
+    *leaf = 0;
+    // The caller runs with this PML4 in CR3 (syscall context): drop
+    // the stale TLB entry before the frame is reused.
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+    }
+    Some(frame)
+}
+
+/// Fresh user PML4: kernel mappings cloned supervisor-only, user
+/// subtree created on demand by map_user_page.
+fn new_user_pml4(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
     let kcr3 = kernel_cr3();
     if kcr3 == 0 {
         return None;
     }
-    let mut frames = [0u64; MAX_USER_FRAMES];
-    let mut n = 0usize;
-    let mut alloc = |frames: &mut [u64; MAX_USER_FRAMES], n: &mut usize| -> Option<u64> {
-        let f = alloc_frames(1)?;
-        unsafe { ptr::write_bytes(f as *mut u8, 0, FRAME_SIZE as usize) };
-        frames[*n] = f;
-        *n += 1;
-        Some(f)
-    };
-    let build = |frames: &mut [u64; MAX_USER_FRAMES],
-                 n: &mut usize,
-                 alloc: &mut dyn FnMut(&mut [u64; MAX_USER_FRAMES], &mut usize) -> Option<u64>|
-     -> Option<u64> {
-        let pml4 = alloc(frames, n)?;
-        let pdpt = alloc(frames, n)?;
-        let pd = alloc(frames, n)?;
-        let pt = alloc(frames, n)?;
-        let code_frame = alloc(frames, n)?;
-        let mut stack_frames = [0u64; USER_STACK_PAGES as usize];
-        for sf in stack_frames.iter_mut() {
-            *sf = alloc(frames, n)?;
-        }
+    let pml4 = user_alloc_frame(frames)?;
+    unsafe {
+        ptr::copy_nonoverlapping(kcr3 as *const u64, pml4 as *mut u64, 512);
+        // The cloned PML4[1] (if any) would be a supervisor subtree;
+        // user pages live under PML4[1], so start it empty.
+        *(pml4 as *mut u64).add(1) = 0;
+    }
+    Some(pml4)
+}
+
+/// Map the 4-page user stack (RW, NX) below USER_STACK_TOP; the page
+/// below it stays unmapped as a guard. Returns the stack frames.
+fn map_user_stack(
+    pml4: u64,
+    frames: &mut alloc::vec::Vec<u64>,
+) -> Option<[u64; USER_STACK_PAGES as usize]> {
+    let mut stack = [0u64; USER_STACK_PAGES as usize];
+    for (i, sf) in stack.iter_mut().enumerate() {
+        *sf = user_alloc_frame(frames)?;
+        let va = USER_STACK_BASE + i as u64 * FRAME_SIZE;
+        map_user_page(pml4, va, *sf, PTE_W | PTE_NX, frames)?;
+    }
+    Some(stack)
+}
+
+/// Build a user address space around an embedded asm program blob
+/// (single R-X code page, no heap: brk/mmap still work, brk has no
+/// base so it reports failure; mmap region is available).
+fn build_user_space(code: &[u8]) -> Option<UserSpace> {
+    if code.len() as u64 > FRAME_SIZE {
+        return None;
+    }
+    let mut frames = alloc::vec::Vec::new();
+    let build = |frames: &mut alloc::vec::Vec<u64>| -> Option<UserSpace> {
+        let pml4 = new_user_pml4(frames)?;
+        let code_frame = user_alloc_frame(frames)?;
+        map_user_page(pml4, USER_CODE_VA, code_frame, 0, frames)?; // R-X
+        let stack = map_user_stack(pml4, frames)?;
         unsafe {
-            // Clone kernel mappings (supervisor-only leaves).
-            ptr::copy_nonoverlapping(kcr3 as *const u64, pml4 as *mut u64, 512);
-            // User subtree under PML4[1]; U/S set at every level.
-            let table_flags = PTE_P | PTE_W | PTE_U;
-            *(pml4 as *mut u64).add(1) = pdpt | table_flags;
-            *(pdpt as *mut u64).add(0) = pd | table_flags;
-            *(pd as *mut u64).add(0) = pt | table_flags;
-            // Code page: user, read-execute (no W, no NX).
-            *(pt as *mut u64).add(0) = code_frame | PTE_P | PTE_U;
-            // Stack pages: user, read-write, NX. The page below the
-            // stack stays unmapped as a guard.
-            for (i, sf) in stack_frames.iter().enumerate() {
-                let va = USER_STACK_BASE + i as u64 * FRAME_SIZE;
-                let idx = ((va >> 12) & 511) as usize;
-                *(pt as *mut u64).add(idx) = sf | PTE_P | PTE_W | PTE_U | PTE_NX;
-            }
             ptr::copy_nonoverlapping(code.as_ptr(), code_frame as *mut u8, code.len());
             // Sentinel return address at the very top of the stack:
             // a stray `ret` jumps to 0 and faults in ring 3.
-            *((stack_frames[USER_STACK_PAGES as usize - 1] + FRAME_SIZE - 8) as *mut u64) = 0;
+            *((stack[USER_STACK_PAGES as usize - 1] + FRAME_SIZE - 8) as *mut u64) = 0;
         }
-        Some(pml4)
+        Some(UserSpace {
+            cr3: pml4,
+            frames: core::mem::take(frames),
+            entry: USER_CODE_VA,
+            rsp: USER_STACK_TOP - 8,
+            brk_base: 0,
+            brk_max: 0,
+            mmap_next: USER_MMAP_BASE,
+        })
     };
-    match build(&mut frames, &mut n, &mut alloc) {
-        Some(cr3) => Some((cr3, frames, n)),
+    match build(&mut frames) {
+        Some(u) => Some(u),
         None => {
-            for f in frames[..n].iter() {
-                let _ = free_frames_at(*f, 1);
-            }
+            free_user_frames(&frames);
             None
         }
     }
+}
+
+/// Load a validated ELF image into a fresh user address space.
+/// Segments are mapped page by page with their own W^X permissions;
+/// bss (memsz > filesz) is zero-filled because frames start zeroed.
+/// The initial stack carries argc/argv/envp/auxv (System V style).
+fn build_elf_space(bytes: &[u8], argv0: &str) -> Result<UserSpace, &'static str> {
+    let img = crate::elf::parse(bytes, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)?;
+    let mut frames = alloc::vec::Vec::new();
+    let build = |frames: &mut alloc::vec::Vec<u64>| -> Option<UserSpace> {
+        let pml4 = new_user_pml4(frames)?;
+        // Pages already mapped by an earlier segment (shared page):
+        // (va, frame, flags). Permission mismatch on a shared page is
+        // rejected rather than silently widened.
+        let mut mapped: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec::Vec::new();
+        for seg in img.segments[..img.count].iter() {
+            let mut flags = 0u64;
+            if seg.flags & 2 != 0 {
+                flags |= PTE_W;
+            }
+            if seg.flags & 1 == 0 {
+                flags |= PTE_NX;
+            }
+            let first_page = seg.vaddr & !(FRAME_SIZE - 1);
+            let last_page = (seg.vaddr + seg.memsz - 1) & !(FRAME_SIZE - 1);
+            let mut va = first_page;
+            while va <= last_page {
+                let frame = match mapped.iter().find(|(v, _, _)| *v == va) {
+                    Some((_, f, fl)) => {
+                        if *fl != flags {
+                            return None; // shared page, conflicting perms
+                        }
+                        *f
+                    }
+                    None => {
+                        let f = user_alloc_frame(frames)?;
+                        map_user_page(pml4, va, f, flags, frames)?;
+                        mapped.push((va, f, flags));
+                        f
+                    }
+                };
+                // Copy the file bytes that fall into this page.
+                let seg_file_end = seg.vaddr + seg.filesz;
+                let copy_start = seg.vaddr.max(va);
+                let copy_end = seg_file_end.min(va + FRAME_SIZE);
+                if copy_start < copy_end {
+                    let src = (seg.offset + (copy_start - seg.vaddr)) as usize;
+                    let dst = frame + (copy_start - va);
+                    let len = (copy_end - copy_start) as usize;
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            bytes.as_ptr().add(src),
+                            dst as *mut u8,
+                            len,
+                        );
+                    }
+                }
+                va += FRAME_SIZE;
+            }
+            crate::klog!(
+                "[elf] segment {:#x}..{:#x} filesz={} flags={}{}{}",
+                seg.vaddr,
+                seg.vaddr + seg.memsz,
+                seg.filesz,
+                if seg.flags & 4 != 0 { "R" } else { "-" },
+                if seg.flags & 2 != 0 { "W" } else { "-" },
+                if seg.flags & 1 != 0 { "X" } else { "-" }
+            );
+        }
+        let stack = map_user_stack(pml4, frames)?;
+        // Initial stack: argv0 string near the top, then the
+        // argc/argv/envp/auxv block, 16-byte aligned.
+        let top_frame = stack[USER_STACK_PAGES as usize - 1];
+        let str_va = USER_STACK_TOP - 16;
+        unsafe {
+            let dst = (top_frame + FRAME_SIZE - 16) as *mut u8;
+            ptr::copy_nonoverlapping(argv0.as_ptr(), dst, argv0.len().min(15));
+            *dst.add(argv0.len().min(15)) = 0;
+        }
+        let rsp = USER_STACK_TOP - 16 - 80; // 10 u64 slots, 16-aligned
+        let slots: [u64; 10] = [
+            1,          // argc
+            str_va,     // argv[0]
+            0,          // argv NULL
+            0,          // envp NULL
+            6,          // AT_PAGESZ
+            FRAME_SIZE, //   4096
+            9,          // AT_ENTRY
+            img.entry,  //   entry point
+            0,          // AT_NULL
+            0,
+        ];
+        unsafe {
+            let dst = (top_frame + (rsp - (USER_STACK_TOP - FRAME_SIZE))) as *mut u64;
+            for (i, v) in slots.iter().enumerate() {
+                *dst.add(i) = *v;
+            }
+        }
+        let brk_max = (img.brk_base + BRK_MAX_SIZE).min(USER_MMAP_BASE);
+        crate::klog!(
+            "[elf] loaded: entry={:#x} segments={} dyn={} brk={:#x}..{:#x} rsp={:#x}",
+            img.entry, img.count, img.is_dyn, img.brk_base, brk_max, rsp
+        );
+        Some(UserSpace {
+            cr3: pml4,
+            frames: core::mem::take(frames),
+            entry: img.entry,
+            rsp,
+            brk_base: img.brk_base,
+            brk_max,
+            mmap_next: USER_MMAP_BASE,
+        })
+    };
+    match build(&mut frames) {
+        Some(u) => Ok(u),
+        None => {
+            free_user_frames(&frames);
+            Err("out of frames or conflicting segment pages")
+        }
+    }
+}
+
+/// brk syscall: query/grow/shrink the heap region after the ELF image.
+/// Linux semantics: returns the new break, or the unchanged break on
+/// failure. New pages are zeroed RW+NX; shrinking unmaps and frees.
+fn sys_brk(new_brk: u64) -> i64 {
+    let cur = current_task_id();
+    let (cr3, base, cur_brk, max) = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) => (t.cr3, t.brk_base, t.brk_cur, t.brk_max),
+            None => return ERR_EINVAL,
+        }
+    };
+    if base == 0 || cr3 == 0 {
+        return ERR_EINVAL; // embedded blob: no heap region
+    }
+    if new_brk == 0 {
+        return cur_brk as i64;
+    }
+    if new_brk < base || new_brk > max {
+        return cur_brk as i64;
+    }
+    let align = |v: u64| (v + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
+    let (old_top, new_top) = (align(cur_brk), align(new_brk));
+    if new_top > old_top {
+        // Grow: map fresh zeroed pages. Collect frames first, then
+        // hand ownership to the task under cli.
+        // Leaf frames and intermediate-table frames are tracked
+        // separately: on rollback the leaves are freed, but tables
+        // stay linked from the PML4, so they must stay owned (and
+        // alive) for the life of the process.
+        let mut leaf_frames = alloc::vec::Vec::new();
+        let mut table_frames = alloc::vec::Vec::new();
+        let mut va = old_top;
+        let mut ok = true;
+        while va < new_top {
+            match user_alloc_frame(&mut leaf_frames) {
+                Some(f) => {
+                    if map_user_page(cr3, va, f, PTE_W | PTE_NX, &mut table_frames)
+                        .is_none()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+            va += FRAME_SIZE;
+        }
+        if !ok {
+            // Roll back the pages we just mapped.
+            let mut va = old_top;
+            while va < new_top {
+                let _ = unmap_user_page(cr3, va);
+                va += FRAME_SIZE;
+            }
+            free_user_frames(&leaf_frames);
+            let flags = irq_save();
+            unsafe {
+                if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                    t.user_frames.extend_from_slice(&table_frames);
+                }
+            }
+            irq_restore(flags);
+            return cur_brk as i64;
+        }
+        let flags = irq_save();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                t.user_frames.extend_from_slice(&leaf_frames);
+                t.user_frames.extend_from_slice(&table_frames);
+                t.brk_cur = new_brk;
+            }
+        }
+        irq_restore(flags);
+        crate::klog!(
+            "[user] brk grow {:#x} -> {:#x} ({} pages)",
+            cur_brk,
+            new_brk,
+            (new_top - old_top) / FRAME_SIZE
+        );
+    } else if new_top < old_top {
+        let mut freed = alloc::vec::Vec::new();
+        let mut va = new_top;
+        while va < old_top {
+            if let Some(f) = unmap_user_page(cr3, va) {
+                freed.push(f);
+            }
+            va += FRAME_SIZE;
+        }
+        let flags = irq_save();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                t.user_frames.retain(|f| !freed.contains(f));
+                t.brk_cur = new_brk;
+            }
+        }
+        irq_restore(flags);
+        free_user_frames(&freed);
+        crate::klog!(
+            "[user] brk shrink {:#x} -> {:#x} ({} pages freed)",
+            cur_brk,
+            new_brk,
+            freed.len()
+        );
+    } else {
+        let flags = irq_save();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                t.brk_cur = new_brk;
+            }
+        }
+        irq_restore(flags);
+    }
+    new_brk as i64
+}
+
+/// mmap syscall: anonymous mapping from the bump region below the
+/// stack guard. prot: 1=R, 2=W, 4=X; W+X rejected (W^X).
+fn sys_mmap(len: u64, prot: u64) -> i64 {
+    if len == 0 || len > MMAP_MAX_LEN || prot & !0b111 != 0 || prot == 0 {
+        return ERR_EINVAL;
+    }
+    if prot & 2 != 0 && prot & 4 != 0 {
+        return ERR_EINVAL; // W+X
+    }
+    let cur = current_task_id();
+    let (cr3, next) = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) if t.cr3 != 0 => (t.cr3, t.mmap_next),
+            _ => return ERR_EINVAL,
+        }
+    };
+    let pages = (len + FRAME_SIZE - 1) / FRAME_SIZE;
+    let end = match next.checked_add(pages * FRAME_SIZE) {
+        Some(e) if e <= USER_STACK_GUARD => e,
+        _ => return ERR_ENOMEM,
+    };
+    let mut flags = 0u64;
+    if prot & 2 != 0 {
+        flags |= PTE_W;
+    }
+    if prot & 4 == 0 {
+        flags |= PTE_NX;
+    }
+    let mut leaf_frames = alloc::vec::Vec::new();
+    let mut table_frames = alloc::vec::Vec::new();
+    let mut va = next;
+    let mut ok = true;
+    while va < end {
+        match user_alloc_frame(&mut leaf_frames) {
+            Some(f) => {
+                if map_user_page(cr3, va, f, flags, &mut table_frames).is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+            None => {
+                ok = false;
+                break;
+            }
+        }
+        va += FRAME_SIZE;
+    }
+    if !ok {
+        let mut va = next;
+        while va < end {
+            let _ = unmap_user_page(cr3, va);
+            va += FRAME_SIZE;
+        }
+        free_user_frames(&leaf_frames);
+        // Intermediate tables stay linked; keep them owned.
+        let irq = irq_save();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                t.user_frames.extend_from_slice(&table_frames);
+            }
+        }
+        irq_restore(irq);
+        return ERR_ENOMEM;
+    }
+    let irq = irq_save();
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.user_frames.extend_from_slice(&leaf_frames);
+            t.user_frames.extend_from_slice(&table_frames);
+            t.mmap_next = end;
+        }
+    }
+    irq_restore(irq);
+    crate::klog!(
+        "[user] mmap {:#x} len={} prot={} ({} pages)",
+        next, len, prot, pages
+    );
+    next as i64
+}
+
+/// munmap syscall: only inside the mmap region, page granular.
+fn sys_munmap(addr: u64, len: u64) -> i64 {
+    if len == 0 || addr % FRAME_SIZE != 0 {
+        return ERR_EINVAL;
+    }
+    let end = match addr.checked_add((len + FRAME_SIZE - 1) & !(FRAME_SIZE - 1)) {
+        Some(e) => e,
+        None => return ERR_EINVAL,
+    };
+    if addr < USER_MMAP_BASE || end > USER_STACK_GUARD {
+        return ERR_EINVAL;
+    }
+    let cur = current_task_id();
+    let cr3 = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) if t.cr3 != 0 => t.cr3,
+            _ => return ERR_EINVAL,
+        }
+    };
+    let mut freed = alloc::vec::Vec::new();
+    let mut va = addr;
+    while va < end {
+        if let Some(f) = unmap_user_page(cr3, va) {
+            freed.push(f);
+        }
+        va += FRAME_SIZE;
+    }
+    if freed.is_empty() {
+        return ERR_EINVAL;
+    }
+    let irq = irq_save();
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.user_frames.retain(|f| !freed.contains(f));
+        }
+    }
+    irq_restore(irq);
+    free_user_frames(&freed);
+    crate::klog!("[user] munmap {:#x} len={} ({} pages freed)", addr, len, freed.len());
+    0
 }
 
 /// First run of a user task: still in ring 0 on its kernel stack
 /// (CR3 already switched by the scheduler). Drop to ring 3.
 fn user_task_entry(_arg: u64) {
     let cur = current_task_id();
+    let (entry, rsp) = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) => (t.entry, t.user_rsp),
+            None => (USER_CODE_VA, USER_STACK_TOP - 8),
+        }
+    };
     crate::klog!(
         "[user] task {} entering ring 3 at {:#x}, user stack {:#x}",
-        cur, USER_CODE_VA, USER_STACK_TOP - 8
+        cur, entry, rsp
     );
     unsafe {
-        muse_enter_user(USER_CODE_VA, USER_STACK_TOP - 8);
+        muse_enter_user(entry, rsp);
     }
     // iretq never returns here; the task ends via exit/fault/kill.
     loop {
         hlt();
+    }
+}
+
+fn spawn_user_space(name: &'static str, space: UserSpace) -> Option<usize> {
+    let cr3 = space.cr3;
+    match spawn_inner(name, user_task_entry, 0, Some(space)) {
+        Some(id) => {
+            crate::klog!("[user] spawned ring-3 task {} ({}) cr3={:#x}", id, name, cr3);
+            Some(id)
+        }
+        None => None, // spawn_inner freed the frames
     }
 }
 
@@ -2840,22 +3370,51 @@ fn spawn_user_blob(name: &'static str, code: &[u8]) -> Option<usize> {
         return None;
     }
     reap_finished();
-    let (cr3, frames, count) = build_user_space(code)?;
-    match spawn_inner(name, user_task_entry, 0, Some((cr3, frames, count))) {
-        Some(id) => {
-            crate::klog!(
-                "[user] spawned ring-3 task {} ({}) cr3={:#x} code {} bytes",
-                id, name, cr3, code.len()
-            );
-            Some(id)
-        }
-        None => {
-            for f in frames[..count].iter() {
-                let _ = free_frames_at(*f, 1);
-            }
-            None
-        }
+    let space = build_user_space(code)?;
+    crate::klog!("[user] blob {} {} bytes", name, code.len());
+    spawn_user_space(name, space)
+}
+
+/// The userland ELF, built by the Makefile (userland/hello) and
+/// embedded into the kernel image at build time.
+static HELLO_ELF: &[u8] = include_bytes!("../userland/hello.elf");
+
+/// `elf` command: load and run the embedded ELF user program
+/// (brk heap + mmap demo). Returns task id, or Err(reason).
+pub fn spawn_user_elf() -> Result<usize, &'static str> {
+    if !user_mode_ready() {
+        return Err("user mode not ready");
     }
+    reap_finished();
+    crate::klog!("[elf] loading embedded hello.elf ({} bytes)", HELLO_ELF.len());
+    let space = build_elf_space(HELLO_ELF, "hello")?;
+    spawn_user_space("hello", space).ok_or("task table full")
+}
+
+/// `elfbad` command: feed the loader corrupt images; every one must
+/// be rejected cleanly. Returns the rejection reasons for display.
+pub fn elf_reject_demo() -> [&'static str; 3] {
+    // 1) Truncated file (header cut short).
+    let truncated = &HELLO_ELF[..40];
+    let r1 = crate::elf::parse(truncated, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)
+        .err()
+        .unwrap_or("ACCEPTED (BUG)");
+    // 2) Bad magic.
+    let mut bad_magic = alloc::vec::Vec::from(&HELLO_ELF[..512]);
+    bad_magic[1] = b'X';
+    let r2 = crate::elf::parse(&bad_magic, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)
+        .err()
+        .unwrap_or("ACCEPTED (BUG)");
+    // 3) W+X segment: flip the first PT_LOAD flags to R+W+X.
+    let mut wx = alloc::vec::Vec::from(HELLO_ELF);
+    let phoff = u64::from_le_bytes(wx[32..40].try_into().unwrap()) as usize;
+    // p_flags is at phdr+4; first phdr of our hello is the text LOAD.
+    wx[phoff + 4] = 7; // R|W|X
+    let r3 = crate::elf::parse(&wx, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)
+        .err()
+        .unwrap_or("ACCEPTED (BUG)");
+    crate::klog!("[elf] corrupt tests rejected: {:?} / {:?} / {:?}", r1, r2, r3);
+    [r1, r2, r3]
 }
 
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
