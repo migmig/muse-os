@@ -1,4 +1,4 @@
-//! MuseOS 0.3.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.4.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -492,7 +492,7 @@ fn draw_scene(s: &Screen) {
         dot_x += (18 * s.scale) as i32;
     }
     // Title text (vertically centred in the title bar).
-    let title = "MuseOS 0.3.0 - Rust Kernel Shell";
+    let title = "MuseOS 0.4.0 - Rust Kernel Shell";
     let ty = s.win_y + (title_h - 7 * s.scale) / 2;
     s.draw_text(s.win_x + 62 * s.scale, ty, title, COL_WHITE, s.scale);
 
@@ -755,7 +755,31 @@ fn set_color(rgb: u32) {
     }
 }
 
+static CONSOLE_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 fn print(s: &str) {
+    // Serialise terminal output across tasks. Held with IF=0 so the
+    // holder cannot be preempted mid-redraw (single CPU: no deadlock,
+    // a waiter only spins while the holder is running to completion).
+    let flags = kernel::irq_save();
+    while CONSOLE_LOCK
+        .compare_exchange_weak(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    print_locked(s);
+    CONSOLE_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    kernel::irq_restore(flags);
+}
+
+fn print_locked(s: &str) {
     if let Some(scr) = gfx() {
         unsafe {
             let term = &mut *ptr::addr_of_mut!(TERM);
@@ -901,9 +925,10 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.3.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.4.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
+    print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
     if let Some(s) = gfx() {
         print("Graphics: GOP framebuffer ");
         print_u32(s.width);
@@ -943,6 +968,9 @@ fn print_help() {
     print("  echo <text>     print text back\n");
     print("  clear           clear the screen\n");
     print("  reboot          reboot (PS/2 controller reset)\n");
+    print("  ps              list kernel tasks (state/ticks/switches)\n");
+    print("  spawn           start demo tasks (2 busy + 1 sleeper)\n");
+    print("  kill <id>       kill a task by id (see ps)\n");
     print("  shutdown        power off (ACPI/QEMU port, alias: halt)\n");
 }
 
@@ -1116,6 +1144,57 @@ fn print_heap() {
     print(" B\n");
 }
 
+
+// ---------------------------------------------------------------------------
+// Scheduler demo tasks: two busy loops that never yield (only timer
+// preemption can switch between them) and one sleeper that wakes 1x/sec.
+// ---------------------------------------------------------------------------
+
+fn demo_busy(_arg: u64) {
+    let mut n: u64 = 0;
+    loop {
+        n = n.wrapping_add(1);
+        if n % 2_000_000 == 0 {
+            kernel::task_progress_inc();
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn demo_sleeper(_arg: u64) {
+    loop {
+        kernel::sleep_ms(1000);
+        kernel::task_progress_inc();
+        print("[sleeper] wake\n");
+    }
+}
+
+fn print_ps() {
+    use core::fmt::Write as _;
+    let mut rows: [Option<kernel::TaskInfo>; kernel::MAX_TASKS] =
+        [None; kernel::MAX_TASKS];
+    kernel::task_snapshot(&mut rows);
+    // Build the whole table first, then print once: other tasks (the
+    // sleeper) cannot interleave lines into the middle of the table.
+    let mut out = alloc::string::String::new();
+    let _ = writeln!(out, " ID NAME       STATE     TICKS  SWITCH  PROGRESS  STACK");
+    for row in rows.iter().flatten() {
+        let _ = writeln!(
+            out,
+            "  {} {:<10} {:<10} {:<6} {:<7} {:<9} {}",
+            row.id,
+            row.name,
+            row.state.name(),
+            row.ticks_run,
+            row.switches,
+            row.progress,
+            if row.stack_kib > 0 { "32K" } else { "-" }
+        );
+    }
+    let _ = writeln!(out, "total context switches: {}", kernel::total_switches());
+    print(&out);
+}
+
 fn run_command(line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -1134,7 +1213,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.3.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.4.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -1189,6 +1268,43 @@ fn run_command(line: &str) {
             print(":");
             print_pad2(sec);
             print(" UTC (CMOS RTC)\n");
+        }
+        "ps" => print_ps(),
+        "spawn" | "demo" => {
+            let a = kernel::spawn("alpha", demo_busy, 1);
+            let b = kernel::spawn("beta", demo_busy, 2);
+            let c = kernel::spawn("sleeper", demo_sleeper, 3);
+            match (a, b, c) {
+                (Some(a), Some(b), Some(c)) => {
+                    print("spawned alpha=");
+                    print_u64(a as u64);
+                    print(" beta=");
+                    print_u64(b as u64);
+                    print(" sleeper=");
+                    print_u64(c as u64);
+                    print("\nalpha/beta busy-loop without yielding; timer preempts them.\n");
+                    print("run 'ps' a few times: both PROGRESS counters advance.\n");
+                }
+                _ => print("spawn failed (task table full?)\n"),
+            }
+        }
+        "kill" => {
+            let mut id: usize = 0;
+            let mut ok = !arg.is_empty();
+            for ch in arg.bytes() {
+                if ch.is_ascii_digit() {
+                    id = id * 10 + (ch - b'0') as usize;
+                } else {
+                    ok = false;
+                }
+            }
+            if ok && kernel::kill(id) {
+                print("killed task ");
+                print_u64(id as u64);
+                print("\n");
+            } else {
+                print("kill failed (usage: kill <id>, shell/idle protected)\n");
+            }
         }
         "reboot" => {
             print("Rebooting...\n");
@@ -1340,7 +1456,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.3.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.4.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

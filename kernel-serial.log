@@ -1,20 +1,32 @@
-[loader] MuseOS 0.3.0 loader starting (UEFI phase)
+BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+[loader] MuseOS 0.4.0 loader starting (UEFI phase)
 [loader] GOP framebuffer 1920x1080 format=1 stride=1920
 [loader] ACPI RSDP at 0xf77e014
 [loader] calling ExitBootServices...
 [kernel] ExitBootServices ok - firmware boot services gone
-[kernel] memory map: 121 regions, usable 207 MiB, total 255 MiB, RSDP 0xf77e014
+[kernel] memory map: 127 regions, usable 205 MiB, total 255 MiB, RSDP 0xf77e014
 [kernel] GDT loaded (code=0x08 data=0x10 TSS=0x18, IST1 for #DF)
 [kernel] IDT loaded (exceptions + IRQ 32..47)
-[kernel] frame allocator: 53244 free / 53244 usable frames (4 KiB)
+[kernel] frame allocator: 52492 free / 52492 usable frames (4 KiB)
 [kernel] heap: 2048 KiB free-list allocator, alloc enabled
+[kernel] paging: own page tables at 0x300000, image 0xdcf8000..0xdd6c000 (5 sections), W^X, null page unmapped
+[kernel] protection: NX=true WP=true SMEP=false SMAP=false UMIP=false
 [kernel] PIC remapped to 32/40, PIT timer 100 Hz (IRQ0)
 [kernel] PS/2 keyboard ready (IRQ1, scancode set 1)
+[sched] spawned task 1 (idle) stack 0x308000
+[sched] scheduler ready: round-robin, quantum 5 ticks, shell=task0 idle=task1
 [kernel] interrupts enabled (sti) - kernel is live
 [kernel] shell ready (PS/2 keyboard input)
-[shell] command: mem
+[shell] command: spawn
+[sched] spawned task 2 (alpha) stack 0x310000
+[sched] spawned task 3 (beta) stack 0x318000
+[sched] spawned task 4 (sleeper) stack 0x320000
+[shell] command: ps
+[shell] command: ps
 [shell] command: uptime
+[shell] command: kill 2
+[sched] killed task 2 (alpha)
+[shell] command: ps
+[shell] command: mem
 [shell] command: heap
-[shell] command: int3
-[kernel] breakpoint #BP at rip=0xdf517b1 (recovered)
-[shell] command: help

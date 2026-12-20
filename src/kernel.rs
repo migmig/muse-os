@@ -131,11 +131,41 @@ impl core::fmt::Write for Serial {
     }
 }
 
+static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// Serialise klog across tasks. Held with IF=0 so the holder cannot be
+/// preempted; bounded spin so a panic/fatal path that interrupts a holder
+/// still gets its message out instead of deadlocking.
+pub fn serial_lock() -> bool {
+    let mut spins = 0u32;
+    while SERIAL_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        spins += 1;
+        if spins > 2_000_000 {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+pub fn serial_unlock(acquired: bool) {
+    if acquired {
+        SERIAL_LOCK.store(false, Ordering::Release);
+    }
+}
+
 #[macro_export]
 macro_rules! klog {
     ($($arg:tt)*) => {{
         use core::fmt::Write as _;
+        let _flags = $crate::kernel::irq_save();
+        let _acquired = $crate::kernel::serial_lock();
         let _ = writeln!($crate::kernel::Serial, $($arg)*);
+        $crate::kernel::serial_unlock(_acquired);
+        $crate::kernel::irq_restore(_flags);
     }};
 }
 
@@ -1207,6 +1237,7 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
         32 => {
             TICKS.fetch_add(1, Ordering::Relaxed);
             pic_eoi(0);
+            sched_tick(); // account + wake + preempt (IF=0 in IRQ)
         }
         33 => {
             handle_keyboard_irq();
@@ -1738,6 +1769,523 @@ pub fn shutdown() -> ! {
 }
 
 // ---------------------------------------------------------------------------
+// Preemptive kernel-thread scheduler (single CPU, round-robin)
+//
+// The boot/shell context becomes task 0, an idle task hlt's when nothing
+// else is ready, and spawned tasks each get their own 32 KiB kernel stack
+// from the frame allocator. The PIT timer IRQ (100 Hz) accounts ticks to
+// the running task, wakes sleepers, and preempts after a 5-tick quantum:
+// a busy-loop task that never yields still loses the CPU.
+//
+// Context switch saves only callee-saved registers + rflags + rsp; the
+// caller-saved set is the compiler's problem, exactly like a function
+// call. A task preempted inside the timer IRQ resumes inside that IRQ
+// handler and iretq's back to where it was interrupted, so the saved
+// rflags (IF=0 in IRQ context, restored by popfq) keep interrupt state
+// consistent without any special casing.
+//
+// All scheduler state is touched only with interrupts disabled (cli, or
+// IRQ context), which is the lock on a single CPU. Serial/framebuffer
+// output from tasks is serialised by the console locks in main.rs / the
+// klog lock below, both held with IF=0 so the holder cannot be preempted.
+// ---------------------------------------------------------------------------
+
+pub const MAX_TASKS: usize = 16;
+const TASK_STACK_FRAMES: usize = 8; // 32 KiB per task
+const QUANTUM_TICKS: u64 = 5; // 50 ms at 100 Hz
+const STACK_MAGIC: u64 = 0x4D55_5345_5354_414B; // "MUSESTAK"
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Ready,
+    Running,
+    Sleeping,
+    Finished,
+}
+
+impl TaskState {
+    pub fn name(self) -> &'static str {
+        match self {
+            TaskState::Ready => "ready",
+            TaskState::Running => "running",
+            TaskState::Sleeping => "sleeping",
+            TaskState::Finished => "finished",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Task {
+    id: usize,
+    name: &'static str,
+    state: TaskState,
+    rsp: u64,
+    stack_base: u64, // 0 = boot stack (shell), never freed
+    wake_tick: u64,
+    ticks_run: u64,
+    switches: u64,
+    progress: u64, // demo counter, bumped via task_progress_inc()
+}
+
+
+/// Snapshot row for the `ps` command (copied out under cli).
+#[derive(Clone, Copy)]
+pub struct TaskInfo {
+    pub id: usize,
+    pub name: &'static str,
+    pub state: TaskState,
+    pub ticks_run: u64,
+    pub switches: u64,
+    pub progress: u64,
+    pub stack_kib: u64,
+}
+
+static mut TASKS: [Option<Task>; MAX_TASKS] = [None; MAX_TASKS];
+static mut CURRENT: usize = 0;
+static mut SCHED_STARTED: bool = false;
+static mut QUANTUM_LEFT: u64 = QUANTUM_TICKS;
+static TOTAL_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+pub fn total_switches() -> u64 {
+    TOTAL_SWITCHES.load(Ordering::Relaxed)
+}
+
+extern "C" {
+    fn muse_context_switch(old_rsp: *mut u64, new_rsp: u64);
+    fn muse_task_trampoline();
+}
+
+global_asm!(
+    r#"
+    .global muse_context_switch
+    // Microsoft x64 ABI callee-saved set: rbx, rbp, rdi, rsi, r12-r15
+    // and xmm6-xmm15. All of them must survive a context switch, or the
+    // resumed task sees another task's registers.
+    muse_context_switch:
+        pushfq
+        push rbx
+        push rbp
+        push rdi
+        push rsi
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, 160
+        movups [rsp + 0], xmm6
+        movups [rsp + 16], xmm7
+        movups [rsp + 32], xmm8
+        movups [rsp + 48], xmm9
+        movups [rsp + 64], xmm10
+        movups [rsp + 80], xmm11
+        movups [rsp + 96], xmm12
+        movups [rsp + 112], xmm13
+        movups [rsp + 128], xmm14
+        movups [rsp + 144], xmm15
+        mov [rcx], rsp
+        mov rsp, rdx
+        movups xmm6, [rsp + 0]
+        movups xmm7, [rsp + 16]
+        movups xmm8, [rsp + 32]
+        movups xmm9, [rsp + 48]
+        movups xmm10, [rsp + 64]
+        movups xmm11, [rsp + 80]
+        movups xmm12, [rsp + 96]
+        movups xmm13, [rsp + 112]
+        movups xmm14, [rsp + 128]
+        movups xmm15, [rsp + 144]
+        add rsp, 160
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rsi
+        pop rdi
+        pop rbp
+        pop rbx
+        popfq
+        ret
+
+    // First run of a spawned task: rbx = entry fn, rbp = arg (planted in
+    // the initial stack frame by spawn()). IF comes from the planted
+    // rflags, so the task starts with interrupts on.
+    .global muse_task_trampoline
+    muse_task_trampoline:
+        mov rcx, rbp
+        call rbx
+        call muse_task_exit
+        cli
+    .Lmuse_task_dead:
+        hlt
+        jmp .Lmuse_task_dead
+    "#
+);
+
+/// Called (via the trampoline) when a task entry function returns.
+#[no_mangle]
+pub extern "C" fn muse_task_exit() -> ! {
+    cli();
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let name = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            Some(t) => {
+                t.state = TaskState::Finished;
+                t.name
+            }
+            None => "?",
+        }
+    };
+    crate::klog!("[sched] task {} ({}) finished", cur, name);
+    // Switch away and never come back; the stack is reaped by another task.
+    schedule_locked();
+    loop {
+        hlt();
+    }
+}
+
+fn idle_entry(_arg: u64) {
+    loop {
+        reap_finished();
+        // Sleep until the next interrupt (timer tick wakes sleepers,
+        // keyboard IRQ makes the shell runnable in spirit; the timer
+        // will preempt us within one quantum regardless).
+        sti();
+        hlt();
+        yield_now();
+    }
+}
+
+/// Register the current (boot/shell) context as task 0 and spawn idle.
+/// Called once from kernel::init, interrupts still off.
+fn init_scheduler() {
+    unsafe {
+        let tasks = &mut *ptr::addr_of_mut!(TASKS);
+        tasks[0] = Some(Task {
+            id: 0,
+            name: "shell",
+            state: TaskState::Running,
+            rsp: 0,
+            stack_base: 0,
+            wake_tick: 0,
+            ticks_run: 0,
+            switches: 0,
+            progress: 0,
+        });
+        *ptr::addr_of_mut!(CURRENT) = 0;
+    }
+    match spawn("idle", idle_entry, 0) {
+        Some(id) => crate::klog!(
+            "[sched] scheduler ready: round-robin, quantum {} ticks, shell=task0 idle=task{}",
+            QUANTUM_TICKS, id
+        ),
+        None => crate::klog!("[sched] WARNING: idle task spawn failed"),
+    }
+    unsafe {
+        *ptr::addr_of_mut!(SCHED_STARTED) = true;
+    }
+}
+
+/// Spawn a kernel thread. Returns its task id, or None if the table is
+/// full / stack allocation failed. Safe to call from task context.
+pub fn spawn(name: &'static str, entry: fn(u64), arg: u64) -> Option<usize> {
+    reap_finished();
+    let stack_base = alloc_frames(TASK_STACK_FRAMES)?;
+    let stack_top = stack_base + (TASK_STACK_FRAMES as u64) * FRAME_SIZE;
+    // Plant the initial context frame (see muse_context_switch pops):
+    //   [rsp] xmm6-15 area (160 B), r15, r14, r13, r12, rsi, rdi,
+    //         rbp=arg, rbx=entry, rflags, ret=trampoline
+    let frame = (stack_top - 160 - 10 * 8) as *mut u64;
+    unsafe {
+        for i in 0..20 {
+            *frame.add(i) = 0; // xmm6-xmm15
+        }
+        *frame.add(20) = 0; // r15
+        *frame.add(21) = 0; // r14
+        *frame.add(22) = 0; // r13
+        *frame.add(23) = 0; // r12
+        *frame.add(24) = 0; // rsi
+        *frame.add(25) = 0; // rdi
+        *frame.add(26) = arg; // rbp
+        *frame.add(27) = entry as usize as u64; // rbx
+        *frame.add(28) = 0x202; // rflags: IF=1, reserved bit 1
+        *frame.add(29) = muse_task_trampoline as *const () as usize as u64;
+        // Stack canary at the very bottom, checked on reap/ps.
+        *(stack_base as *mut u64) = STACK_MAGIC;
+    }
+    let flags = irq_save();
+    let mut slot = None;
+    unsafe {
+        let tasks = &mut *ptr::addr_of_mut!(TASKS);
+        for i in 1..MAX_TASKS {
+            let free = match &tasks[i] {
+                None => true,
+                Some(t) => t.state == TaskState::Finished && t.stack_base == 0,
+            };
+            if free {
+                tasks[i] = Some(Task {
+                    id: i,
+                    name,
+                    state: TaskState::Ready,
+                    rsp: frame as u64,
+                    stack_base,
+                    wake_tick: 0,
+                    ticks_run: 0,
+                    switches: 0,
+                    progress: 0,
+                });
+                slot = Some(i);
+                break;
+            }
+        }
+    }
+    irq_restore(flags);
+    match slot {
+        Some(id) => {
+            crate::klog!("[sched] spawned task {} ({}) stack {:#x}", id, name, stack_base);
+            Some(id)
+        }
+        None => {
+            let _ = free_frames_at(stack_base, TASK_STACK_FRAMES);
+            None
+        }
+    }
+}
+
+/// Pick the next Ready task round-robin after `cur`. Caller holds cli.
+/// Idle (task 1) is chosen only when nothing else is ready.
+fn pick_next(cur: usize) -> Option<usize> {
+    let tasks = unsafe { &*ptr::addr_of!(TASKS) };
+    let mut idle = None;
+    for step in 1..=MAX_TASKS {
+        let i = (cur + step) % MAX_TASKS;
+        if let Some(t) = &tasks[i] {
+            if t.state == TaskState::Ready {
+                if i == 1 {
+                    idle = Some(i);
+                } else {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    idle
+}
+
+/// Core switch. Caller must have interrupts disabled. Returns (in the
+/// resumed task) with interrupts still disabled; callers that entered
+/// from task context re-enable with sti, the IRQ path must not.
+fn schedule_locked() {
+    unsafe {
+        if !*ptr::addr_of!(SCHED_STARTED) {
+            return;
+        }
+        let cur = *ptr::addr_of!(CURRENT);
+        let next = match pick_next(cur) {
+            Some(n) if n != cur => n,
+            _ => return, // nobody else ready: keep running
+        };
+        let tasks = &mut *ptr::addr_of_mut!(TASKS);
+        if let Some(t) = &mut tasks[cur] {
+            if t.state == TaskState::Running {
+                t.state = TaskState::Ready;
+            }
+        }
+        let new_rsp = match &mut tasks[next] {
+            Some(t) => {
+                t.state = TaskState::Running;
+                t.switches += 1;
+                t.rsp
+            }
+            None => return,
+        };
+        *ptr::addr_of_mut!(CURRENT) = next;
+        *ptr::addr_of_mut!(QUANTUM_LEFT) = QUANTUM_TICKS;
+        TOTAL_SWITCHES.fetch_add(1, Ordering::Relaxed);
+        let old_rsp_ptr = match &mut tasks[cur] {
+            Some(t) => &mut t.rsp as *mut u64,
+            None => return,
+        };
+        muse_context_switch(old_rsp_ptr, new_rsp);
+        // Resumed here when this task is scheduled again. CURRENT and
+        // task states have moved on; nothing cached above may be used.
+    }
+}
+
+/// Voluntarily give up the CPU.
+pub fn yield_now() {
+    cli();
+    schedule_locked();
+    sti();
+}
+
+/// Sleep for at least `n` timer ticks (10 ms each).
+pub fn sleep_ticks(n: u64) {
+    if n == 0 {
+        yield_now();
+        return;
+    }
+    cli();
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.state = TaskState::Sleeping;
+            t.wake_tick = ticks() + n;
+        }
+    }
+    schedule_locked();
+    sti();
+}
+
+pub fn sleep_ms(ms: u64) {
+    sleep_ticks((ms + 9) / 10);
+}
+
+/// Kill a Ready/Sleeping task. Shell and idle cannot be killed, and a
+/// task cannot kill itself this way (return from entry instead).
+pub fn kill(id: usize) -> bool {
+    if id <= 1 || id >= MAX_TASKS {
+        return false;
+    }
+    let flags = irq_save();
+    let mut name = None;
+    unsafe {
+        if *ptr::addr_of!(CURRENT) != id {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[id] {
+                if t.state == TaskState::Ready || t.state == TaskState::Sleeping {
+                    t.state = TaskState::Finished;
+                    name = Some(t.name);
+                }
+            }
+        }
+    }
+    irq_restore(flags);
+    match name {
+        Some(n) => {
+            crate::klog!("[sched] killed task {} ({})", id, n);
+            reap_finished();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Free stacks of finished tasks (never the current one: we may be
+/// standing on it). The slot stays visible in `ps` until reused.
+pub fn reap_finished() {
+    let flags = irq_save();
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let mut to_free = [(0u64, ""); MAX_TASKS];
+    let mut n = 0;
+    unsafe {
+        let tasks = &mut *ptr::addr_of_mut!(TASKS);
+        for i in 0..MAX_TASKS {
+            if i == cur {
+                continue;
+            }
+            if let Some(t) = &mut tasks[i] {
+                if t.state == TaskState::Finished && t.stack_base != 0 {
+                    let canary_ok =
+                        *(t.stack_base as *const u64) == STACK_MAGIC;
+                    if !canary_ok {
+                        crate::klog!(
+                            "[sched] WARNING: task {} ({}) stack canary smashed",
+                            i, t.name
+                        );
+                    }
+                    to_free[n] = (t.stack_base, t.name);
+                    n += 1;
+                    t.stack_base = 0;
+                    t.rsp = 0;
+                }
+            }
+        }
+    }
+    irq_restore(flags);
+    for (base, _name) in to_free[..n].iter() {
+        let _ = free_frames_at(*base, TASK_STACK_FRAMES);
+    }
+}
+
+#[allow(dead_code)]
+pub fn current_task_id() -> usize {
+    unsafe { *ptr::addr_of!(CURRENT) }
+}
+
+/// Bump the running task's progress counter (demo tasks).
+pub fn task_progress_inc() {
+    let flags = irq_save();
+    unsafe {
+        let cur = *ptr::addr_of!(CURRENT);
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.progress = t.progress.wrapping_add(1);
+        }
+    }
+    irq_restore(flags);
+}
+
+/// Copy the task table out for `ps`.
+pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
+    reap_finished();
+    let flags = irq_save();
+    let mut count = 0;
+    unsafe {
+        let tasks = &*ptr::addr_of!(TASKS);
+        for i in 0..MAX_TASKS {
+            out[i] = tasks[i].as_ref().map(|t| TaskInfo {
+                id: t.id,
+                name: t.name,
+                state: t.state,
+                ticks_run: t.ticks_run,
+                switches: t.switches,
+                progress: t.progress,
+                stack_kib: if t.stack_base != 0 {
+                    TASK_STACK_FRAMES as u64 * 4
+                } else {
+                    0
+                },
+            });
+            if out[i].is_some() {
+                count += 1;
+            }
+        }
+    }
+    irq_restore(flags);
+    count
+}
+
+/// Timer IRQ hook: account, wake sleepers, preempt on quantum expiry.
+/// Called from the IRQ dispatcher with IF=0, after EOI.
+fn sched_tick() {
+    unsafe {
+        if !*ptr::addr_of!(SCHED_STARTED) {
+            return;
+        }
+        let now = ticks();
+        let cur = *ptr::addr_of!(CURRENT);
+        {
+            let tasks = &mut *ptr::addr_of_mut!(TASKS);
+            if let Some(t) = &mut tasks[cur] {
+                t.ticks_run += 1;
+            }
+            for t in tasks.iter_mut().flatten() {
+                if t.state == TaskState::Sleeping && now >= t.wake_tick {
+                    t.state = TaskState::Ready;
+                }
+            }
+        }
+        let q = ptr::addr_of_mut!(QUANTUM_LEFT);
+        *q = (*q).saturating_sub(1);
+        if *q == 0 {
+            *q = QUANTUM_TICKS;
+            // Preempt only if somebody else can actually run.
+            if pick_next(cur).map_or(false, |n| n != cur) {
+                schedule_locked();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Kernel initialisation (called after ExitBootServices, interrupts off)
 // ---------------------------------------------------------------------------
 
@@ -1784,6 +2332,8 @@ pub fn init(info: BootInfo) {
 
     ps2_init();
     crate::klog!("[kernel] PS/2 keyboard ready (IRQ1, scancode set 1)");
+
+    init_scheduler();
 
     sti();
     crate::klog!("[kernel] interrupts enabled (sti) - kernel is live");
