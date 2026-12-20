@@ -1,10 +1,10 @@
-# MuseOS 0.6.0 — Rust로 만든 진짜 커널
+# MuseOS 0.7.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
 자체 커널로 기계를 인수합니다. 외부 크레이트는 하나도 쓰지 않습니다.
 
-![MuseOS 부팅 화면](boot-screenshot-elf.png)
+![MuseOS 부팅 화면](boot-screenshot-fat.png)
 
 ## 부팅 흐름
 
@@ -29,7 +29,12 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    커널 메모리·프레임버퍼·MMIO는 supervisor 전용으로 매핑돼 있어
    링 3에서 읽으려 하면 페이지 폴트로 그 태스크만 종료됩니다.
    컨텍스트 스위치 때 CR3, TSS.RSP0, syscall 커널 스택이 함께 교체됩니다.
-6. **ELF 로더 + 유저 힙**: 커널이 ELF64(ET_EXEC/ET_DYN)를 직접 파싱·검증해
+6. **스토리지 (virtio-blk + FAT)**: PCI를 열거해 레거시 virtio-blk
+   디바이스를 찾고, 폴링 방식 split virtqueue로 섹터를 읽어
+   FAT12/16/32(읽기 전용, LFN·서브디렉터리·MBR 파티션 지원)를
+   마운트합니다. 셸에서 `ls`/`cat`/`exec`으로 디스크 안의 ELF를
+   링 3 프로세스로 실행할 수 있습니다.
+7. **ELF 로더 + 유저 힙**: 커널이 ELF64(ET_EXEC/ET_DYN)를 직접 파싱·검증해
    세그먼트별 W^X 권한으로 매핑하고, argc/argv/envp/auxv를 스택에 얹어
    링 3으로 진입합니다. 유저 프로그램은 별도 Rust 크레이트
    (`userland/hello`, x86_64-unknown-none, 외부 크레이트 없음)로 빌드돼
@@ -49,12 +54,21 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `userbusy`(링 3 바쁜 루프: 선점 확인 + `kill` 대상)
 `elf`(내장 hello.elf 실행: ELF 로더 + brk 힙 malloc/free + mmap 데모)
 `elfbad`(손상된 ELF 3종이 로더 검증에서 거부되는지 확인)
+`ls [경로]`(FAT 디스크 디렉터리 목록) `cat <파일>`(파일 출력)
+`exec <파일> [인자...]`(디스크의 ELF를 링 3로 실행)
 `reboot`(PS/2 컨트롤러 리셋)
 `shutdown`(ACPI/QEMU 전원 포트)
 
 선점 확인법: `spawn` 후 `ps`를 몇 번 실행하면, yield를 전혀 하지 않는
 alpha/beta 양쪽의 PROGRESS 카운터가 모두 증가하고 sleeper가 1초마다
 `[sleeper] wake`를 찍습니다. 그 와중에도 셸 입력은 계속 동작합니다.
+
+스토리지 확인법: `make run`이 데이터 디스크(`disk.img`, FAT16)를
+virtio-blk로 붙여 부팅합니다. 배너에 디스크 용량과 마운트된 FAT이
+찍히고, `ls`로 HELLO.ELF/README.TXT/long-name.txt(LFN)/BIN을,
+`cat README.TXT`로 파일 내용을, `exec HELLO.ELF`나
+`exec BIN/HELLO.ELF`로 디스크에서 읽은 ELF 실행을 확인할 수
+있습니다. 없는 파일이나 텍스트 파일 exec는 오류로 거부됩니다.
 
 ELF 확인법: `elf`를 실행하면 Rust 유저 프로그램이 링 3에서
 pid/argc/argv0를 찍고, malloc(100) → malloc(204800)으로 brk 힙을
@@ -142,11 +156,12 @@ filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거�
   - Linux: `sudo apt install qemu-system-x86 ovmf`
 
 ```bash
-make          # 유저랜드 ELF + 커널 빌드 + ESP 이미지(muse-os.img) 생성
+make          # 유저랜드 ELF + 커널 빌드 + ESP/데이터 디스크 이미지 생성
 make build    # BOOTX64.EFI만 빌드 (hello.elf 먼저 빌드)
 make userland # 유저랜드 hello.elf만 빌드
 make img      # ESP 이미지만 생성
-make run      # QEMU + UEFI 펌웨어로 부팅
+make disk     # 데이터 디스크(disk.img, FAT16)만 생성
+make run      # QEMU + UEFI 펌웨어로 부팅 (virtio-blk 데이터 디스크 포함)
 make clean    # 빌드 산출물 삭제
 make help     # 도움말
 ```
@@ -184,27 +199,33 @@ PS/2 키보드가 없는 최신 노트북에서는 입력이 안 될 수 있습�
   스케줄러, 유저 모드(syscall 진입 스텁, 프로세스별 페이지 테이블,
   ELF 매핑, brk/mmap, 내장 링 3 프로그램)
 - `src/elf.rs` — ELF64 파서/검증 (매핑은 kernel.rs)
+- `src/storage.rs` — PCI 열거, 레거시 virtio-blk 드라이버(폴링),
+  FAT12/16/32 읽기 전용 파서 (LFN, 서브디렉터리, MBR 파티션)
 - `userland/hello/` — 링 3 유저 프로그램 (Rust no_std, 자체 링커
   스크립트, syscall 래퍼, brk free-list 힙). 빌드 산출물
   `userland/hello.elf`는 커널에 내장되며 git에는 넣지 않습니다
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
+- `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO.ELF, README.TXT,
+  long-name.txt, BIN/)를 만드는 Python 스크립트
 
 ## 한계 (아직 없는 것)
 
 - 가상 주소 공간은 여전히 identity 매핑 (KASLR·스택 가드 페이지 없음)
 - APIC 대신 레거시 PIC, 단일 CPU, 태스크 스택 가드 페이지 없음
   (스택 하단 카나리로 감지만)
-- 유저 프로그램은 커널 이미지에 내장된 hello.elf 하나뿐
-  (파일시스템에서 exec, fork, 동적 링킹 없음). ELF는 정적
-  ET_EXEC/ET_DYN만, 유저 힙은 brk 최대 4MiB, 파일 디스크립터는
-  콘솔 write만
-- 파일시스템 드라이버, 마우스 입력, 네트워크 없음
+- 유저 프로그램은 내장 hello.elf와 디스크의 HELLO.ELF뿐
+  (fork, 동적 링킹 없음). ELF는 정적 ET_EXEC/ET_DYN만,
+  유저 힙은 brk 최대 4MiB, 파일 디스크립터는 콘솔 write만
+- 스토리지는 레거시 virtio-blk(폴링) + FAT 읽기 전용만
+  (쓰기, AHCI/NVMe/USB 스토리지, 현대 virtio 1.0 없음).
+  `make run`은 `disable-modern=on`으로 레거시 인터페이스를 씁니다
+- 마우스 입력, 네트워크 없음
 - 프레임 할당자는 4GiB까지의 물리 메모리만 관리
 
 ## 다음 단계 로드맵
 
 커널 고위 주소 매핑 → APIC 타이머 → PS/2 마우스 →
-ATA/NVMe 드라이버와 FAT 읽기(파일시스템 exec) → fork/exec →
+FAT 쓰기/open·read 시스템 콜 → fork/exec →
 우선순위/멀티코어(SMP) 스케줄링

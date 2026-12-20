@@ -4,7 +4,8 @@
 #   make build    BOOTX64.EFI만 빌드 (유저랜드 hello.elf 먼저 빌드)
 #   make userland 유저랜드 ELF만 빌드
 #   make img      muse-os.img (FAT16 ESP) 생성
-#   make run      QEMU + UEFI 펌웨어(OVMF/edk2)로 부팅
+#   make disk     disk.img (FAT16 데이터 디스크, HELLO.ELF 포함) 생성
+#   make run      QEMU + UEFI 펌웨어(OVMF/edk2)로 부팅 (데이터 디스크 포함)
 #   make clean    빌드 산출물 삭제
 #   make help     도움말
 #
@@ -21,6 +22,7 @@ HELLO_SRC := userland/hello/target/$(USER_TARGET)/release/hello
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
+DISK    := disk.img
 VARS    := .ovmf-vars.fd
 MEM     ?= 256M
 PYTHON  ?= python3
@@ -31,9 +33,9 @@ UNAME_M := $(shell uname -m)
 # rustup으로 설치한 cargo가 PATH에 없을 수 있다 (특히 macOS 새 셸)
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all build img run clean help check-rust check-python userland
+.PHONY: all build img disk run clean help check-rust check-python userland
 
-all: img
+all: img disk
 
 build: $(EFI)
 
@@ -48,13 +50,18 @@ $(HELLO_ELF): userland/hello/src/main.rs userland/hello/Cargo.toml \
 
 img: $(IMG)
 
-$(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs Cargo.toml .cargo/config.toml $(HELLO_ELF) | check-rust
+$(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs src/storage.rs Cargo.toml .cargo/config.toml $(HELLO_ELF) | check-rust
 	cargo build --release
 	cp $(EFI_SRC) $(EFI)
 	@echo "OK: $(EFI)"
 
 $(IMG): $(EFI) tools/mkesp.py | check-python
 	$(PYTHON) tools/mkesp.py $(EFI) $(IMG)
+
+disk: $(DISK)
+
+$(DISK): $(HELLO_ELF) tools/mkdisk.py | check-python
+	$(PYTHON) tools/mkdisk.py $(HELLO_ELF) $(DISK)
 
 check-rust:
 	@command -v cargo >/dev/null 2>&1 || { \
@@ -76,7 +83,7 @@ check-python:
 		echo "  macOS: brew install python3   Linux: sudo apt install python3" >&2; \
 		exit 1; }
 
-run: $(IMG)
+run: $(IMG) $(DISK)
 	@command -v qemu-system-x86_64 >/dev/null 2>&1 || { \
 		echo "오류: qemu-system-x86_64를 찾을 수 없습니다." >&2; \
 		echo "  macOS: brew install qemu" >&2; \
@@ -147,12 +154,14 @@ run: $(IMG)
 		-machine q35 -m $(MEM) -accel $$accel $$cpu \
 		$$drives \
 		-drive format=raw,file=$(IMG) \
+		-drive if=none,format=raw,file=$(DISK),id=musedisk \
+		-device virtio-blk-pci,drive=musedisk,disable-modern=on \
 		-net none $(QEMU_ARGS)
 
 clean:
 	cargo clean 2>/dev/null || rm -rf target
 	(cd userland/hello && cargo clean) 2>/dev/null || rm -rf userland/hello/target
-	rm -f $(EFI) $(IMG) $(VARS) $(HELLO_ELF)
+	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF)
 
 help:
 	@echo "MuseOS — make 타깃"
@@ -160,7 +169,8 @@ help:
 	@echo "  make build    BOOTX64.EFI만 빌드 (유저랜드 ELF 포함)"
 	@echo "  make userland 유저랜드 hello.elf만 빌드"
 	@echo "  make img      muse-os.img (FAT16 ESP) 생성"
-	@echo "  make run      QEMU + UEFI 펌웨어로 부팅"
+	@echo "  make disk     disk.img (FAT16 데이터 디스크) 생성"
+	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 포함)"
 	@echo "  make clean    빌드 산출물 삭제"
 	@echo ""
 	@echo "준비물:"

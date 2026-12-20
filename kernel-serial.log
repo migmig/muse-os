@@ -1,24 +1,298 @@
-[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
-BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
-[loader] MuseOS 0.6.0 loader starting (UEFI phase)
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: failed to load Boot0001 "UEFI Non-Block Boot Device" from PciRoot(0x0)/Pci(0x2,0x0): Not Found
+BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+[loader] MuseOS 0.7.0 loader starting (UEFI phase)
 [loader] GOP framebuffer 1920x1080 format=1 stride=1920
 [loader] ACPI RSDP at 0xf77e014
 [loader] calling ExitBootServices...
 [kernel] ExitBootServices ok - firmware boot services gone
-[kernel] memory map: 128 regions, usable 207 MiB, total 255 MiB, RSDP 0xf77e014
+[kernel] memory map: 129 regions, usable 203 MiB, total 255 MiB, RSDP 0xf77e014
 [kernel] GDT loaded (kcode=0x08 kdata=0x10 udata=0x18 ucode=0x20 TSS=0x28, IST1 for #DF)
 [kernel] IDT loaded (exceptions + IRQ 32..47)
-[kernel] frame allocator: 53069 free / 53069 usable frames (4 KiB)
+[kernel] frame allocator: 51892 free / 51892 usable frames (4 KiB)
 [kernel] heap: 2048 KiB free-list allocator, alloc enabled
-[kernel] paging: own page tables at 0x300000, image 0xdf2a000..0xdfa8000 (5 sections), W^X, null page unmapped
+[kernel] paging: own page tables at 0x300000, image 0xda8b000..0xdb0e000 (5 sections), W^X, null page unmapped
 [kernel] protection: NX=true WP=true SMEP=false SMAP=false UMIP=false
-[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR=0xdf2b0e9
+[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR=0xda8c0e9
 [kernel] PIC remapped to 32/40, PIT timer 100 Hz (IRQ0)
 [kernel] PS/2 keyboard ready (IRQ1, scancode set 1)
-[sched] spawned task 1 (idle) stack 0x308000
+[pci] found virtio-blk (legacy) at 00:02.0
+[virtio] blk at 00:02.0 io=0x6000 host_features=0x71006ed4
+[virtio] queue size 256, capacity 32768 sectors (16 MiB), config offset 0x14
+[fat] mounted FAT16 at LBA 0: 16303 clusters, 2 sectors/cluster, data LBA 161
+[sched] spawned task 1 (idle) stack 0x314000
 [sched] scheduler ready: round-robin, quantum 5 ticks, shell=task0 idle=task1
 [kernel] interrupts enabled (sti) - kernel is live
 [kernel] shell ready (PS/2 keyboard input)
+[shell] command: ls
+[shell] command: cat readme.txt
+[fat] read readme.txt (468 bytes, first cluster 23)
+[shell] command: ls bin
+[shell] command: cat long-name.txt
+[fat] read long-name.txt (171 bytes, first cluster 24)
+[shell] command: exec hello.elf
+[fat] read hello.elf (20904 bytes, first cluster 2)
+[exec] hello.elf (20904 bytes) from FAT disk
+[elf] segment 0x8000000000..0x8000001d72 filesz=7538 flags=R-X
+[elf] segment 0x8000002000..0x80000026c0 filesz=1728 flags=R--
+[elf] segment 0x8000003000..0x8000003030 filesz=48 flags=RW-
+[elf] segment 0x8000004000..0x8000004010 filesz=0 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=4 dyn=false brk=0x8000005000..0x8000405000 rsp=0x8001ffffa0
+[sched] spawned task 2 (hello.elf) stack 0x32a000
+[user] spawned ring-3 task 2 (hello.elf) cr3=0x31c000
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001ffffa0
+[user-out] [elf] hello from ELF ring 3! pid=
+[user-out] 2
+[user-out]  argc=
+[user-out] 1
+[user-out]  argv0=
+[user-out] hello.elf
+[user-out] 
+[user-out] [elf] uptime_ticks=
+[user-out] 2106
+[user-out] 
+[user-out] [elf] heap 
+[user-out] init
+[user-out] : total=
+[user-out] 0
+[user-out]  used=
+[user-out] 0
+[user-out]  free=
+[user-out] 0
+[user-out]  blocks=
+[user-out] 0
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000005000
+[user-out] 
+[user] brk grow 0x8000005000 -> 0x8000015000 (16 pages)
+[user-out] [elf] malloc(100) ok at 
+[user-out] 0x
+[user-out] 8000005010
+[user-out] 
+[user-out] [elf] heap 
+[user-out] after small
+[user-out] : total=
+[user-out] 65536
+[user-out]  used=
+[user-out] 112
+[user-out]  free=
+[user-out] 65392
+[user-out]  blocks=
+[user-out] 2
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000015000
+[user-out] 
+[user] brk grow 0x8000015000 -> 0x8000048000 (51 pages)
+[user-out] [elf] malloc(
+[user-out] 204800
+[user-out] ) ok at 
+[user-out] 0x
+[user-out] 8000005090
+[user-out] , checksum verified
+[user-out] [elf] heap 
+[user-out] after big
+[user-out] : total=
+[user-out] 274432
+[user-out]  used=
+[user-out] 204912
+[user-out]  free=
+[user-out] 69472
+[user-out]  blocks=
+[user-out] 3
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000048000
+[user-out] 
+[user] brk shrink 0x8000048000 -> 0x8000015080 (50 pages freed)
+[user-out] [elf] heap 
+[user-out] after free(big)
+[user-out] : total=
+[user-out] 65664
+[user-out]  used=
+[user-out] 112
+[user-out]  free=
+[user-out] 65520
+[user-out]  blocks=
+[user-out] 2
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000015080
+[user-out] 
+[user-out] [elf] malloc(4096) reuse at 
+[user-out] 0x
+[user-out] 8000005090
+[user-out]  (brk unchanged: 
+[user-out] true
+[user-out] )
+[user] brk shrink 0x8000015080 -> 0x8000015000 (1 pages freed)
+[user-out] [elf] heap 
+[user-out] after free all
+[user-out] : total=
+[user-out] 65536
+[user-out]  used=
+[user-out] 0
+[user-out]  free=
+[user-out] 65520
+[user-out]  blocks=
+[user-out] 1
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000015000
+[user-out] 
+[user] mmap 0x8001000000 len=8192 prot=3 (2 pages)
+[user-out] [elf] mmap(8192, RW) at 
+[user-out] 0x
+[user-out] 8001000000
+[user-out]  ok=
+[user-out] true
+[user-out] 
+[user-out] [elf] mmap(W+X) errno=
+[user-out] -
+[user-out] 22
+[user-out]  (rejected)
+[user] munmap 0x8001000000 len=8192 (2 pages freed)
+[user-out] [elf] munmap -> 
+[user-out] 0
+[user-out] 
+[user-out] [elf] done, exiting with code 7
+[user] task 2 (hello.elf) exit code=7
+[shell] command: ps
+[shell] command: exec readme.txt
+[fat] read readme.txt (468 bytes, first cluster 23)
+[exec] readme.txt (468 bytes) from FAT disk
+[shell] command: exec nope.elf
+[shell] command: ls nope
+[shell] command: cat nope.txt
+[shell] command: exec bin/hello.elf from-disk
+[fat] read bin/hello.elf (20904 bytes, first cluster 26)
+[exec] bin/hello.elf (20904 bytes) from FAT disk
+[elf] segment 0x8000000000..0x8000001d72 filesz=7538 flags=R-X
+[elf] segment 0x8000002000..0x80000026c0 filesz=1728 flags=R--
+[elf] segment 0x8000003000..0x8000003030 filesz=48 flags=RW-
+[elf] segment 0x8000004000..0x8000004010 filesz=0 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=4 dyn=false brk=0x8000005000..0x8000405000 rsp=0x8001ffff90
+[sched] spawned task 2 (hello.elf) stack 0x32a000
+[user] spawned ring-3 task 2 (hello.elf) cr3=0x31c000
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001ffff90
+[user-out] [elf] hello from ELF ring 3! pid=
+[user-out] 2
+[user-out]  argc=
+[user-out] 2
+[user-out]  argv0=
+[user-out] hello.elf
+[user-out] 
+[user-out] [elf] uptime_ticks=
+[user-out] 4654
+[user-out] 
+[user-out] [elf] heap 
+[user-out] init
+[user-out] : total=
+[user-out] 0
+[user-out]  used=
+[user-out] 0
+[user-out]  free=
+[user-out] 0
+[user-out]  blocks=
+[user-out] 0
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000005000
+[user-out] 
+[user] brk grow 0x8000005000 -> 0x8000015000 (16 pages)
+[user-out] [elf] malloc(100) ok at 
+[user-out] 0x
+[user-out] 8000005010
+[user-out] 
+[user-out] [elf] heap 
+[user-out] after small
+[user-out] : total=
+[user-out] 65536
+[user-out]  used=
+[user-out] 112
+[user-out]  free=
+[user-out] 65392
+[user-out]  blocks=
+[user-out] 2
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000015000
+[user-out] 
+[user] brk grow 0x8000015000 -> 0x8000048000 (51 pages)
+[user-out] [elf] malloc(
+[user-out] 204800
+[user-out] ) ok at 
+[user-out] 0x
+[user-out] 8000005090
+[user-out] , checksum verified
+[user-out] [elf] heap 
+[user-out] after big
+[user-out] : total=
+[user-out] 274432
+[user-out]  used=
+[user-out] 204912
+[user-out]  free=
+[user-out] 69472
+[user-out]  blocks=
+[user-out] 3
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000048000
+[user-out] 
+[user] brk shrink 0x8000048000 -> 0x8000015080 (50 pages freed)
+[user-out] [elf] heap 
+[user-out] after free(big)
+[user-out] : total=
+[user-out] 65664
+[user-out]  used=
+[user-out] 112
+[user-out]  free=
+[user-out] 65520
+[user-out]  blocks=
+[user-out] 2
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000015080
+[user-out] 
+[user-out] [elf] malloc(4096) reuse at 
+[user-out] 0x
+[user-out] 8000005090
+[user-out]  (brk unchanged: 
+[user-out] true
+[user-out] )
+[user] brk shrink 0x8000015080 -> 0x8000015000 (1 pages freed)
+[user-out] [elf] heap 
+[user-out] after free all
+[user-out] : total=
+[user-out] 65536
+[user-out]  used=
+[user-out] 0
+[user-out]  free=
+[user-out] 65520
+[user-out]  blocks=
+[user-out] 1
+[user-out]  brk=
+[user-out] 0x
+[user-out] 8000015000
+[user-out] 
+[user] mmap 0x8001000000 len=8192 prot=3 (2 pages)
+[user-out] [elf] mmap(8192, RW) at 
+[user-out] 0x
+[user-out] 8001000000
+[user-out]  ok=
+[user-out] true
+[user-out] 
+[user-out] [elf] mmap(W+X) errno=
+[user-out] -
+[user-out] 22
+[user-out]  (rejected)
+[user] munmap 0x8001000000 len=8192 (2 pages freed)
+[user-out] [elf] munmap -> 
+[user-out] 0
+[user-out] 
+[user-out] [elf] done, exiting with code 7
+[user] task 2 (hello.elf) exit code=7
 [shell] command: elf
 [elf] loading embedded hello.elf (20904 bytes)
 [elf] segment 0x8000000000..0x8000001d72 filesz=7538 flags=R-X
@@ -26,8 +300,8 @@ BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x
 [elf] segment 0x8000003000..0x8000003030 filesz=48 flags=RW-
 [elf] segment 0x8000004000..0x8000004010 filesz=0 flags=RW-
 [elf] loaded: entry=0x8000000000 segments=4 dyn=false brk=0x8000005000..0x8000405000 rsp=0x8001ffffa0
-[sched] spawned task 2 (hello) stack 0x31e000
-[user] spawned ring-3 task 2 (hello) cr3=0x310000
+[sched] spawned task 2 (hello) stack 0x32a000
+[user] spawned ring-3 task 2 (hello) cr3=0x31c000
 [user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001ffffa0
 [user-out] [elf] hello from ELF ring 3! pid=
 [user-out] 2
@@ -37,7 +311,7 @@ BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x
 [user-out] hello
 [user-out] 
 [user-out] [elf] uptime_ticks=
-[user-out] 548
+[user-out] 5073
 [user-out] 
 [user-out] [elf] heap 
 [user-out] init
@@ -146,62 +420,19 @@ BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x
 [user-out] 
 [user-out] [elf] done, exiting with code 7
 [user] task 2 (hello) exit code=7
-[shell] command: ps
-[shell] command: elfbad
-[elf] corrupt tests rejected: "file too small for ELF header" / "bad ELF magic" / "segment is writable AND executable (W^X)"
-[shell] command: mem
-[shell] command: heap
-[shell] command: uptime
-[shell] command: user
-[user] blob uhello 921 bytes
-[sched] spawned task 2 (uhello) stack 0x31a000
-[user] spawned ring-3 task 2 (uhello) cr3=0x310000
-[user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001fffff8
-[user-out] [user] hello from ring 3! pid=
-[user-out] 2
-[user-out] 
-[user-out] [user] uptime_ticks=
-[user-out] 1785
-[user-out]  ticks
-[user-out] [user] write(kernel ptr) errno=
-[user-out] -
-[user-out] 14
-[user-out] 
-[user-out] [user] syscall(999) errno=
-[user] unknown syscall 999 -> ENOSYS
-[user-out] -
-[user-out] 38
-[user-out] 
-[user-out] [user] tick 
-[user-out] 1
-[user-out] 
-[user-out] [user] tick 
-[user-out] 2
-[user-out] 
-[user-out] [user] tick 
-[user-out] 3
-[user-out] 
-[user-out] [user] tick 
-[user-out] 4
-[user-out] 
-[user-out] [user] tick 
-[user-out] 5
-[user-out] 
-[user-out] [user] exiting with code 42
-[user] task 2 (uhello) exit code=42
 [shell] command: userbad
 [user] blob ubad 165 bytes
-[sched] spawned task 2 (ubad) stack 0x31a000
-[user] spawned ring-3 task 2 (ubad) cr3=0x310000
+[sched] spawned task 2 (ubad) stack 0x326000
+[user] spawned ring-3 task 2 (ubad) cr3=0x31c000
 [user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001fffff8
 [user-out] [userbad] reading kernel memory at 0x100000...
 [user] task 2 fault in ring 3: page fault #PF vector=14 error=0x5 rip=0x800000001d cr2=0x100000 - killing task only
 [user] task 2 (ubad) killed by fault code=142
 [shell] command: spawn
-[sched] spawned task 2 (alpha) stack 0x310000
-[sched] spawned task 3 (beta) stack 0x318000
-[sched] spawned task 4 (sleeper) stack 0x320000
+[sched] spawned task 2 (alpha) stack 0x31c000
+[sched] spawned task 3 (beta) stack 0x324000
+[sched] spawned task 4 (sleeper) stack 0x32c000
 [shell] command: ps
-[shell] command: kill 4
-[sched] killed task 4 (sleeper)
-[shell] command: ps
+[shell] command: mem
+[shell] command: heap
+[shell] command: uptime

@@ -1,4 +1,4 @@
-//! MuseOS 0.6.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.7.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -23,6 +23,7 @@ extern crate alloc;
 mod elf;
 mod font;
 mod kernel;
+mod storage;
 
 use core::ffi::c_void;
 use core::panic::PanicInfo;
@@ -493,7 +494,7 @@ fn draw_scene(s: &Screen) {
         dot_x += (18 * s.scale) as i32;
     }
     // Title text (vertically centred in the title bar).
-    let title = "MuseOS 0.6.0 - Rust Kernel Shell";
+    let title = "MuseOS 0.7.0 - Rust Kernel Shell";
     let ty = s.win_y + (title_h - 7 * s.scale) / 2;
     s.draw_text(s.win_x + 62 * s.scale, ty, title, COL_WHITE, s.scale);
 
@@ -972,12 +973,22 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.6.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.7.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
     print("Ring-3 user mode + syscalls: try 'user', 'userbad', 'userbusy'.\n");
     print("ELF loader + user heap: try 'elf' (hello.elf), 'elfbad'.\n");
+    match storage::storage_info() {
+        Some(d) => {
+            print("Disk: virtio-blk ");
+            print_u64(d.capacity_mib);
+            print(" MiB, ");
+            print(d.fat_name);
+            print(" mounted. Try 'ls', 'cat README.TXT', 'exec HELLO.ELF'.\n");
+        }
+        None => print("Disk: none (no virtio-blk); ls/cat/exec unavailable.\n"),
+    }
     if let Some(s) = gfx() {
         print("Graphics: GOP framebuffer ");
         print_u32(s.width);
@@ -1025,6 +1036,9 @@ fn print_help() {
     print("  userbusy        ring-3 busy loop (preemption + kill test)\n");
     print("  elf             run embedded hello.elf (ELF loader + brk heap)\n");
     print("  elfbad          corrupt ELF rejection test (loader validation)\n");
+    print("  ls [path]       list FAT disk directory (default /)\n");
+    print("  cat <file>      print a file from the FAT disk\n");
+    print("  exec <file> [args] run an ELF file from the FAT disk\n");
     print("  shutdown        power off (ACPI/QEMU port, alias: halt)\n");
 }
 
@@ -1089,6 +1103,18 @@ fn print_info() {
         print("Memory  : firmware page tables (no W^X) - see serial log\n");
     }
     print("Input   : PS/2 keyboard IRQ1 scancodes (no firmware console)\n");
+    match storage::storage_info() {
+        Some(d) => {
+            print("Disk    : virtio-blk (legacy PCI, polling), ");
+            print_u64(d.capacity_mib);
+            print(" MiB, ");
+            print(d.fat_name);
+            print(" read-only, ");
+            print_u32(d.clusters);
+            print(" clusters\n");
+        }
+        None => print("Disk    : none (attach -device virtio-blk-pci,disable-modern=on)\n"),
+    }
     let info = kernel::boot_info();
     print("ACPI    : RSDP at ");
     if info.rsdp == 0 {
@@ -1259,6 +1285,87 @@ fn print_ps() {
     print(&out);
 }
 
+fn print_fs_error(cmd: &str, why: &str) {
+    set_color(COL_YELLOW);
+    print(cmd);
+    print(": ");
+    print(why);
+    print("\n");
+    set_color(COL_WHITE);
+}
+
+fn cmd_ls(path: &str) {
+    let path = if path.is_empty() { "/" } else { path };
+    match storage::list_dir(path) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                print("(empty directory)\n");
+            }
+            for e in &entries {
+                if e.is_dir {
+                    set_color(COL_CYAN);
+                    print(&e.name);
+                    print("/\n");
+                    set_color(COL_WHITE);
+                } else {
+                    print(&e.name);
+                    print("  ");
+                    print_u32(e.size);
+                    print(" bytes\n");
+                }
+            }
+        }
+        Err(why) => print_fs_error("ls", why),
+    }
+}
+
+fn cmd_cat(path: &str) {
+    if path.is_empty() {
+        print("usage: cat <file>\n");
+        return;
+    }
+    match storage::read_file(path, 256 * 1024) {
+        Ok(data) => {
+            // Print printable ASCII + newline/tab; mark the rest.
+            let mut out = alloc::string::String::new();
+            for &b in &data {
+                match b {
+                    b'\n' | b'\t' | 0x20..=0x7E => out.push(b as char),
+                    b'\r' => {}
+                    _ => out.push('.'),
+                }
+            }
+            print(&out);
+            if !out.ends_with('\n') {
+                print("\n");
+            }
+        }
+        Err(why) => print_fs_error("cat", why),
+    }
+}
+
+fn cmd_exec(arg: &str) {
+    let mut parts = arg.split_whitespace();
+    let path = match parts.next() {
+        Some(p) => p,
+        None => {
+            print("usage: exec <file> [args...]\n");
+            return;
+        }
+    };
+    let args: alloc::vec::Vec<&str> = parts.collect();
+    match kernel::exec_file(path, &args) {
+        Ok(id) => {
+            print("exec ");
+            print(path);
+            print(" -> ring-3 task ");
+            print_u64(id as u64);
+            print("\n");
+        }
+        Err(why) => print_fs_error("exec", why),
+    }
+}
+
 fn run_command(line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -1277,7 +1384,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.6.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.7.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -1423,6 +1530,9 @@ fn run_command(line: &str) {
                 print("\n");
             }
         }
+        "ls" | "dir" => cmd_ls(arg),
+        "cat" => cmd_cat(arg),
+        "exec" => cmd_exec(arg),
         "reboot" => {
             print("Rebooting...\n");
             kernel::reboot();
@@ -1573,7 +1683,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.6.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.7.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

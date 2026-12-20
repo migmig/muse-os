@@ -1,6 +1,6 @@
 [package]
 name = "muse-os"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "MuseOS - a minimal bootable operating system shell written in Rust (UEFI loader + real kernel)"
 

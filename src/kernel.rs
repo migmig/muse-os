@@ -40,6 +40,13 @@ pub unsafe fn inb(port: u16) -> u8 {
 }
 
 #[inline]
+pub unsafe fn inw(port: u16) -> u16 {
+    let v: u16;
+    core::arch::asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack));
+    v
+}
+
+#[inline]
 pub unsafe fn outw(port: u16, val: u16) {
     core::arch::asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack));
 }
@@ -2974,7 +2981,7 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
 /// Segments are mapped page by page with their own W^X permissions;
 /// bss (memsz > filesz) is zero-filled because frames start zeroed.
 /// The initial stack carries argc/argv/envp/auxv (System V style).
-fn build_elf_space(bytes: &[u8], argv0: &str) -> Result<UserSpace, &'static str> {
+fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static str> {
     let img = crate::elf::parse(bytes, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)?;
     let mut frames = alloc::vec::Vec::new();
     let build = |frames: &mut alloc::vec::Vec<u64>| -> Option<UserSpace> {
@@ -3038,28 +3045,40 @@ fn build_elf_space(bytes: &[u8], argv0: &str) -> Result<UserSpace, &'static str>
             );
         }
         let stack = map_user_stack(pml4, frames)?;
-        // Initial stack: argv0 string near the top, then the
-        // argc/argv/envp/auxv block, 16-byte aligned.
+        // Initial stack: argv strings near the top, then the
+        // argc/argv/envp/auxv block, 16-byte aligned. Everything
+        // must fit in the top stack page.
         let top_frame = stack[USER_STACK_PAGES as usize - 1];
-        let str_va = USER_STACK_TOP - 16;
-        unsafe {
-            let dst = (top_frame + FRAME_SIZE - 16) as *mut u8;
-            ptr::copy_nonoverlapping(argv0.as_ptr(), dst, argv0.len().min(15));
-            *dst.add(argv0.len().min(15)) = 0;
+        let mut str_vas: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        let mut cursor = USER_STACK_TOP;
+        for arg in argv.iter().rev() {
+            let len = arg.len().min(255);
+            cursor -= (len + 1) as u64;
+            if cursor < USER_STACK_TOP - FRAME_SIZE + 512 {
+                return None; // argv too long for the top page
+            }
+            unsafe {
+                let dst = (top_frame + (cursor - (USER_STACK_TOP - FRAME_SIZE))) as *mut u8;
+                ptr::copy_nonoverlapping(arg.as_ptr(), dst, len);
+                *dst.add(len) = 0;
+            }
+            str_vas.push(cursor);
         }
-        let rsp = USER_STACK_TOP - 16 - 80; // 10 u64 slots, 16-aligned
-        let slots: [u64; 10] = [
-            1,          // argc
-            str_va,     // argv[0]
-            0,          // argv NULL
-            0,          // envp NULL
-            6,          // AT_PAGESZ
-            FRAME_SIZE, //   4096
-            9,          // AT_ENTRY
-            img.entry,  //   entry point
-            0,          // AT_NULL
-            0,
-        ];
+        str_vas.reverse();
+        // Slots: argc, argv[..], NULL, envp NULL, auxv pairs, AT_NULL.
+        let n_slots = 1 + str_vas.len() + 1 + 1 + 6;
+        let rsp = (cursor - (n_slots as u64) * 8) & !15;
+        let mut slots: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        slots.push(str_vas.len() as u64);
+        slots.extend_from_slice(&str_vas);
+        slots.push(0); // argv NULL
+        slots.push(0); // envp NULL
+        slots.push(6); // AT_PAGESZ
+        slots.push(FRAME_SIZE);
+        slots.push(9); // AT_ENTRY
+        slots.push(img.entry);
+        slots.push(0); // AT_NULL
+        slots.push(0);
         unsafe {
             let dst = (top_frame + (rsp - (USER_STACK_TOP - FRAME_SIZE))) as *mut u64;
             for (i, v) in slots.iter().enumerate() {
@@ -3387,8 +3406,34 @@ pub fn spawn_user_elf() -> Result<usize, &'static str> {
     }
     reap_finished();
     crate::klog!("[elf] loading embedded hello.elf ({} bytes)", HELLO_ELF.len());
-    let space = build_elf_space(HELLO_ELF, "hello")?;
+    let space = build_elf_space(HELLO_ELF, &["hello"])?;
     spawn_user_space("hello", space).ok_or("task table full")
+}
+
+/// `exec <file> [args...]`: read an ELF from the FAT disk and run it
+/// as a ring-3 process. argv[0] is the file's base name.
+pub fn exec_file(path: &str, args: &[&str]) -> Result<usize, &'static str> {
+    if !user_mode_ready() {
+        return Err("user mode not ready");
+    }
+    reap_finished();
+    const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
+    let bytes = crate::storage::read_file(path, MAX_ELF_BYTES)?;
+    crate::klog!("[exec] {} ({} bytes) from FAT disk", path, bytes.len());
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let mut argv: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    argv.push(base);
+    argv.extend_from_slice(args);
+    let space = build_elf_space(&bytes, &argv)?;
+    // Task names are &'static str; leak a short copy of the base
+    // name (bounded, a few bytes per exec — acceptable for a shell).
+    let short: alloc::string::String = base
+        .chars()
+        .take(10)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let name: &'static str = alloc::boxed::Box::leak(short.into_boxed_str());
+    spawn_user_space(name, space).ok_or("task table full")
 }
 
 /// `elfbad` command: feed the loader corrupt images; every one must
@@ -3676,6 +3721,8 @@ pub fn init(info: BootInfo) {
 
     ps2_init();
     crate::klog!("[kernel] PS/2 keyboard ready (IRQ1, scancode set 1)");
+
+    crate::storage::init_storage();
 
     init_scheduler();
 
