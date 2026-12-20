@@ -1,4 +1,4 @@
-//! MuseOS 0.8.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.9.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -196,8 +196,6 @@ struct Screen {
     win_y: u32,
     win_w: u32,
     win_h: u32,
-    term_x: u32,
-    term_y: u32,
     term_w: u32,
     term_h: u32,
     cols: u32,
@@ -246,18 +244,42 @@ impl Screen {
         }
     }
 
+    /// Current drawing surface: the back buffer while composing a
+    /// scene, otherwise the real framebuffer. Back-buffer rows are
+    /// tightly packed (stride == width).
+    fn surface(&self) -> (*mut u32, u32, bool) {
+        match unsafe { *ptr::addr_of!(DRAW_TARGET) } {
+            Some(buf) => (buf, self.width, true),
+            None => (self.fb, self.stride, false),
+        }
+    }
+
     fn put_pixel(&self, x: u32, y: u32, rgb: u32) {
         if x >= self.width || y >= self.height {
             return;
         }
-        let offset = (y as usize) * (self.stride as usize) + (x as usize);
-        if offset.saturating_mul(4).saturating_add(4) > self.fb_size {
+        let (base, stride, is_back) = self.surface();
+        let offset = (y as usize) * (stride as usize) + (x as usize);
+        if !is_back && offset.saturating_mul(4).saturating_add(4) > self.fb_size {
             return;
         }
         unsafe {
-            let p = self.fb.add(offset);
+            let p = base.add(offset);
             ptr::write_volatile(p, self.encode(rgb));
         }
+    }
+
+    /// Signed-coordinate fill_rect: clips against the screen, so
+    /// windows may hang partially off an edge while being dragged.
+    fn fill_rect_i(&self, x: i32, y: i32, w: u32, h: u32, rgb: u32) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w as i32).min(self.width as i32);
+        let y1 = (y + h as i32).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.fill_rect(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32, rgb);
     }
 
     fn fill_rect(&self, x: u32, y: u32, w: u32, h: u32, rgb: u32) {
@@ -267,20 +289,31 @@ impl Screen {
             return;
         }
         let v = self.encode(rgb);
+        let (base, stride, is_back) = self.surface();
         for yy in y..y_end {
-            let row_off = (yy as usize) * (self.stride as usize) + (x as usize);
+            let row_off = (yy as usize) * (stride as usize) + (x as usize);
             let span = (x_end - x) as usize;
-            if row_off.saturating_add(span).saturating_mul(4) > self.fb_size {
+            if !is_back && row_off.saturating_add(span).saturating_mul(4) > self.fb_size {
                 break;
             }
             unsafe {
-                let mut p = self.fb.add(row_off);
+                let mut p = base.add(row_off);
                 for _ in x..x_end {
                     ptr::write_volatile(p, v);
                     p = p.add(1);
                 }
             }
         }
+    }
+
+    fn draw_text_i(&self, x: i32, y: i32, s: &str, rgb: u32, scale: u32) {
+        // draw_char clips per fill_rect, but negative origins would
+        // wrap; only draw when the text origin is on screen (window
+        // clamping keeps title bars reachable anyway).
+        if x < 0 || y < 0 {
+            return;
+        }
+        self.draw_text(x as u32, y as u32, s, rgb, scale);
     }
 
     fn fill_circle(&self, cx: i32, cy: i32, r: i32, rgb: u32) {
@@ -443,7 +476,174 @@ fn gfx() -> Option<Screen> {
 // Desktop scene drawing
 // ---------------------------------------------------------------------------
 
-fn draw_scene(s: &Screen) {
+// ---------------------------------------------------------------------------
+// Window manager: draggable shell + about windows, taskbar, live cursor.
+//
+// Rendering model (no full-framebuffer redraw per mouse packet):
+//   * BG_BUF   - cached desktop background (gradient + circles),
+//                rendered once.
+//   * BACK_BUF - compose target: copy BG, draw windows + taskbar,
+//                then blit only the dirty rectangle to the real
+//                framebuffer. Used for drags, focus/minimise changes,
+//                and prints that would land under the about window.
+//   * Cursor   - save/restore of the pixels under the arrow, so plain
+//                mouse motion touches only a 36x54 patch.
+// All GUI drawing runs under the console lock with IF=0 (see
+// with_console_lock), so prints from other tasks cannot interleave.
+// ---------------------------------------------------------------------------
+
+static mut DRAW_TARGET: Option<*mut u32> = None;
+static mut BG_BUF: Option<*mut u32> = None;
+static mut BACK_BUF: Option<*mut u32> = None;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinId {
+    Shell,
+    About,
+}
+
+struct Gui {
+    ready: bool,
+    // Shell window position (size fixed at init from Screen).
+    win_x: i32,
+    win_y: i32,
+    shell_visible: bool,
+    // About window.
+    about_x: i32,
+    about_y: i32,
+    about_open: bool,
+    top: WinId,
+    // Cursor.
+    cur_x: i32,
+    cur_y: i32,
+    buttons: u8,
+    cursor_saved: bool,
+    saved_x: i32,
+    saved_y: i32,
+    // Drag state.
+    dragging: Option<WinId>,
+    drag_off_x: i32,
+    drag_off_y: i32,
+}
+
+impl Gui {
+    const fn new() -> Self {
+        Gui {
+            ready: false,
+            win_x: 0,
+            win_y: 0,
+            shell_visible: true,
+            about_x: 0,
+            about_y: 0,
+            about_open: false,
+            top: WinId::Shell,
+            cur_x: 0,
+            cur_y: 0,
+            buttons: 0,
+            cursor_saved: false,
+            saved_x: 0,
+            saved_y: 0,
+            dragging: None,
+            drag_off_x: 0,
+            drag_off_y: 0,
+        }
+    }
+}
+
+static mut GUI: Gui = Gui::new();
+// Raw encoded pixels under the cursor (max 12x18 cells at scale 3).
+static mut CURSOR_BG: [u32; 36 * 54] = [0; 36 * 54];
+
+fn gui() -> &'static mut Gui {
+    unsafe { &mut *ptr::addr_of_mut!(GUI) }
+}
+
+fn title_h(s: &Screen) -> u32 {
+    18 * s.scale
+}
+fn taskbar_h(s: &Screen) -> u32 {
+    16 * s.scale
+}
+fn about_w(s: &Screen) -> u32 {
+    215 * s.scale
+}
+fn about_h(s: &Screen) -> u32 {
+    118 * s.scale
+}
+
+/// (x, y, w, h) of a window in screen coordinates.
+fn win_rect(s: &Screen, id: WinId) -> (i32, i32, u32, u32) {
+    let g = gui();
+    match id {
+        WinId::Shell => (g.win_x, g.win_y, s.win_w, s.win_h),
+        WinId::About => (g.about_x, g.about_y, about_w(s), about_h(s)),
+    }
+}
+
+fn win_visible(id: WinId) -> bool {
+    let g = gui();
+    match id {
+        WinId::Shell => g.shell_visible,
+        WinId::About => g.about_open,
+    }
+}
+
+/// Terminal inset origin, following the shell window.
+fn term_origin(s: &Screen) -> (i32, i32) {
+    let g = gui();
+    (
+        g.win_x + 14 * s.scale as i32,
+        g.win_y + title_h(s) as i32 + 10 * s.scale as i32,
+    )
+}
+
+fn gui_init(s: &Screen) {
+    let g = gui();
+    if g.ready {
+        return;
+    }
+    g.win_x = s.win_x as i32;
+    g.win_y = s.win_y as i32;
+    g.about_x = (s.width / 3) as i32;
+    g.about_y = (s.height / 4) as i32;
+    g.cur_x = (s.width * 2 / 3) as i32;
+    g.cur_y = (s.height * 2 / 3) as i32;
+    g.ready = true;
+    // Allocate background + back buffers from the frame allocator
+    // (identity mapped). If this fails we fall back to drawing the
+    // background directly every compose (slower, still correct).
+    let bytes = s.width as usize * s.height as usize * 4;
+    let frames = (bytes + 4095) / 4096;
+    if let Some(bg) = kernel::alloc_frames(frames) {
+        if let Some(back) = kernel::alloc_frames(frames) {
+            unsafe {
+                *ptr::addr_of_mut!(BG_BUF) = Some(bg as *mut u32);
+                *ptr::addr_of_mut!(BACK_BUF) = Some(back as *mut u32);
+            }
+            render_background(s, bg as *mut u32);
+            klog!(
+                "[kernel] window manager: {}x{} back buffers ({} MiB), mouse cursor live",
+                s.width,
+                s.height,
+                bytes * 2 / (1024 * 1024)
+            );
+            return;
+        }
+    }
+    klog!("[kernel] window manager: no back buffer (frame alloc failed), direct draw");
+}
+
+fn render_background(s: &Screen, buf: *mut u32) {
+    unsafe {
+        *ptr::addr_of_mut!(DRAW_TARGET) = Some(buf);
+    }
+    draw_background(s);
+    unsafe {
+        *ptr::addr_of_mut!(DRAW_TARGET) = None;
+    }
+}
+
+fn draw_background(s: &Screen) {
     // Vertical gradient desktop background: deep navy -> teal.
     for y in 0..s.height {
         let t = if s.height > 1 {
@@ -453,7 +653,7 @@ fn draw_scene(s: &Screen) {
         };
         s.fill_rect(0, y, s.width, 1, lerp_color(0x0B1026, 0x0E4D5C, t));
     }
-    // Decorative soft circles behind the window.
+    // Decorative soft circles behind the windows.
     let r = (s.width / 7) as i32;
     s.fill_circle((s.width / 8) as i32, (s.height / 6) as i32, r, 0x14324A);
     s.fill_circle(
@@ -468,52 +668,132 @@ fn draw_scene(s: &Screen) {
         r / 2,
         0x1A2A52,
     );
+}
 
-    // Window shadow, then window body.
-    s.fill_rect(s.win_x + 10, s.win_y + 12, s.win_w, s.win_h, 0x05080F);
-    s.fill_rect(s.win_x, s.win_y, s.win_w, s.win_h, COL_WINDOW_BG);
-
-    // Title bar with horizontal gradient.
-    let title_h = 18 * s.scale;
-    for x in 0..s.win_w {
-        let t = if s.win_w > 1 { x * 256 / (s.win_w - 1) } else { 0 };
-        s.fill_rect(
-            s.win_x + x,
-            s.win_y,
-            1,
-            title_h,
-            lerp_color(0x1D4ED8, 0x0E7490, t),
-        );
+/// Traffic-light dot centres for a window: (red, yellow, green) x, y, r.
+fn traffic_dots(s: &Screen, id: WinId) -> ([i32; 3], i32, i32) {
+    let (x, y, _, _) = win_rect(s, id);
+    let cy = y + (title_h(s) / 2) as i32;
+    let mut xs = [0i32; 3];
+    for i in 0..3 {
+        xs[i] = x + (14 + 18 * i as u32) as i32 * s.scale as i32;
     }
-    // Traffic-light dots.
-    let dot_r = (5 * s.scale) as i32;
-    let dot_y = (s.win_y + title_h / 2) as i32;
-    let mut dot_x = (s.win_x + 14 * s.scale) as i32;
-    for c in [0xEF4444u32, 0xF59E0B, 0x22C55E] {
-        s.fill_circle(dot_x, dot_y, dot_r, c);
-        dot_x += (18 * s.scale) as i32;
-    }
-    // Title text (vertically centred in the title bar).
-    let title = "MuseOS 0.8.0 - Rust Kernel Shell";
-    let ty = s.win_y + (title_h - 7 * s.scale) / 2;
-    s.draw_text(s.win_x + 62 * s.scale, ty, title, COL_WHITE, s.scale);
+    (xs, cy, (5 * s.scale) as i32)
+}
 
-    // Terminal inset.
-    s.fill_rect(
-        s.term_x - 6,
-        s.term_y - 6,
-        s.term_w + 12,
-        s.term_h + 12,
-        0x05070C,
+fn draw_window_frame(s: &Screen, id: WinId, title: &str, focused: bool) {
+    let (x, y, w, h) = win_rect(s, id);
+    // Shadow, then body.
+    s.fill_rect_i(x + 10, y + 12, w, h, 0x05080F);
+    s.fill_rect_i(x, y, w, h, COL_WINDOW_BG);
+    // Title bar gradient: bright when focused, muted otherwise.
+    let th = title_h(s);
+    let (c0, c1) = if focused {
+        (0x1D4ED8, 0x0E7490)
+    } else {
+        (0x334155, 0x1E3A4C)
+    };
+    for dx in 0..w {
+        let t = if w > 1 { dx * 256 / (w - 1) } else { 0 };
+        s.fill_rect_i(x + dx as i32, y, 1, th, lerp_color(c0, c1, t));
+    }
+    let (xs, cy, r) = traffic_dots(s, id);
+    for (i, c) in [0xEF4444u32, 0xF59E0B, 0x22C55E].iter().enumerate() {
+        let col = if focused { *c } else { 0x64748B };
+        s.fill_circle(xs[i], cy, r, col);
+    }
+    let ty = y + ((th - 7 * s.scale) / 2) as i32;
+    s.draw_text_i(
+        x + 62 * s.scale as i32,
+        ty,
+        title,
+        if focused { COL_WHITE } else { 0x94A3B8 },
+        s.scale,
     );
+}
 
-    // Bottom taskbar.
-    let bar_h = 16 * s.scale;
+fn draw_shell_window(s: &Screen) {
+    if !win_visible(WinId::Shell) {
+        return;
+    }
+    let focused = gui().top == WinId::Shell;
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.9.0 - Rust Kernel Shell", focused);
+    let (tx, ty) = term_origin(s);
+    s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
+    redraw_terminal(s);
+}
+
+fn draw_about_window(s: &Screen) {
+    if !win_visible(WinId::About) {
+        return;
+    }
+    let focused = gui().top == WinId::About;
+    draw_window_frame(s, WinId::About, "About MuseOS", focused);
+    let (x, y, _, _) = win_rect(s, WinId::About);
+    let sc = s.scale;
+    let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
+    let lx = x + 16 * sc as i32;
+    let lines: [(&str, u32); 7] = [
+        ("MuseOS 0.9.0", COL_CYAN),
+        ("A bootable Rust kernel.", COL_WHITE),
+        ("", COL_WHITE),
+        ("Drag title bars to move windows.", COL_WHITE),
+        ("Red/yellow dots hide a window,", COL_WHITE),
+        ("taskbar buttons bring it back.", COL_WHITE),
+        ("Green dot: reset shell position.", COL_GREEN),
+    ];
+    for (text, color) in lines {
+        if !text.is_empty() {
+            s.draw_text_i(lx, ly, text, color, sc);
+        }
+        ly += 11 * sc as i32;
+    }
+}
+
+/// Taskbar button rectangles: (shell, about) as (x, w); y/h from bar.
+fn taskbar_buttons(s: &Screen) -> [(i32, u32); 2] {
+    let sc = s.scale as i32;
+    [
+        (78 * sc, 34 * s.scale),
+        (116 * sc, 34 * s.scale),
+    ]
+}
+
+fn draw_taskbar(s: &Screen) {
+    let bar_h = taskbar_h(s);
     let bar_y = s.height - bar_h;
     s.fill_rect(0, bar_y, s.width, bar_h, 0x0A0F1E);
     s.fill_rect(0, bar_y, s.width, 2, 0x1E3A5F);
     let by = bar_y + (bar_h - 7 * s.scale) / 2;
     s.draw_text(12 * s.scale, by, "MuseOS", COL_CYAN, s.scale);
+    // Window buttons: highlighted when the window is visible+focused,
+    // dimmed when hidden.
+    let g = gui();
+    let labels = ["Shell", "About"];
+    let states = [
+        (g.shell_visible, g.top == WinId::Shell),
+        (g.about_open, g.top == WinId::About),
+    ];
+    for (i, (bx, bw)) in taskbar_buttons(s).iter().enumerate() {
+        let (visible, focused) = states[i];
+        let bg = if visible && focused {
+            0x1D4ED8
+        } else if visible {
+            0x1E293B
+        } else {
+            0x111827
+        };
+        s.fill_rect_i(*bx, bar_y as i32 + 2, *bw, bar_h - 4, bg);
+        let tx = bx + ((*bw - Screen::text_width(labels[i], s.scale)) / 2) as i32;
+        s.draw_text_i(
+            tx,
+            by as i32,
+            labels[i],
+            if visible { COL_WHITE } else { 0x64748B },
+            s.scale,
+        );
+    }
+    draw_taskbar_uptime(s);
     // Resolution on the right side of the taskbar.
     let mut b1 = [0u8; 16];
     let mut b2 = [0u8; 16];
@@ -531,67 +811,406 @@ fn draw_scene(s: &Screen) {
     let label = unsafe { core::str::from_utf8_unchecked(&label[..n]) };
     let lx = s.width.saturating_sub(Screen::text_width(label, s.scale) + 12 * s.scale);
     s.draw_text(lx, by, label, COL_WHITE, s.scale);
-
-    redraw_terminal(s);
-    draw_mouse_cursor(s);
 }
 
-/// Static mouse-cursor arrow (white with dark outline), bottom-right area.
-fn draw_mouse_cursor(s: &Screen) {
-    // 12x18 arrow bitmap, '#' = fill, 'o' = outline.
-    const CURSOR: [&str; 18] = [
-        "o...........",
-        "oo..........",
-        "o#o.........",
-        "o##o........",
-        "o###o.......",
-        "o####o......",
-        "o#####o.....",
-        "o######o....",
-        "o#######o...",
-        "o########o..",
-        "o#####oooo..",
-        "o##o##o.....",
-        "o#o.o##o....",
-        "oo..o##o....",
-        "o....o##o...",
-        ".....o##o...",
-        "......oo....",
-        "............",
-    ];
-    let scale = s.scale;
-    // Straddling the window's bottom-right corner so terminal redraws
-    // (which only repaint the terminal inset) never erase it.
-    let ox = s.win_x + s.win_w - 8 * scale;
-    let oy = s.win_y + s.win_h - 10 * scale;
-    for (ry, row) in CURSOR.iter().enumerate() {
-        for (rx, ch) in row.bytes().enumerate() {
-            let color = match ch {
+/// Compose the whole scene into the back buffer (or directly, if no
+/// buffer) and blit `dirty` (x, y, w, h) to the framebuffer.
+/// Cursor must be hidden by the caller; it is shown again here.
+fn compose_and_blit(s: &Screen, dirty: Option<(i32, i32, u32, u32)>) {
+    gui_init(s);
+    cursor_hide(s);
+    let back = unsafe { *ptr::addr_of!(BACK_BUF) };
+    let bg = unsafe { *ptr::addr_of!(BG_BUF) };
+    match (back, bg) {
+        (Some(back), Some(bg)) => {
+            let px = s.width as usize * s.height as usize;
+            unsafe {
+                ptr::copy_nonoverlapping(bg, back, px);
+                *ptr::addr_of_mut!(DRAW_TARGET) = Some(back);
+            }
+            draw_windows_and_taskbar(s);
+            unsafe {
+                *ptr::addr_of_mut!(DRAW_TARGET) = None;
+            }
+            blit_rect(s, back, dirty);
+        }
+        _ => {
+            draw_background(s);
+            draw_windows_and_taskbar(s);
+        }
+    }
+    cursor_show(s);
+}
+
+fn draw_windows_and_taskbar(s: &Screen) {
+    // Bottom window first, focused/top window last (z-order).
+    let top = gui().top;
+    let bottom = if top == WinId::Shell { WinId::About } else { WinId::Shell };
+    for id in [bottom, top] {
+        match id {
+            WinId::Shell => draw_shell_window(s),
+            WinId::About => draw_about_window(s),
+        }
+    }
+    draw_taskbar(s);
+}
+
+fn blit_rect(s: &Screen, back: *mut u32, dirty: Option<(i32, i32, u32, u32)>) {
+    let (x, y, w, h) = dirty.unwrap_or((0, 0, s.width, s.height));
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w as i32).min(s.width as i32);
+    let y1 = (y + h as i32).min(s.height as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span = (x1 - x0) as usize;
+    for yy in y0..y1 {
+        let src_off = yy as usize * s.width as usize + x0 as usize;
+        let dst_off = yy as usize * s.stride as usize + x0 as usize;
+        if dst_off.saturating_add(span).saturating_mul(4) > s.fb_size {
+            break;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(back.add(src_off), s.fb.add(dst_off), span);
+        }
+    }
+}
+
+/// Full desktop redraw (boot, `gfx`, `clear`).
+fn draw_scene(s: &Screen) {
+    compose_and_blit(s, None);
+}
+
+// ---------------------------------------------------------------------------
+// Cursor: save/restore background patch, draw arrow on top.
+// ---------------------------------------------------------------------------
+
+const CURSOR_ART: [&str; 18] = [
+    "o...........",
+    "oo..........",
+    "o#o.........",
+    "o##o........",
+    "o###o.......",
+    "o####o......",
+    "o#####o.....",
+    "o######o....",
+    "o#######o...",
+    "o########o..",
+    "o#####oooo..",
+    "o##o##o.....",
+    "o#o.o##o....",
+    "oo..o##o....",
+    "o....o##o...",
+    ".....o##o...",
+    "......oo....",
+    "............",
+];
+
+fn cursor_size(s: &Screen) -> (u32, u32) {
+    (12 * s.scale, 18 * s.scale)
+}
+
+fn cursor_show(s: &Screen) {
+    let g = gui();
+    if g.cursor_saved {
+        return;
+    }
+    let (cw, ch) = cursor_size(s);
+    // Save the framebuffer patch under the cursor (raw encoded px).
+    for ry in 0..ch {
+        for rx in 0..cw {
+            let x = g.cur_x + rx as i32;
+            let y = g.cur_y + ry as i32;
+            let v = if x >= 0 && y >= 0 && (x as u32) < s.width && (y as u32) < s.height {
+                let off = y as usize * s.stride as usize + x as usize;
+                if off.saturating_mul(4).saturating_add(4) <= s.fb_size {
+                    unsafe { ptr::read_volatile(s.fb.add(off)) }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            unsafe {
+                (*ptr::addr_of_mut!(CURSOR_BG))[(ry * cw + rx) as usize] = v;
+            }
+        }
+    }
+    g.saved_x = g.cur_x;
+    g.saved_y = g.cur_y;
+    g.cursor_saved = true;
+    // Draw the arrow (directly to the framebuffer).
+    for (ry, row) in CURSOR_ART.iter().enumerate() {
+        for (rx, chb) in row.bytes().enumerate() {
+            let color = match chb {
                 b'#' => 0xFFFFFF,
                 b'o' => 0x111111,
                 _ => continue,
             };
-            s.fill_rect(
-                ox + rx as u32 * scale,
-                oy + ry as u32 * scale,
-                scale,
-                scale,
+            s.fill_rect_i(
+                g.cur_x + rx as i32 * s.scale as i32,
+                g.cur_y + ry as i32 * s.scale as i32,
+                s.scale,
+                s.scale,
                 color,
             );
         }
     }
 }
 
+fn cursor_hide(s: &Screen) {
+    let g = gui();
+    if !g.cursor_saved {
+        return;
+    }
+    let (cw, ch) = cursor_size(s);
+    for ry in 0..ch {
+        for rx in 0..cw {
+            let x = g.saved_x + rx as i32;
+            let y = g.saved_y + ry as i32;
+            if x >= 0 && y >= 0 && (x as u32) < s.width && (y as u32) < s.height {
+                let off = y as usize * s.stride as usize + x as usize;
+                if off.saturating_mul(4).saturating_add(4) <= s.fb_size {
+                    let v = unsafe { (*ptr::addr_of!(CURSOR_BG))[(ry * cw + rx) as usize] };
+                    unsafe { ptr::write_volatile(s.fb.add(off), v) };
+                }
+            }
+        }
+    }
+    g.cursor_saved = false;
+}
+
+/// Does the cursor patch overlap a rectangle? (print fast-path check)
+fn cursor_overlaps(s: &Screen, x: i32, y: i32, w: u32, h: u32) -> bool {
+    let g = gui();
+    let (cw, ch) = cursor_size(s);
+    g.cur_x < x + w as i32
+        && g.cur_x + cw as i32 > x
+        && g.cur_y < y + h as i32
+        && g.cur_y + ch as i32 > y
+}
+
+// ---------------------------------------------------------------------------
+// Mouse event handling (shell task, under the console lock)
+// ---------------------------------------------------------------------------
+
+fn clamp_window(s: &Screen, id: WinId) {
+    let (_, _, w, _h) = win_rect(s, id);
+    let g = gui();
+    let (px, py) = match id {
+        WinId::Shell => (&mut g.win_x, &mut g.win_y),
+        WinId::About => (&mut g.about_x, &mut g.about_y),
+    };
+    // Keep the title bar reachable and above the taskbar.
+    let min_x = -(w as i32) + 120 * s.scale as i32;
+    let max_x = s.width as i32 - 40 * s.scale as i32;
+    let max_y = s.height as i32 - taskbar_h(s) as i32 - title_h(s) as i32;
+    *px = (*px).clamp(min_x, max_x);
+    *py = (*py).clamp(0, max_y.max(0));
+}
+
+fn point_in(x: i32, y: i32, rx: i32, ry: i32, rw: u32, rh: u32) -> bool {
+    x >= rx && x < rx + rw as i32 && y >= ry && y < ry + rh as i32
+}
+
+/// Union of two rectangles (for dirty-region blits), with shadow slack.
+fn rect_union(
+    a: (i32, i32, u32, u32),
+    b: (i32, i32, u32, u32),
+) -> (i32, i32, u32, u32) {
+    let x0 = a.0.min(b.0) - 4;
+    let y0 = a.1.min(b.1) - 4;
+    let x1 = (a.0 + a.2 as i32).max(b.0 + b.2 as i32) + 16;
+    let y1 = (a.1 + a.3 as i32).max(b.1 + b.3 as i32) + 16;
+    (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
+/// Handle a left-button press at the current cursor position.
+/// Returns a dirty rect if the scene needs recomposing.
+fn gui_press(s: &Screen) -> Option<(i32, i32, u32, u32)> {
+    let (cx, cy) = (gui().cur_x, gui().cur_y);
+    // Taskbar buttons first (they sit above windows visually).
+    let bar_y = (s.height - taskbar_h(s)) as i32;
+    if cy >= bar_y {
+        for (i, (bx, bw)) in taskbar_buttons(s).iter().enumerate() {
+            if point_in(cx, cy, *bx, bar_y, *bw, taskbar_h(s)) {
+                let id = if i == 0 { WinId::Shell } else { WinId::About };
+                let g = gui();
+                let visible = win_visible(id);
+                if visible && g.top == id {
+                    // Clicking the focused window's button minimises it.
+                    match id {
+                        WinId::Shell => g.shell_visible = false,
+                        WinId::About => g.about_open = false,
+                    }
+                    g.top = if id == WinId::Shell { WinId::About } else { WinId::Shell };
+                } else {
+                    match id {
+                        WinId::Shell => g.shell_visible = true,
+                        WinId::About => g.about_open = true,
+                    }
+                    g.top = id;
+                }
+                return Some((0, 0, s.width, s.height));
+            }
+        }
+        return None;
+    }
+    // Windows, top first.
+    let top = gui().top;
+    let bottom = if top == WinId::Shell { WinId::About } else { WinId::Shell };
+    for id in [top, bottom] {
+        if !win_visible(id) {
+            continue;
+        }
+        let (x, y, w, h) = win_rect(s, id);
+        if !point_in(cx, cy, x, y, w, h) {
+            continue;
+        }
+        gui().top = id;
+        // Traffic lights.
+        let (xs, dy, r) = traffic_dots(s, id);
+        for (i, dx) in xs.iter().enumerate() {
+            let ddx = cx - dx;
+            let ddy = cy - dy;
+            if ddx * ddx + ddy * ddy <= (r + 2) * (r + 2) {
+                let g = gui();
+                match (id, i) {
+                    // Red / yellow: hide the window (taskbar restores).
+                    (_, 0) | (_, 1) => match id {
+                        WinId::Shell => g.shell_visible = false,
+                        WinId::About => g.about_open = false,
+                    },
+                    // Green on shell: reset to the default position.
+                    (WinId::Shell, _) => {
+                        g.win_x = s.win_x as i32;
+                        g.win_y = s.win_y as i32;
+                    }
+                    (WinId::About, _) => {
+                        g.about_x = (s.width / 3) as i32;
+                        g.about_y = (s.height / 4) as i32;
+                    }
+                }
+                if !win_visible(id) {
+                    g.top = if id == WinId::Shell { WinId::About } else { WinId::Shell };
+                }
+                return Some((0, 0, s.width, s.height));
+            }
+        }
+        // Title bar: start dragging.
+        if cy < y + title_h(s) as i32 {
+            let g = gui();
+            g.dragging = Some(id);
+            g.drag_off_x = cx - x;
+            g.drag_off_y = cy - y;
+        }
+        // Any window click may change focus colours.
+        return Some((0, 0, s.width, s.height));
+    }
+    None
+}
+
+/// Drain queued mouse events, update cursor/windows, redraw once.
+/// Called from the shell idle loop; takes the console lock so prints
+/// from other tasks cannot interleave with the redraw.
+fn gui_poll() {
+    let s = match gfx() {
+        Some(s) => s,
+        None => {
+            while kernel::mouse_poll().is_some() {}
+            return;
+        }
+    };
+    // Fast path: nothing queued.
+    // (mouse_poll is cheap; peek by draining into a small stack buf.)
+    let mut events = [kernel::MouseEvent { dx: 0, dy: 0, buttons: 0, wheel: 0 }; 32];
+    let mut n = 0;
+    while n < events.len() {
+        match kernel::mouse_poll() {
+            Some(ev) => {
+                events[n] = ev;
+                n += 1;
+            }
+            None => break,
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    with_console_lock(|| {
+        gui_init(&s);
+        let mut dirty: Option<(i32, i32, u32, u32)> = None;
+        let mut cursor_moved = false;
+        for ev in &events[..n] {
+            let g = gui();
+            let old_buttons = g.buttons;
+            if ev.dx != 0 || ev.dy != 0 {
+                g.cur_x = (g.cur_x + ev.dx).clamp(0, s.width as i32 - 1);
+                g.cur_y = (g.cur_y + ev.dy).clamp(0, s.height as i32 - 1);
+                cursor_moved = true;
+                if let Some(id) = g.dragging {
+                    let before = win_rect(&s, id);
+                    let (nx, ny) = (g.cur_x - g.drag_off_x, g.cur_y - g.drag_off_y);
+                    match id {
+                        WinId::Shell => {
+                            g.win_x = nx;
+                            g.win_y = ny;
+                        }
+                        WinId::About => {
+                            g.about_x = nx;
+                            g.about_y = ny;
+                        }
+                    }
+                    clamp_window(&s, id);
+                    let after = win_rect(&s, id);
+                    let u = rect_union(before, after);
+                    dirty = Some(match dirty {
+                        Some(d) => rect_union(d, u),
+                        None => u,
+                    });
+                }
+            }
+            // Wheel over the shell window scrolls the terminal view
+            // history is not kept; use it as PageUp/Down substitute:
+            // ignore for now, but count it in `mouse` output.
+            let _ = ev.wheel;
+            g.buttons = ev.buttons;
+            let left_now = ev.buttons & 1 != 0;
+            let left_was = old_buttons & 1 != 0;
+            if left_now && !left_was {
+                if let Some(d) = gui_press(&s) {
+                    dirty = Some(match dirty {
+                        Some(prev) => rect_union(prev, d),
+                        None => d,
+                    });
+                }
+            } else if !left_now && left_was {
+                gui().dragging = None;
+            }
+        }
+        match dirty {
+            Some(d) => compose_and_blit(&s, Some(d)),
+            None if cursor_moved => {
+                cursor_hide(&s);
+                cursor_show(&s);
+            }
+            None => {}
+        }
+    });
+}
+
 fn redraw_terminal(s: &Screen) {
-    s.fill_rect(s.term_x, s.term_y, s.term_w, s.term_h, COL_TERM_BG);
+    let (tx, ty) = term_origin(s);
+    s.fill_rect_i(tx, ty, s.term_w, s.term_h, COL_TERM_BG);
     let term = unsafe { &*ptr::addr_of!(TERM) };
     for y in 0..term.rows {
         for x in 0..term.cols {
             let b = term.grid[y][x];
-            if b != b' ' {
+            if b != b' ' && tx >= 0 && ty >= 0 {
                 s.draw_char(
-                    s.term_x + x as u32 * s.char_w(),
-                    s.term_y + y as u32 * s.char_h(),
+                    (tx + x as i32 * s.char_w() as i32) as u32,
+                    (ty + y as i32 * s.char_h() as i32) as u32,
                     b,
                     term.colors[y][x],
                     s.scale,
@@ -600,9 +1219,11 @@ fn redraw_terminal(s: &Screen) {
         }
     }
     // Block cursor under the current cell.
-    let cx = s.term_x + term.cx as u32 * s.char_w();
-    let cy = s.term_y + term.cy as u32 * s.char_h() + 8 * s.scale;
-    s.fill_rect(cx, cy, 5 * s.scale, s.scale, COL_GREEN);
+    if tx >= 0 && ty >= 0 {
+        let cx = tx + term.cx as i32 * s.char_w() as i32;
+        let cy = ty + term.cy as i32 * s.char_h() as i32 + 8 * s.scale as i32;
+        s.fill_rect_i(cx, cy, 5 * s.scale, s.scale, COL_GREEN);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -709,8 +1330,6 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
             .checked_sub(16 * scale)?
             .checked_sub(h / 16)?; // leave room for taskbar
         let title_h = 18 * scale;
-        let term_x = win_x + 14 * scale;
-        let term_y = win_y + title_h + 10 * scale;
         let term_w = win_w.checked_sub(28 * scale)?;
         let term_h = win_h.checked_sub(title_h)?.checked_sub(20 * scale)?;
         if term_w < 6 * scale || term_h < 9 * scale {
@@ -731,8 +1350,6 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
             win_y,
             win_w,
             win_h,
-            term_x,
-            term_y,
             term_w,
             term_h,
             cols,
@@ -760,10 +1377,10 @@ fn set_color(rgb: u32) {
 static CONSOLE_LOCK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn print(s: &str) {
-    // Serialise terminal output across tasks. Held with IF=0 so the
-    // holder cannot be preempted mid-redraw (single CPU: no deadlock,
-    // a waiter only spins while the holder is running to completion).
+/// Serialise console/GUI drawing across tasks. Held with IF=0 so the
+/// holder cannot be preempted mid-redraw (single CPU: no deadlock,
+/// a waiter only spins while the holder is running to completion).
+fn with_console_lock<R>(f: impl FnOnce() -> R) -> R {
     let flags = kernel::irq_save();
     while CONSOLE_LOCK
         .compare_exchange_weak(
@@ -776,9 +1393,14 @@ fn print(s: &str) {
     {
         core::hint::spin_loop();
     }
-    print_locked(s);
+    let r = f();
     CONSOLE_LOCK.store(false, core::sync::atomic::Ordering::Release);
     kernel::irq_restore(flags);
+    r
+}
+
+fn print(s: &str) {
+    with_console_lock(|| print_locked(s));
 }
 
 fn print_locked(s: &str) {
@@ -789,7 +1411,35 @@ fn print_locked(s: &str) {
                 term.put_byte(b);
             }
         }
-        redraw_terminal(&scr);
+        if !gui().ready {
+            redraw_terminal(&scr);
+            return;
+        }
+        if !gui().shell_visible {
+            return; // grid updated; drawn again when window returns
+        }
+        // If the about window overlaps the terminal, a direct terminal
+        // redraw would paint over it: recompose that region instead.
+        let (tx, ty) = term_origin(&scr);
+        let term_rect = (tx - 6, ty - 6, scr.term_w + 12, scr.term_h + 12);
+        let about_rect = win_rect(&scr, WinId::About);
+        let overlap = gui().about_open
+            && gui().top == WinId::About
+            && rect_union(term_rect, about_rect).2
+                < term_rect.2 + about_rect.2
+            && term_rect.0 < about_rect.0 + about_rect.2 as i32
+            && about_rect.0 < term_rect.0 + term_rect.2 as i32
+            && term_rect.1 < about_rect.1 + about_rect.3 as i32
+            && about_rect.1 < term_rect.1 + term_rect.3 as i32;
+        if overlap {
+            compose_and_blit(&scr, Some(rect_union(term_rect, about_rect)));
+        } else if cursor_overlaps(&scr, term_rect.0, term_rect.1, term_rect.2, term_rect.3) {
+            cursor_hide(&scr);
+            redraw_terminal(&scr);
+            cursor_show(&scr);
+        } else {
+            redraw_terminal(&scr);
+        }
     } else {
         kernel::serial_write_str(s);
     }
@@ -870,11 +1520,15 @@ fn print_pad2(v: u32) {
 
 fn clear_screen() {
     if let Some(scr) = gfx() {
-        unsafe {
-            (*ptr::addr_of_mut!(TERM)).clear();
-        }
-        draw_scene(&scr);
-        draw_taskbar_uptime(&scr);
+        with_console_lock(|| {
+            unsafe {
+                (*ptr::addr_of_mut!(TERM)).clear();
+            }
+            // Clearing also brings the shell window back if hidden.
+            gui().shell_visible = true;
+            gui().top = WinId::Shell;
+            draw_scene(&scr);
+        });
     }
 }
 
@@ -883,8 +1537,8 @@ fn draw_taskbar_uptime(s: &Screen) {
     let bar_h = 16 * s.scale;
     let bar_y = s.height - bar_h;
     let by = bar_y + (bar_h - 7 * s.scale) / 2;
-    // Erase the uptime area (left of the resolution label).
-    let x = 90 * s.scale;
+    // Erase the uptime area (right of the taskbar window buttons).
+    let x = 158 * s.scale;
     s.fill_rect(x, bar_y + 2, 60 * s.scale, bar_h - 2, 0x0A0F1E);
     let secs = kernel::uptime_secs();
     let mut buf = [0u8; 40];
@@ -915,6 +1569,10 @@ fn draw_taskbar_uptime(s: &Screen) {
 /// Fatal-exception screen, drawn straight into the framebuffer from the
 /// interrupt handler (bypasses the terminal grid on purpose).
 pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u64) {
+    // Always draw to the real framebuffer, never a compose buffer.
+    unsafe {
+        *ptr::addr_of_mut!(DRAW_TARGET) = None;
+    }
     if let Some(s) = gfx() {
         s.fill_rect(0, 0, s.width, s.height, 0x2A0A0A);
         let scale = s.scale;
@@ -973,13 +1631,14 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.8.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.9.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
     print("Ring-3 user mode + syscalls: try 'user', 'userbad', 'userbusy'.\n");
     print("ELF loader + user heap: try 'elf' (hello.elf), 'elfbad'.\n");
     print("File syscalls + FAT write: try 'exec FILEDEMO.ELF', then 'ls'.\n");
+    print("Mouse: drag the title bar; taskbar buttons hide/show windows.\n");
     match storage::storage_info() {
         Some(d) => {
             print("Disk: virtio-blk ");
@@ -1025,6 +1684,7 @@ fn print_help() {
     print("  uptime          ticks + uptime from PIT timer IRQ\n");
     print("  int3            trigger breakpoint exception (handler recovers)\n");
     print("  gfx             redraw the graphics desktop\n");
+    print("  mouse           PS/2 mouse + window state\n");
     print("  time            CMOS RTC clock (UTC)\n");
     print("  echo <text>     print text back\n");
     print("  clear           clear the screen\n");
@@ -1106,14 +1766,14 @@ fn print_info() {
     } else {
         print("Memory  : firmware page tables (no W^X) - see serial log\n");
     }
-    print("Input   : PS/2 keyboard IRQ1 scancodes (no firmware console)\n");
+    print("Input   : PS/2 keyboard IRQ1 + mouse IRQ12 (no firmware console)\n");
     match storage::storage_info() {
         Some(d) => {
             print("Disk    : virtio-blk (legacy PCI, polling), ");
             print_u64(d.capacity_mib);
             print(" MiB, ");
             print(d.fat_name);
-            print(" read-only, ");
+            print(" read/write, ");
             print_u32(d.clusters);
             print(" clusters\n");
         }
@@ -1388,7 +2048,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.8.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.9.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -1415,12 +2075,45 @@ fn run_command(line: &str) {
         }
         "gfx" => match gfx() {
             Some(s) => {
-                draw_scene(&s);
-                draw_taskbar_uptime(&s);
+                with_console_lock(|| draw_scene(&s));
                 print("Desktop redrawn by kernel into GOP framebuffer.\n");
             }
             None => print("GOP graphics unavailable.\n"),
         },
+        "mouse" => {
+            let (present, wheel, packets, buttons, wheel_total) = kernel::mouse_state();
+            if present {
+                print("PS/2 mouse: present (IRQ12");
+                if wheel {
+                    print(", IntelliMouse wheel");
+                }
+                print("), packets ");
+                print_u64(packets);
+                print("\n  cursor x=");
+                print_u32(gui().cur_x.max(0) as u32);
+                print(" y=");
+                print_u32(gui().cur_y.max(0) as u32);
+                print(" buttons=");
+                print(if buttons & 1 != 0 { "L" } else { "-" });
+                print(if buttons & 2 != 0 { "R" } else { "-" });
+                print(if buttons & 4 != 0 { "M" } else { "-" });
+                print(" wheel_total=");
+                if wheel_total < 0 {
+                    print("-");
+                    print_u64((-wheel_total) as u64);
+                } else {
+                    print_u64(wheel_total as u64);
+                }
+                print("\n  shell window x=");
+                print_u32(gui().win_x.max(0) as u32);
+                print(" y=");
+                print_u32(gui().win_y.max(0) as u32);
+                print(if gui().shell_visible { " visible" } else { " hidden" });
+                print(if gui().about_open { ", about open\n" } else { ", about closed\n" });
+            } else {
+                print("PS/2 mouse: not detected (keyboard-only shell)\n");
+            }
+        }
         "echo" => {
             print(arg);
             print("\n");
@@ -1719,7 +2412,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.8.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.9.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
@@ -1764,11 +2457,10 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
     kernel::init(info);
 
     if let Some(scr) = gfx() {
-        draw_scene(&scr);
-        draw_taskbar_uptime(&scr);
+        with_console_lock(|| draw_scene(&scr));
     }
     banner();
-    klog!("[kernel] shell ready (PS/2 keyboard input)");
+    klog!("[kernel] shell ready (PS/2 keyboard + mouse input)");
 
     let mut line = [0u8; 128];
     let mut len: usize;
@@ -1802,13 +2494,22 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
                 }
                 Some(_) => {}
                 None => {
-                    // Idle until next interrupt (timer tick or key).
+                    // Idle until next interrupt (timer/key/mouse IRQ).
                     kernel::hlt();
+                    gui_poll();
                     let now = kernel::uptime_secs();
                     if now != last_uptime_sec {
                         last_uptime_sec = now;
                         if let Some(scr) = gfx() {
-                            draw_taskbar_uptime(&scr);
+                            // Recompose just the taskbar strip so the
+                            // uptime/clock stays live without flicker.
+                            let bar_y = (scr.height - taskbar_h(&scr)) as i32;
+                            with_console_lock(|| {
+                                compose_and_blit(
+                                    &scr,
+                                    Some((0, bar_y, scr.width, taskbar_h(&scr))),
+                                )
+                            });
                         }
                     }
                 }

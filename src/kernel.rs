@@ -2,7 +2,8 @@
 //!
 //! Once firmware boot services are gone we own the machine:
 //!   * our own GDT (+ TSS with an IST stack for double faults)
-//!   * our own IDT: CPU exceptions, timer IRQ0, PS/2 keyboard IRQ1
+//!   * our own IDT: CPU exceptions, timer IRQ0, PS/2 keyboard IRQ1,
+//!     PS/2 mouse IRQ12
 //!   * 8259 PIC remapped to vectors 32/40, PIT at 100 Hz
 //!   * PS/2 keyboard scancode translation into a lock-free ring buffer
 //!   * COM1 serial logging (the kernel's debug console)
@@ -21,7 +22,7 @@ use core::fmt::Write as _;
 use core::arch::global_asm;
 
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Port I/O
@@ -1172,6 +1173,228 @@ fn ps2_init() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PS/2 mouse (IRQ12, aux port). Packets are assembled in IRQ context and
+// queued as relative-motion events; the shell task drains the queue and
+// does all drawing (no framebuffer work in the interrupt handler).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct MouseEvent {
+    pub dx: i32,      // +right
+    pub dy: i32,      // +down (already inverted from PS/2 convention)
+    pub buttons: u8,  // bit0 left, bit1 right, bit2 middle
+    pub wheel: i32,   // IntelliMouse wheel delta, 0 on plain mice
+}
+
+const MOUSE_RING_SIZE: usize = 64;
+static mut MOUSE_RING: [MouseEvent; MOUSE_RING_SIZE] = [MouseEvent {
+    dx: 0,
+    dy: 0,
+    buttons: 0,
+    wheel: 0,
+}; MOUSE_RING_SIZE];
+static MOUSE_HEAD: AtomicUsize = AtomicUsize::new(0); // written by IRQ
+static MOUSE_TAIL: AtomicUsize = AtomicUsize::new(0); // read by shell
+static MOUSE_PRESENT: AtomicBool = AtomicBool::new(false);
+static MOUSE_WHEEL: AtomicBool = AtomicBool::new(false);
+static MOUSE_PACKETS: AtomicU64 = AtomicU64::new(0);
+static MOUSE_BUTTONS: AtomicU8 = AtomicU8::new(0);
+static MOUSE_WHEEL_TOTAL: AtomicI64 = AtomicI64::new(0);
+// Packet assembly state, IRQ context only.
+static mut MOUSE_PACKET: [u8; 4] = [0; 4];
+static mut MOUSE_PACKET_LEN: usize = 0;
+
+fn mouse_push(ev: MouseEvent) {
+    let head = MOUSE_HEAD.load(Ordering::Relaxed);
+    let next = (head + 1) % MOUSE_RING_SIZE;
+    if next != MOUSE_TAIL.load(Ordering::Acquire) {
+        unsafe {
+            (*ptr::addr_of_mut!(MOUSE_RING))[head] = ev;
+        }
+        MOUSE_HEAD.store(next, Ordering::Release);
+    }
+    // Full ring: drop the event. The shell coalesces motion anyway and
+    // the next packet carries fresh button state.
+}
+
+/// Pop one queued mouse event (relative motion + button snapshot).
+pub fn mouse_poll() -> Option<MouseEvent> {
+    let tail = MOUSE_TAIL.load(Ordering::Relaxed);
+    if tail == MOUSE_HEAD.load(Ordering::Acquire) {
+        return None;
+    }
+    let ev = unsafe { (*ptr::addr_of!(MOUSE_RING))[tail] };
+    MOUSE_TAIL.store((tail + 1) % MOUSE_RING_SIZE, Ordering::Release);
+    Some(ev)
+}
+
+/// (present, wheel-capable, packets seen, buttons now, wheel total)
+pub fn mouse_state() -> (bool, bool, u64, u8, i64) {
+    (
+        MOUSE_PRESENT.load(Ordering::Relaxed),
+        MOUSE_WHEEL.load(Ordering::Relaxed),
+        MOUSE_PACKETS.load(Ordering::Relaxed),
+        MOUSE_BUTTONS.load(Ordering::Relaxed),
+        MOUSE_WHEEL_TOTAL.load(Ordering::Relaxed),
+    )
+}
+
+/// Send one byte to the mouse (via the 0xD4 aux prefix) and wait for
+/// its ACK (0xFA). Bounded waits: a missing mouse must not hang boot.
+fn mouse_cmd(cmd: u8) -> bool {
+    unsafe {
+        ps2_wait_write();
+        outb(0x64, 0xD4);
+        ps2_wait_write();
+        outb(0x60, cmd);
+        // The reply byte may take a while on real hardware; spin with
+        // a generous bound, draining anything that is not the ACK.
+        for _ in 0..100_000 {
+            if inb(0x64) & 0x01 != 0 {
+                let b = inb(0x60);
+                if b == 0xFA {
+                    return true;
+                }
+                if b == 0xFE {
+                    return false; // resend request: treat as failure
+                }
+                // Stray byte (e.g. leftover movement): keep waiting.
+            }
+        }
+        false
+    }
+}
+
+/// Like mouse_cmd but the byte after the ACK is a data reply.
+fn mouse_cmd_read(cmd: u8) -> Option<u8> {
+    if !mouse_cmd(cmd) {
+        return None;
+    }
+    unsafe {
+        for _ in 0..100_000 {
+            if inb(0x64) & 0x01 != 0 {
+                return Some(inb(0x60));
+            }
+        }
+        None
+    }
+}
+
+fn ps2_mouse_init() {
+    unsafe {
+        // Enable the aux (mouse) port.
+        ps2_wait_write();
+        outb(0x64, 0xA8);
+        // Controller config: IRQ12 on (bit1), aux clock on (bit5 = 0),
+        // keep keyboard IRQ1 + translation as ps2_init left them.
+        ps2_wait_write();
+        outb(0x64, 0x20);
+        if ps2_wait_read() {
+            let mut cfg = inb(0x60);
+            cfg |= 0x02; // IRQ12 enable
+            cfg &= !0x20; // aux clock enable
+            ps2_wait_write();
+            outb(0x64, 0x60);
+            ps2_wait_write();
+            outb(0x60, cfg);
+        }
+        // Drain anything the aux port queued up.
+        for _ in 0..32 {
+            if inb(0x64) & 0x01 == 0 {
+                break;
+            }
+            let _ = inb(0x60);
+        }
+    }
+    // Set defaults, then try the IntelliMouse wheel handshake
+    // (sample rates 200/100/80 make wheel mice report device id 3).
+    if !mouse_cmd(0xF6) {
+        crate::klog!("[kernel] PS/2 mouse: no ACK to set-defaults, mouse disabled");
+        return;
+    }
+    let mut wheel = false;
+    let rates_ok = [200u8, 100, 80]
+        .iter()
+        .all(|&r| mouse_cmd(0xF3) && mouse_cmd(r));
+    if rates_ok {
+        if let Some(id) = mouse_cmd_read(0xF2) {
+            wheel = id == 3 || id == 4;
+        }
+    }
+    if !mouse_cmd(0xF4) {
+        crate::klog!("[kernel] PS/2 mouse: no ACK to enable-reporting, mouse disabled");
+        return;
+    }
+    MOUSE_WHEEL.store(wheel, Ordering::Relaxed);
+    MOUSE_PRESENT.store(true, Ordering::Relaxed);
+    // Unmask IRQ12 on the slave PIC (cascade IRQ2 already unmasked).
+    unsafe {
+        let mask = inb(PIC2_DATA);
+        outb(PIC2_DATA, mask & !(1 << 4));
+    }
+    crate::klog!(
+        "[kernel] PS/2 mouse ready (IRQ12, {}-byte packets{})",
+        if wheel { 4 } else { 3 },
+        if wheel { ", IntelliMouse wheel" } else { "" }
+    );
+}
+
+fn handle_mouse_irq() {
+    let status = unsafe { inb(0x64) };
+    if status & 0x01 == 0 {
+        return; // no output byte (spurious)
+    }
+    if status & 0x20 == 0 {
+        return; // keyboard byte, not ours; IRQ1 will take it
+    }
+    let byte = unsafe { inb(0x60) };
+    let want = if MOUSE_WHEEL.load(Ordering::Relaxed) { 4 } else { 3 };
+    unsafe {
+        let len = *ptr::addr_of!(MOUSE_PACKET_LEN);
+        if len == 0 && byte & 0x08 == 0 {
+            return; // sync bit clear: mid-packet garbage, resync
+        }
+        (*ptr::addr_of_mut!(MOUSE_PACKET))[len] = byte;
+        let len = len + 1;
+        if len < want {
+            *ptr::addr_of_mut!(MOUSE_PACKET_LEN) = len;
+            return;
+        }
+        *ptr::addr_of_mut!(MOUSE_PACKET_LEN) = 0;
+        let p = *ptr::addr_of!(MOUSE_PACKET);
+        let buttons = p[0] & 0x07;
+        // Sign-extend 9-bit deltas; overflow bits mean "clamped" on
+        // real mice, the delta is still the best information we have.
+        let mut dx = p[1] as i32;
+        if p[0] & 0x10 != 0 {
+            dx -= 256;
+        }
+        let mut dy = p[2] as i32;
+        if p[0] & 0x20 != 0 {
+            dy -= 256;
+        }
+        let wheel = if want == 4 {
+            // Low nibble is a signed 4-bit wheel delta.
+            let w = (p[3] & 0x0F) as i32;
+            if w & 0x08 != 0 { w - 16 } else { w }
+        } else {
+            0
+        };
+        MOUSE_PACKETS.fetch_add(1, Ordering::Relaxed);
+        MOUSE_BUTTONS.store(buttons, Ordering::Relaxed);
+        if wheel != 0 {
+            MOUSE_WHEEL_TOTAL.fetch_add(wheel as i64, Ordering::Relaxed);
+        }
+        mouse_push(MouseEvent {
+            dx,
+            dy: -dy, // PS/2 +y is up; screen +y is down
+            buttons,
+            wheel,
+        });
+    }
+}
+
 fn handle_keyboard_irq() {
     let sc = unsafe { inb(0x60) };
     if sc == 0xE0 {
@@ -1265,6 +1488,11 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             handle_keyboard_irq();
             pic_eoi(1);
         }
+        44 => {
+            // IRQ12: PS/2 mouse.
+            handle_mouse_irq();
+            pic_eoi(12);
+        }
         39 => {
             // IRQ7: ignore spurious interrupt (do not send EOI).
             if pic_read_isr(PIC1_CMD) & (1 << 7) != 0 {
@@ -1279,7 +1507,7 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
                 unsafe { outb(PIC1_CMD, 0x20) };
             }
         }
-        34..=38 | 40..=46 => {
+        34..=38 | 40..=43 | 45..=46 => {
             pic_eoi((f.vector - 32) as u8);
         }
         3 => {
@@ -4194,6 +4422,8 @@ pub fn init(info: BootInfo) {
 
     ps2_init();
     crate::klog!("[kernel] PS/2 keyboard ready (IRQ1, scancode set 1)");
+
+    ps2_mouse_init();
 
     crate::storage::init_storage();
 
