@@ -2087,12 +2087,49 @@ pub struct UserSpace {
     pub entry: u64,
     pub rsp: u64,
     pub brk_base: u64, // 0 = no heap (embedded asm blobs)
+    pub brk_cur: u64,
     pub brk_max: u64,
     pub mmap_next: u64,
+    /// Parent task id for fork children (0 = kernel-spawned).
+    parent: usize,
+    /// Inherited fd table (fork); None = fresh stdio.
+    fds: Option<[Option<OpenFd>; MAX_FDS]>,
+    /// Register state to resume with (fork child); None = enter at
+    /// entry/rsp like a freshly loaded program.
+    fork_regs: Option<UserRegs>,
+}
+
+/// Saved ring-3 register state a fork child resumes with.
+/// Field order is an ABI with muse_enter_user_regs (offsets in asm).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct UserRegs {
+    rax: u64, // 0
+    rbx: u64, // 8
+    rcx: u64, // 16 = return RIP
+    rdx: u64, // 24
+    rsi: u64, // 32
+    rdi: u64, // 40
+    rbp: u64, // 48
+    r8: u64,  // 56
+    r9: u64,  // 64
+    r10: u64, // 72
+    r11: u64, // 80 = RFLAGS (syscall clobbers r11 with it)
+    r12: u64, // 88
+    r13: u64, // 96
+    r14: u64, // 104
+    r15: u64, // 112
+    rsp: u64, // 120
+    rflags: u64, // 128
 }
 
 /// One open file descriptor. 0/1/2 start as stdin/stdout/stderr
 /// for ring-3 tasks; open() fills the lowest free slot.
+/// Pipe ends carry a pipe-table id; the pipe's reader/writer counts
+/// are the refcounts, adjusted only when an fd slot is created
+/// (pipe/dup/fork) or destroyed (close/dup2-overwrite/exit/reap).
+/// Temporary clones made to run an operation are borrowed and must
+/// never adjust the counts.
 #[derive(Clone)]
 enum OpenFd {
     Stdin,
@@ -2102,6 +2139,8 @@ enum OpenFd {
         handle: crate::storage::FileHandle,
         offset: u64,
     },
+    PipeRead(u32),
+    PipeWrite(u32),
 }
 
 const MAX_FDS: usize = 16;
@@ -2116,6 +2155,102 @@ fn stdio_fds() -> [Option<OpenFd>; MAX_FDS] {
     fds[1] = Some(OpenFd::Stdout);
     fds[2] = Some(OpenFd::Stderr);
     fds
+}
+
+// ---------------------------------------------------------------------------
+// Pipes. Fixed table, 4 KiB ring buffer each. readers/writers are the
+// refcounts of open PipeRead/PipeWrite fd slots across all tasks:
+// read blocks while empty and writers > 0, returns 0 (EOF) when the
+// last writer closes; write blocks while full and readers > 0, and
+// fails with EPIPE when the last reader closes. All table access is
+// under cli (single CPU), like the scheduler state.
+// ---------------------------------------------------------------------------
+
+const MAX_PIPES: usize = 16;
+const PIPE_CAP: usize = 4096;
+
+struct Pipe {
+    buf: [u8; PIPE_CAP],
+    head: usize, // next byte to read
+    len: usize,  // bytes buffered
+    readers: u32,
+    writers: u32,
+}
+
+static mut PIPES: [Option<Pipe>; MAX_PIPES] = [const { None }; MAX_PIPES];
+
+/// Allocate a pipe with one reader and one writer. Caller holds cli.
+fn pipe_alloc_locked() -> Option<u32> {
+    let pipes = unsafe { &mut *ptr::addr_of_mut!(PIPES) };
+    for (i, slot) in pipes.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = Some(Pipe {
+                buf: [0; PIPE_CAP],
+                head: 0,
+                len: 0,
+                readers: 1,
+                writers: 1,
+            });
+            return Some(i as u32);
+        }
+    }
+    None
+}
+
+/// A new fd slot now references this pipe end (dup/fork).
+fn pipe_ref(fd: &OpenFd) {
+    let (id, is_read) = match fd {
+        OpenFd::PipeRead(id) => (*id, true),
+        OpenFd::PipeWrite(id) => (*id, false),
+        _ => return,
+    };
+    let flags = irq_save();
+    unsafe {
+        if let Some(p) = &mut (*ptr::addr_of_mut!(PIPES))[id as usize] {
+            if is_read {
+                p.readers += 1;
+            } else {
+                p.writers += 1;
+            }
+        }
+    }
+    irq_restore(flags);
+}
+
+/// An fd slot referencing this pipe end was destroyed. The pipe is
+/// freed when both counts reach zero.
+fn pipe_unref(fd: &OpenFd) {
+    let (id, is_read) = match fd {
+        OpenFd::PipeRead(id) => (*id, true),
+        OpenFd::PipeWrite(id) => (*id, false),
+        _ => return,
+    };
+    let flags = irq_save();
+    unsafe {
+        let pipes = &mut *ptr::addr_of_mut!(PIPES);
+        let mut dead = false;
+        if let Some(p) = &mut pipes[id as usize] {
+            if is_read {
+                p.readers = p.readers.saturating_sub(1);
+            } else {
+                p.writers = p.writers.saturating_sub(1);
+            }
+            dead = p.readers == 0 && p.writers == 0;
+        }
+        if dead {
+            pipes[id as usize] = None;
+        }
+    }
+    irq_restore(flags);
+}
+
+/// Close every fd in a table being torn down (exit/reap).
+fn release_fds(fds: &mut [Option<OpenFd>; MAX_FDS]) {
+    for fd in fds.iter_mut() {
+        if let Some(f) = fd.take() {
+            pipe_unref(&f);
+        }
+    }
 }
 
 struct Task {
@@ -2149,6 +2284,14 @@ struct Task {
     ring3: bool,
     /// Open file descriptors (ring-3 tasks; cleared on reap).
     fds: [Option<OpenFd>; MAX_FDS],
+    /// Parent task id (fork); 0 = kernel-spawned / reparented.
+    /// A Finished task with a live parent is a zombie: its slot (and
+    /// exit_code) is kept until the parent waitpid()s it.
+    parent: usize,
+    /// True once the parent collected the exit code via waitpid.
+    waited: bool,
+    /// Fork-child resume state, consumed on first run.
+    fork_regs: Option<UserRegs>,
 }
 
 impl Task {
@@ -2170,6 +2313,7 @@ pub struct TaskInfo {
     pub stack_kib: u64,
     pub user: bool,
     pub exit_code: i64,
+    pub parent: usize,
 }
 
 static mut TASKS: [Option<Task>; MAX_TASKS] = [const { None }; MAX_TASKS];
@@ -2326,6 +2470,9 @@ fn init_scheduler() {
             exit_code: 0,
             ring3: false,
             fds: empty_fds(),
+            parent: 0,
+            waited: false,
+            fork_regs: None,
         });
         *ptr::addr_of_mut!(CURRENT) = 0;
     }
@@ -2403,22 +2550,55 @@ fn spawn_inner(
         for i in 1..MAX_TASKS {
             let free = match &tasks[i] {
                 None => true,
-                Some(t) => t.state == TaskState::Finished && t.stack_base == 0,
+                // A zombie (Finished, parent not yet waited) keeps
+                // its slot so the exit code survives until waitpid.
+                Some(t) => {
+                    t.state == TaskState::Finished
+                        && t.stack_base == 0
+                        && (t.parent == 0 || t.waited)
+                }
             };
             if free {
-                let (cr3, user_frames, uentry, ursp, brk_base, brk_max, mmap_next) =
-                    match user.take() {
-                        Some(u) => (
-                            u.cr3,
-                            u.frames,
-                            u.entry,
-                            u.rsp,
-                            u.brk_base,
-                            u.brk_max,
-                            u.mmap_next,
-                        ),
-                        None => (0, alloc::vec::Vec::new(), 0, 0, 0, 0, 0),
-                    };
+                let (
+                    cr3,
+                    user_frames,
+                    uentry,
+                    ursp,
+                    brk_base,
+                    brk_cur,
+                    brk_max,
+                    mmap_next,
+                    parent,
+                    fds,
+                    fork_regs,
+                ) = match user.take() {
+                    Some(u) => (
+                        u.cr3,
+                        u.frames,
+                        u.entry,
+                        u.rsp,
+                        u.brk_base,
+                        u.brk_cur,
+                        u.brk_max,
+                        u.mmap_next,
+                        u.parent,
+                        u.fds,
+                        u.fork_regs,
+                    ),
+                    None => (
+                        0,
+                        alloc::vec::Vec::new(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                        None,
+                    ),
+                };
                 tasks[i] = Some(Task {
                     id: i,
                     name,
@@ -2435,12 +2615,19 @@ fn spawn_inner(
                     entry: uentry,
                     user_rsp: ursp,
                     brk_base,
-                    brk_cur: brk_base,
+                    brk_cur,
                     brk_max,
                     mmap_next,
                     exit_code: 0,
                     ring3: cr3 != 0,
-                    fds: if cr3 != 0 { stdio_fds() } else { empty_fds() },
+                    fds: match fds {
+                        Some(f) => f,
+                        None if cr3 != 0 => stdio_fds(),
+                        None => empty_fds(),
+                    },
+                    parent,
+                    waited: false,
+                    fork_regs,
                 });
                 slot = Some(i);
                 break;
@@ -2629,11 +2816,10 @@ pub fn reap_finished() {
                     // The finished task is not running, so its CR3 is
                     // not loaded anywhere: freeing its page tables and
                     // user pages here cannot pull the rug out.
-                    // Close any open fds (writes are write-through,
-                    // so closing is just dropping the handles).
-                    for fd in t.fds.iter_mut() {
-                        *fd = None;
-                    }
+                    // Close any open fds (file writes are
+                    // write-through; pipe ends drop their refcount,
+                    // which is what delivers EOF/EPIPE to peers).
+                    release_fds(&mut t.fds);
                     to_free.push((
                         t.stack_base,
                         core::mem::take(&mut t.user_frames),
@@ -2697,6 +2883,7 @@ pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
                 },
                 user: t.is_user(),
                 exit_code: t.exit_code,
+                parent: t.parent,
             });
             if out[i].is_some() {
                 count += 1;
@@ -2705,6 +2892,25 @@ pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
     }
     irq_restore(flags);
     count
+}
+
+/// Exit code of a finished task, or None while it still runs.
+/// The kernel shell uses this to run the user shell in the
+/// foreground (so only one shell reads the keyboard at a time).
+pub fn task_exit_code(id: usize) -> Option<i64> {
+    if id >= MAX_TASKS {
+        return Some(0);
+    }
+    let flags = irq_save();
+    let out = unsafe {
+        match &(*ptr::addr_of!(TASKS))[id] {
+            Some(t) if t.state == TaskState::Finished => Some(t.exit_code),
+            Some(_) => None,
+            None => Some(0),
+        }
+    };
+    irq_restore(flags);
+    out
 }
 
 /// Timer IRQ hook: account, wake sleepers, preempt on quantum expiry.
@@ -2750,8 +2956,8 @@ fn sched_tick() {
 //   0x0000_0080_0000_0000  ELF segments / embedded blob code (W^X per segment)
 //   ...                    brk heap right after the image (RW, NX, grows up)
 //   0x0000_0080_0100_0000  anonymous mmap region (bump, up to stack guard)
-//   0x0000_0080_01FF_B000  guard page (not mapped)
-//   0x0000_0080_01FF_C000  stack, 4 pages (RW, NX, user)
+//   0x0000_0080_01FF_7000  guard page (not mapped)
+//   0x0000_0080_01FF_8000  stack, 8 pages (RW, NX, user)
 //   0x0000_0080_0200_0000  stack top / user window limit (32 MiB window)
 //
 // CR3 is switched in schedule_locked(); TSS.RSP0 and the syscall stack
@@ -2787,6 +2993,25 @@ fn sched_tick() {
 //                              fd offset = entry index
 //  write(fd,...) is generalised: fd 1/2 console, file fds write to
 //  the FAT disk (write-through, flushed before returning).
+//  19 fork()                -> child pid in parent, 0 in child
+//                              (eager address-space copy, fds cloned)
+//  20 execve(path, argv)    -> never returns on success; argv is a
+//                              NULL-terminated char* array (or 0).
+//                              ELF from FAT disk (embedded sh/hello
+//                              fallback); fds survive; failure keeps
+//                              the old image and returns -errno
+//  21 waitpid(pid, status*) -> reaped child pid / -ECHILD; pid -1 =
+//                              any child; *status = raw exit code
+//                              (fault-killed children: 128+vector)
+//  22 pipe(fds[2])          -> 0 / -errno; 4 KiB ring, blocking
+//                              read/write, EOF on last writer close,
+//                              -EPIPE on write with no readers
+//  23 dup(old)              -> lowest free fd / -errno
+//  24 dup2(old, new)        -> new / -errno (new closed first)
+//  25 getppid()             -> parent task id (0 = kernel-spawned)
+//  read/write are generalised to pipe fds too. Children whose
+//  parent exits are reparented to the kernel (parent 0) and their
+//  slots become reusable without a wait.
 // ---------------------------------------------------------------------------
 
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
@@ -2795,7 +3020,9 @@ const USER_CODE_VA: u64 = USER_BASE;
 /// lives in [USER_BASE, USER_LIMIT); the stack top is the limit.
 const USER_LIMIT: u64 = USER_BASE + 0x200_0000; // 32 MiB window
 const USER_STACK_TOP: u64 = USER_LIMIT;
-const USER_STACK_PAGES: u64 = 4;
+// 8 pages: the user shell's nested demo/selftest frames overflowed
+// a 4-page stack (guard-page fault); 32 KiB matches kernel stacks.
+const USER_STACK_PAGES: u64 = 8;
 const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_PAGES * FRAME_SIZE;
 const USER_STACK_GUARD: u64 = USER_STACK_BASE - FRAME_SIZE;
 /// ELF image footprint cap (segments only) and brk heap cap.
@@ -2824,8 +3051,20 @@ const SYS_MKDIR: u64 = 15;
 const SYS_STAT: u64 = 16;
 const SYS_FSTAT: u64 = 17;
 const SYS_GETDENTS: u64 = 18;
+const SYS_FORK: u64 = 19;
+const SYS_EXECVE: u64 = 20;
+const SYS_WAITPID: u64 = 21;
+const SYS_PIPE: u64 = 22;
+const SYS_DUP: u64 = 23;
+const SYS_DUP2: u64 = 24;
+const SYS_GETPPID: u64 = 25;
 
 const ERR_EBADF: i64 = -9;
+const ERR_ECHILD: i64 = -10;
+const ERR_ENOENT: i64 = -2;
+const ERR_ENOEXEC: i64 = -8;
+const ERR_EPIPE: i64 = -32;
+const ERR_ENFILE: i64 = -23;
 const ERR_EFAULT: i64 = -14;
 const ERR_EINVAL: i64 = -22;
 const ERR_ENOSYS: i64 = -38;
@@ -2839,6 +3078,7 @@ static SYSCALL_READY: AtomicBool = AtomicBool::new(false);
 extern "C" {
     fn muse_syscall_entry();
     fn muse_enter_user(rip: u64, rsp: u64);
+    fn muse_enter_user_regs(regs: *const UserRegs);
     static muse_user_hello_start: u8;
     static muse_user_hello_end: u8;
     static muse_user_bad_start: u8;
@@ -2923,6 +3163,34 @@ global_asm!(
         xor r13d, r13d
         xor r14d, r14d
         xor r15d, r15d
+        iretq
+
+    // muse_enter_user_regs(regs=rcx): fork child first run. Restore
+    // the parent's full register state (rax already zeroed by the
+    // kernel, so fork returns 0 in the child) and iretq to the
+    // instruction after the parent's syscall. Offsets match UserRegs.
+    .global muse_enter_user_regs
+    muse_enter_user_regs:
+        push 0x1B
+        push qword ptr [rcx + 120]
+        push qword ptr [rcx + 128]
+        push 0x23
+        push qword ptr [rcx + 16]
+        mov rax, [rcx + 0]
+        mov rbx, [rcx + 8]
+        mov rdx, [rcx + 24]
+        mov rsi, [rcx + 32]
+        mov rdi, [rcx + 40]
+        mov rbp, [rcx + 48]
+        mov r8, [rcx + 56]
+        mov r9, [rcx + 64]
+        mov r10, [rcx + 72]
+        mov r11, [rcx + 80]
+        mov r12, [rcx + 88]
+        mov r13, [rcx + 96]
+        mov r14, [rcx + 104]
+        mov r15, [rcx + 112]
+        mov rcx, [rcx + 16]
         iretq
     "#
 );
@@ -3145,10 +3413,21 @@ fn user_task_terminate(code: i64, why: &str) -> ! {
     cli();
     let cur = unsafe { *ptr::addr_of!(CURRENT) };
     let name = unsafe {
-        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+        let tasks = &mut *ptr::addr_of_mut!(TASKS);
+        // Orphaned children are reparented to the kernel: nobody
+        // will waitpid them, so their slots become reusable.
+        for t in tasks.iter_mut().flatten() {
+            if t.parent == cur && t.id != cur {
+                t.parent = 0;
+            }
+        }
+        match &mut tasks[cur] {
             Some(t) => {
                 t.state = TaskState::Finished;
                 t.exit_code = code;
+                // Close fds now, not at reap: pipe peers must see
+                // EOF/EPIPE as soon as this process exits.
+                release_fds(&mut t.fds);
                 t.name
             }
             None => "?",
@@ -3199,6 +3478,28 @@ fn store_fd(fd: u64, value: Option<OpenFd>) {
     irq_restore(flags);
 }
 
+/// Remove and return the fd slot's contents (close/dup2). The caller
+/// owns the returned fd and must pipe_unref it.
+fn take_fd(fd: u64) -> Option<OpenFd> {
+    if fd as usize >= MAX_FDS {
+        return None;
+    }
+    let flags = irq_save();
+    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let out = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            Some(t) => t.fds[fd as usize].take(),
+            None => None,
+        }
+    };
+    irq_restore(flags);
+    out
+}
+
+fn free_fd_slot() -> Option<u64> {
+    (0..MAX_FDS as u64).find(|&fd| current_fd(fd).is_none())
+}
+
 fn sys_open(path_ptr: u64, flags: u64) -> i64 {
     let path = match copy_path_from_user(path_ptr) {
         Ok(p) => p,
@@ -3245,7 +3546,52 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
     let len = len as usize;
     match current_fd(fd) {
         None => ERR_EBADF,
-        Some(OpenFd::Stdout) | Some(OpenFd::Stderr) => ERR_EBADF,
+        Some(OpenFd::Stdout) | Some(OpenFd::Stderr) | Some(OpenFd::PipeWrite(_)) => {
+            ERR_EBADF
+        }
+        Some(OpenFd::PipeRead(id)) => {
+            if len == 0 {
+                return 0;
+            }
+            if !validate_user_range(buf_ptr, len, true) {
+                return ERR_EFAULT;
+            }
+            // Blocking: sleep-poll until data arrives or the last
+            // writer closes (EOF). Single CPU, so polling at timer
+            // granularity is the wait queue.
+            loop {
+                let mut chunk = [0u8; 1024];
+                let mut n = 0usize;
+                let eof: bool;
+                let flags = irq_save();
+                unsafe {
+                    match &mut (*ptr::addr_of_mut!(PIPES))[id as usize] {
+                        Some(p) => {
+                            n = len.min(p.len).min(chunk.len());
+                            for i in 0..n {
+                                chunk[i] = p.buf[(p.head + i) % PIPE_CAP];
+                            }
+                            p.head = (p.head + n) % PIPE_CAP;
+                            p.len -= n;
+                            eof = n == 0 && p.writers == 0;
+                        }
+                        None => eof = true, // pipe already freed
+                    }
+                }
+                irq_restore(flags);
+                if n > 0 {
+                    return if copy_to_user(buf_ptr, &chunk[..n]) {
+                        n as i64
+                    } else {
+                        ERR_EFAULT
+                    };
+                }
+                if eof {
+                    return 0;
+                }
+                sleep_ms(10);
+            }
+        }
         Some(OpenFd::Stdin) => {
             // Blocking keyboard read: wait for the first key, then
             // collect what is available up to len / newline. The
@@ -3316,7 +3662,63 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
     let len = len as usize;
     match current_fd(fd) {
         None => ERR_EBADF,
-        Some(OpenFd::Stdin) => ERR_EBADF,
+        Some(OpenFd::Stdin) | Some(OpenFd::PipeRead(_)) => ERR_EBADF,
+        Some(OpenFd::PipeWrite(id)) => {
+            if len == 0 {
+                return 0;
+            }
+            if !validate_user_range(buf_ptr, len, false) {
+                return ERR_EFAULT;
+            }
+            // Blocking: feed the ring as the reader drains it.
+            // No readers left -> EPIPE (or a short count if some
+            // bytes already went through).
+            let mut done = 0usize;
+            while done < len {
+                let want = (len - done).min(1024);
+                let mut chunk = [0u8; 1024];
+                if !copy_from_user(&mut chunk, buf_ptr + done as u64, want) {
+                    return if done > 0 { done as i64 } else { ERR_EFAULT };
+                }
+                let mut off = 0usize;
+                while off < want {
+                    let mut wrote = 0usize;
+                    let mut broken = false;
+                    let flags = irq_save();
+                    unsafe {
+                        match &mut (*ptr::addr_of_mut!(PIPES))[id as usize] {
+                            Some(p) => {
+                                if p.readers == 0 {
+                                    broken = true;
+                                } else {
+                                    wrote = (want - off).min(PIPE_CAP - p.len);
+                                    for i in 0..wrote {
+                                        let at = (p.head + p.len + i) % PIPE_CAP;
+                                        p.buf[at] = chunk[off + i];
+                                    }
+                                    p.len += wrote;
+                                }
+                            }
+                            None => broken = true,
+                        }
+                    }
+                    irq_restore(flags);
+                    if broken {
+                        return if done + off > 0 {
+                            (done + off) as i64
+                        } else {
+                            ERR_EPIPE
+                        };
+                    }
+                    off += wrote;
+                    if wrote == 0 {
+                        sleep_ms(10); // ring full: wait for reader
+                    }
+                }
+                done += want;
+            }
+            done as i64
+        }
         Some(OpenFd::Stdout) | Some(OpenFd::Stderr) => {
             if len > 1024 {
                 return ERR_EINVAL; // console writes stay small
@@ -3363,13 +3765,94 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
 }
 
 fn sys_close(fd: u64) -> i64 {
-    match current_fd(fd) {
+    match take_fd(fd) {
         None => ERR_EBADF,
-        Some(_) => {
-            store_fd(fd, None);
+        Some(f) => {
+            pipe_unref(&f);
             0
         }
     }
+}
+
+fn sys_pipe(fds_ptr: u64) -> i64 {
+    if !validate_user_range(fds_ptr, 8, true) {
+        return ERR_EFAULT;
+    }
+    let rfd = match free_fd_slot() {
+        Some(f) => f,
+        None => return ERR_EMFILE,
+    };
+    // Reserve the read end first so the write end search skips it.
+    store_fd(rfd, Some(OpenFd::Stdin));
+    let wfd = free_fd_slot();
+    let wfd = match wfd {
+        Some(f) => f,
+        None => {
+            store_fd(rfd, None);
+            return ERR_EMFILE;
+        }
+    };
+    let flags = irq_save();
+    let id = pipe_alloc_locked();
+    irq_restore(flags);
+    let id = match id {
+        Some(i) => i,
+        None => {
+            store_fd(rfd, None);
+            return ERR_ENFILE;
+        }
+    };
+    store_fd(rfd, Some(OpenFd::PipeRead(id)));
+    store_fd(wfd, Some(OpenFd::PipeWrite(id)));
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
+    out[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
+    if copy_to_user(fds_ptr, &out) {
+        crate::klog!("[pipe] pipe {} -> fds {} (read) {} (write)", id, rfd, wfd);
+        0
+    } else {
+        // Roll back: closing both ends frees the pipe.
+        if let Some(f) = take_fd(rfd) {
+            pipe_unref(&f);
+        }
+        if let Some(f) = take_fd(wfd) {
+            pipe_unref(&f);
+        }
+        ERR_EFAULT
+    }
+}
+
+fn sys_dup(old: u64) -> i64 {
+    let f = match current_fd(old) {
+        Some(f) => f,
+        None => return ERR_EBADF,
+    };
+    let new = match free_fd_slot() {
+        Some(n) => n,
+        None => return ERR_EMFILE,
+    };
+    pipe_ref(&f);
+    store_fd(new, Some(f));
+    new as i64
+}
+
+fn sys_dup2(old: u64, new: u64) -> i64 {
+    if new as usize >= MAX_FDS {
+        return ERR_EBADF;
+    }
+    let f = match current_fd(old) {
+        Some(f) => f,
+        None => return ERR_EBADF,
+    };
+    if old == new {
+        return new as i64;
+    }
+    if let Some(prev) = take_fd(new) {
+        pipe_unref(&prev);
+    }
+    pipe_ref(&f);
+    store_fd(new, Some(f));
+    new as i64
 }
 
 fn sys_lseek(fd: u64, off: i64, whence: u64) -> i64 {
@@ -3465,6 +3948,346 @@ fn sys_getdents(fd: u64, buf_ptr: u64, len: u64) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Process syscalls: fork / execve / waitpid.
+// ---------------------------------------------------------------------------
+
+/// Eagerly copy the user subtree of a page table into a fresh PML4:
+/// every present user leaf gets a new frame with identical contents
+/// and W/NX permissions (no COW: simpler, and the copy is bounded by
+/// the 32 MiB user window). `level` 1 = PDPT, 3 = PT (leaves).
+/// Returns false on frame exhaustion / unexpected huge pages; the
+/// caller frees `frames` (which owns every frame allocated here).
+fn copy_user_subtree(
+    table: u64,
+    level: u32,
+    va_base: u64,
+    new_pml4: u64,
+    frames: &mut alloc::vec::Vec<u64>,
+    pages: &mut usize,
+) -> bool {
+    let shift = 39 - level * 9;
+    for idx in 0..512u64 {
+        let entry = unsafe { *(table as *const u64).add(idx as usize) };
+        if entry & PTE_P == 0 {
+            continue;
+        }
+        if entry & PTE_U == 0 {
+            continue; // supervisor subtree: not user memory
+        }
+        let va = va_base + (idx << shift);
+        if level == 3 {
+            let src = entry & PTE_ADDR;
+            let dst = match user_alloc_frame(frames) {
+                Some(f) => f,
+                None => return false,
+            };
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    src as *const u8,
+                    dst as *mut u8,
+                    FRAME_SIZE as usize,
+                );
+            }
+            if map_user_page(new_pml4, va, dst, entry & (PTE_W | PTE_NX), frames)
+                .is_none()
+            {
+                return false;
+            }
+            *pages += 1;
+        } else {
+            if entry & PTE_PS != 0 {
+                return false; // no huge user pages in our layout
+            }
+            if !copy_user_subtree(
+                entry & PTE_ADDR,
+                level + 1,
+                va,
+                new_pml4,
+                frames,
+                pages,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn sys_fork(frame: &SyscallFrame) -> i64 {
+    let cur = current_task_id();
+    let (name, parent_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds) = {
+        let flags = irq_save();
+        let snap = unsafe {
+            match &(*ptr::addr_of!(TASKS))[cur] {
+                Some(t) if t.cr3 != 0 => Some((
+                    t.name,
+                    t.cr3,
+                    t.brk_base,
+                    t.brk_cur,
+                    t.brk_max,
+                    t.mmap_next,
+                    t.fds.clone(),
+                )),
+                _ => None,
+            }
+        };
+        irq_restore(flags);
+        match snap {
+            Some(s) => s,
+            None => return ERR_EINVAL,
+        }
+    };
+    // Copy the address space (parent keeps running afterwards; the
+    // child sees a snapshot of this instant).
+    let mut frames = alloc::vec::Vec::new();
+    let mut pages = 0usize;
+    let copied = (|| -> Option<u64> {
+        let pml4 = new_user_pml4(&mut frames)?;
+        let pdpt_entry = unsafe { *(parent_cr3 as *const u64).add(1) };
+        if pdpt_entry & PTE_P != 0
+            && !copy_user_subtree(
+                pdpt_entry & PTE_ADDR,
+                1,
+                USER_BASE,
+                pml4,
+                &mut frames,
+                &mut pages,
+            )
+        {
+            return None;
+        }
+        Some(pml4)
+    })();
+    let child_cr3 = match copied {
+        Some(c) => c,
+        None => {
+            free_user_frames(&frames);
+            return ERR_ENOMEM;
+        }
+    };
+    // The child inherits the fd table: pipe ends gain a reference.
+    // Record them so a spawn failure can roll the counts back.
+    let mut inherited_pipes: alloc::vec::Vec<OpenFd> = alloc::vec::Vec::new();
+    for fd in fds.iter().flatten() {
+        if matches!(fd, OpenFd::PipeRead(_) | OpenFd::PipeWrite(_)) {
+            pipe_ref(fd);
+            inherited_pipes.push(fd.clone());
+        }
+    }
+    let regs = UserRegs {
+        rax: 0, // fork returns 0 in the child
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+        rbp: frame.rbp,
+        r8: frame.r8,
+        r9: frame.r9,
+        r10: frame.r10,
+        r11: frame.r11,
+        r12: frame.r12,
+        r13: frame.r13,
+        r14: frame.r14,
+        r15: frame.r15,
+        rsp: frame.user_rsp,
+        // IF on, TF off, reserved bit set.
+        rflags: (frame.r11 | 0x202) & !0x100,
+    };
+    let space = UserSpace {
+        cr3: child_cr3,
+        frames,
+        entry: frame.rcx,
+        rsp: frame.user_rsp,
+        brk_base,
+        brk_cur,
+        brk_max,
+        mmap_next,
+        parent: cur,
+        fds: Some(core::mem::take(&mut fds)),
+        fork_regs: Some(regs),
+    };
+    match spawn_inner(name, user_task_entry, 0, Some(space)) {
+        Some(id) => {
+            crate::klog!(
+                "[proc] fork: task {} -> child {} ({} user pages copied)",
+                cur, id, pages
+            );
+            id as i64
+        }
+        None => {
+            for fd in inherited_pipes.iter() {
+                pipe_unref(fd);
+            }
+            ERR_ENOMEM
+        }
+    }
+}
+
+/// execve(path, argv): replace the current image with an ELF from
+/// the FAT disk (embedded sh/hello as fallback when the disk has no
+/// such file). On success this never returns: the task drops into
+/// ring 3 at the new entry point with its fd table intact, which is
+/// what makes shell pipelines (dup2 then exec) work. On failure the
+/// old image is untouched and -errno is returned.
+fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
+    let path = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // Copy argv strings into kernel memory before anything changes.
+    let mut argv: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    if argv_ptr != 0 {
+        for i in 0..16u64 {
+            let mut raw = [0u8; 8];
+            if !copy_from_user(&mut raw, argv_ptr + i * 8, 8) {
+                return ERR_EFAULT;
+            }
+            let ptr = u64::from_le_bytes(raw);
+            if ptr == 0 {
+                break;
+            }
+            match copy_path_from_user(ptr) {
+                Ok(s) => argv.push(s),
+                Err(e) => return e,
+            }
+        }
+    }
+    let base = path.rsplit('/').next().unwrap_or(&path);
+    if argv.is_empty() {
+        argv.push(alloc::string::String::from(base));
+    }
+    const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
+    let disk_bytes = crate::storage::read_file(&path, MAX_ELF_BYTES).ok();
+    let embedded: Option<&'static [u8]> = if disk_bytes.is_none() {
+        let upper: alloc::string::String =
+            base.chars().map(|c| c.to_ascii_uppercase()).collect();
+        match upper.as_str() {
+            "SH" | "SH.ELF" => Some(SH_ELF),
+            "HELLO" | "HELLO.ELF" => Some(HELLO_ELF),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let bytes: &[u8] = match (&disk_bytes, embedded) {
+        (Some(b), _) => b,
+        (None, Some(e)) => e,
+        (None, None) => return ERR_ENOENT,
+    };
+    let argv_refs: alloc::vec::Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    let space = match build_elf_space(bytes, &argv_refs) {
+        Ok(s) => s,
+        Err(why) => {
+            crate::klog!("[proc] exec {} failed: {}", path, why);
+            return if why == "out of frames or conflicting segment pages" {
+                ERR_ENOMEM
+            } else {
+                ERR_ENOEXEC
+            };
+        }
+    };
+    // Commit: swap the address space under cli, load the new CR3,
+    // then free the old image. Kernel mappings are cloned into both
+    // PML4s, so kernel code/stack stay reachable throughout.
+    let cur = current_task_id();
+    let short: alloc::string::String = base
+        .chars()
+        .take(10)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let name: &'static str = alloc::boxed::Box::leak(short.into_boxed_str());
+    let (entry, rsp, old_frames) = {
+        let flags = irq_save();
+        let out = unsafe {
+            match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                Some(t) => {
+                    let old = core::mem::replace(&mut t.user_frames, space.frames);
+                    t.cr3 = space.cr3;
+                    t.entry = space.entry;
+                    t.user_rsp = space.rsp;
+                    t.brk_base = space.brk_base;
+                    t.brk_cur = space.brk_cur;
+                    t.brk_max = space.brk_max;
+                    t.mmap_next = space.mmap_next;
+                    t.name = name;
+                    t.fork_regs = None;
+                    (space.entry, space.rsp, old)
+                }
+                None => (0, 0, alloc::vec::Vec::new()),
+            }
+        };
+        // Switch CR3 while interrupts are still off.
+        unsafe {
+            core::arch::asm!("mov cr3, {}", in(reg) space.cr3, options(nostack));
+        }
+        irq_restore(flags);
+        out
+    };
+    free_user_frames(&old_frames);
+    crate::klog!(
+        "[proc] exec: task {} now {} ({} bytes, entry {:#x})",
+        cur,
+        path,
+        bytes.len(),
+        entry
+    );
+    unsafe {
+        muse_enter_user(entry, rsp);
+    }
+    loop {
+        hlt();
+    }
+}
+
+/// waitpid(pid, status*): block until a child exits, collect its
+/// exit code exactly once. pid -1 waits for any child.
+fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
+    if status_ptr != 0 && !validate_user_range(status_ptr, 4, true) {
+        return ERR_EFAULT;
+    }
+    let cur = current_task_id();
+    loop {
+        let mut found_child = false;
+        let mut reaped: Option<(usize, i64)> = None;
+        let flags = irq_save();
+        unsafe {
+            let tasks = &mut *ptr::addr_of_mut!(TASKS);
+            for t in tasks.iter_mut().flatten() {
+                // An already-waited zombie is no longer our child.
+                if t.parent != cur || t.id == cur || t.waited {
+                    continue;
+                }
+                if pid_arg > 0 && t.id as i64 != pid_arg {
+                    continue;
+                }
+                found_child = true;
+                if t.state == TaskState::Finished {
+                    t.waited = true;
+                    reaped = Some((t.id, t.exit_code));
+                    break;
+                }
+            }
+        }
+        irq_restore(flags);
+        if let Some((id, code)) = reaped {
+            if status_ptr != 0 {
+                let buf = (code as i32).to_le_bytes();
+                if !copy_to_user(status_ptr, &buf) {
+                    return ERR_EFAULT;
+                }
+            }
+            crate::klog!("[proc] waitpid: task {} reaped child {} code={}", cur, id, code);
+            return id as i64;
+        }
+        if !found_child {
+            return ERR_ECHILD;
+        }
+        sleep_ms(10);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
     let f = unsafe { &mut *frame };
@@ -3527,6 +4350,21 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_BRK => sys_brk(f.rdi),
         SYS_MMAP => sys_mmap(f.rdi, f.rsi),
         SYS_MUNMAP => sys_munmap(f.rdi, f.rsi),
+        SYS_FORK => sys_fork(f),
+        SYS_EXECVE => sys_exec(f.rdi, f.rsi),
+        SYS_WAITPID => sys_waitpid(f.rdi as i64, f.rsi),
+        SYS_PIPE => sys_pipe(f.rdi),
+        SYS_DUP => sys_dup(f.rdi),
+        SYS_DUP2 => sys_dup2(f.rdi, f.rsi),
+        SYS_GETPPID => {
+            let cur = current_task_id();
+            unsafe {
+                match &(*ptr::addr_of!(TASKS))[cur] {
+                    Some(t) => t.parent as i64,
+                    None => 0,
+                }
+            }
+        }
         n => {
             crate::klog!("[user] unknown syscall {} -> ENOSYS", n);
             ERR_ENOSYS
@@ -3625,7 +4463,7 @@ fn new_user_pml4(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
     Some(pml4)
 }
 
-/// Map the 4-page user stack (RW, NX) below USER_STACK_TOP; the page
+/// Map the 8-page user stack (RW, NX) below USER_STACK_TOP; the page
 /// below it stays unmapped as a guard. Returns the stack frames.
 fn map_user_stack(
     pml4: u64,
@@ -3665,8 +4503,12 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             entry: USER_CODE_VA,
             rsp: USER_STACK_TOP - 8,
             brk_base: 0,
+            brk_cur: 0,
             brk_max: 0,
             mmap_next: USER_MMAP_BASE,
+            parent: 0,
+            fds: None,
+            fork_regs: None,
         })
     };
     match build(&mut frames) {
@@ -3797,8 +4639,12 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
             entry: img.entry,
             rsp,
             brk_base: img.brk_base,
+            brk_cur: img.brk_base,
             brk_max,
             mmap_next: USER_MMAP_BASE,
+            parent: 0,
+            fds: None,
+            fork_regs: None,
         })
     };
     match build(&mut frames) {
@@ -4054,12 +4900,21 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
 /// (CR3 already switched by the scheduler). Drop to ring 3.
 fn user_task_entry(_arg: u64) {
     let cur = current_task_id();
-    let (entry, rsp) = unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) => (t.entry, t.user_rsp),
-            None => (USER_CODE_VA, USER_STACK_TOP - 8),
+    let (entry, rsp, fork_regs) = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            Some(t) => (t.entry, t.user_rsp, t.fork_regs.take()),
+            None => (USER_CODE_VA, USER_STACK_TOP - 8, None),
         }
     };
+    if let Some(regs) = fork_regs {
+        crate::klog!(
+            "[user] task {} fork child resuming in ring 3 at {:#x}, user stack {:#x}",
+            cur, regs.rcx, regs.rsp
+        );
+        unsafe {
+            muse_enter_user_regs(&regs);
+        }
+    }
     crate::klog!(
         "[user] task {} entering ring 3 at {:#x}, user stack {:#x}",
         cur, entry, rsp
@@ -4098,6 +4953,22 @@ fn spawn_user_blob(name: &'static str, code: &[u8]) -> Option<usize> {
 /// The userland ELF, built by the Makefile (userland/hello) and
 /// embedded into the kernel image at build time.
 static HELLO_ELF: &[u8] = include_bytes!("../userland/hello.elf");
+
+/// The userland shell, embedded like hello so `sh` works even
+/// without a data disk (external commands then need the disk, or
+/// the embedded hello/sh exec fallback).
+static SH_ELF: &[u8] = include_bytes!("../userland/sh.elf");
+
+/// `sh` command: run the embedded userland shell (fork/exec/pipe).
+pub fn spawn_user_sh() -> Result<usize, &'static str> {
+    if !user_mode_ready() {
+        return Err("user mode not ready");
+    }
+    reap_finished();
+    crate::klog!("[elf] loading embedded sh.elf ({} bytes)", SH_ELF.len());
+    let space = build_elf_space(SH_ELF, &["sh"])?;
+    spawn_user_space("sh", space).ok_or("task table full")
+}
 
 /// `elf` command: load and run the embedded ELF user program
 /// (brk heap + mmap demo). Returns task id, or Err(reason).

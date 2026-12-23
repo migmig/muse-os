@@ -6,3 +6,7 @@ userland/hello.elf
 userland/hello/target/
 userland/filedemo.elf
 userland/filedemo/target/
+userland/sh.elf
+userland/sh/target/
+userland/tools.elf
+userland/tools/target/

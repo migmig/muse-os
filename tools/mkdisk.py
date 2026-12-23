@@ -6,13 +6,15 @@ FAT16 파일시스템 이미지를 직접 써서 macOS와 Linux에서 똑같이 
 
     /HELLO.ELF        유저랜드 hello (exec 데모)
     /FILEDEMO.ELF     파일 시스템 콜 + FAT 쓰기 데모
+    /SH.ELF           유저랜드 셸 (fork/exec/파이프)
+    /SEQ.ELF 등       coreutils 멀티콜 (SEQ/COUNT/CAT/ECHO/UPPER)
     /README.TXT       안내 텍스트 (cat 데모)
     /long-name.txt    LFN(긴 파일 이름) 테스트 파일
     /BIN/HELLO.ELF    서브디렉터리 안의 복사본
     /BIN/NOTE.TXT     서브디렉터리 텍스트
 
 사용법:
-    python3 tools/mkdisk.py <hello.elf> [filedemo.elf] <출력 이미지> [--size-mib 16]
+    python3 tools/mkdisk.py <hello.elf> [filedemo.elf] [sh.elf] [tools.elf] <출력 이미지> [--size-mib 16]
 """
 
 import argparse
@@ -50,6 +52,10 @@ Try:
   exec FILEDEMO.ELF file syscalls + FAT write demo (creates OUTPUT.TXT)
   cat OUTPUT.TXT    see what filedemo wrote
   rm OUTPUT.TXT     delete it again
+  sh                userland shell (fork/exec/pipe), then:
+                      seq 20 | count
+                      echo hello | upper
+                      demo / selftest / exit
 """
 
 LONG_NAME_TXT = b"""\
@@ -269,18 +275,22 @@ def build_image(root_children, size_mib):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", nargs="+",
-                        help="hello.elf [filedemo.elf] 출력이미지")
+                        help="hello.elf [filedemo.elf] [sh.elf] [tools.elf] 출력이미지")
     parser.add_argument("--size-mib", type=int, default=16,
                         help="이미지 크기 MiB (기본 16)")
     args = parser.parse_args(argv)
 
+    filedemo_path = sh_path = tools_path = None
     if len(args.inputs) == 2:
         hello_path, image_path = args.inputs
-        filedemo_path = None
     elif len(args.inputs) == 3:
         hello_path, filedemo_path, image_path = args.inputs
+    elif len(args.inputs) == 4:
+        hello_path, filedemo_path, sh_path, image_path = args.inputs
+    elif len(args.inputs) == 5:
+        hello_path, filedemo_path, sh_path, tools_path, image_path = args.inputs
     else:
-        parser.error("hello.elf [filedemo.elf] 출력이미지 순서로 지정하세요")
+        parser.error("hello.elf [filedemo.elf] [sh.elf] [tools.elf] 출력이미지 순서로 지정하세요")
     args.image = image_path
 
     def read_input(path):
@@ -293,6 +303,8 @@ def main(argv):
     try:
         hello = read_input(hello_path)
         filedemo = read_input(filedemo_path) if filedemo_path else None
+        sh = read_input(sh_path) if sh_path else None
+        tools = read_input(tools_path) if tools_path else None
     except (OSError, ValueError) as e:
         print("mkdisk: %s" % e, file=sys.stderr)
         return 1
@@ -305,6 +317,12 @@ def main(argv):
     ]
     if filedemo is not None:
         tree.append(Node("FILEDEMO.ELF", data=filedemo))
+    if sh is not None:
+        tree.append(Node("SH.ELF", data=sh))
+    if tools is not None:
+        # coreutils 멀티콜: 같은 ELF를 argv[0] 이름별로 복사
+        for tool_name in ("SEQ", "COUNT", "CAT", "ECHO", "UPPER"):
+            tree.append(Node(tool_name + ".ELF", data=tools))
     tree += [
         Node("BIN", children=[
             Node("HELLO.ELF", data=hello),

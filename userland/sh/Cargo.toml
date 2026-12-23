@@ -1,0 +1,19 @@
+[package]
+name = "sh"
+version = "0.10.0"
+edition = "2021"
+description = "MuseOS userland shell: fork/exec/waitpid, pipes, redirection (no external crates)"
+
+[[bin]]
+name = "sh"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

@@ -1,10 +1,10 @@
-# MuseOS 0.9.0 — Rust로 만든 진짜 커널
+# MuseOS 0.10.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
 자체 커널로 기계를 인수합니다. 외부 크레이트는 하나도 쓰지 않습니다.
 
-![MuseOS 부팅 화면](boot-screenshot-mouse.png)
+![MuseOS 부팅 화면](boot-screenshot-sh.png)
 
 ## 부팅 흐름
 
@@ -48,6 +48,17 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    (`userland/hello`, x86_64-unknown-none, 외부 크레이트 없음)로 빌드돼
    커널 이미지에 내장되며, `brk` 위에 free-list malloc/free 힙을
    구현해 힙 성장·병합·축소와 익명 `mmap`/`munmap`을 시연합니다.
+8. **프로세스 (fork/exec/파이프) + 유저 셸**: `fork`는 주소 공간을
+   통째로 복사(eager copy, COW 없음)하고 fd 테이블을 상속하며,
+   자식은 부모 레지스터 상태 그대로 `fork` 반환값 0으로 재개합니다.
+   `execve`는 디스크의 ELF로 이미지를 교체하되 fd는 유지하고,
+   실패하면 옛 이미지가 그대로 남습니다. `waitpid`는 좀비 슬롯에서
+   종료 코드를 한 번만 회수합니다. 파이프는 4KiB 링 버퍼에
+   reader/writer refcount를 달아 블로킹 read/write, 마지막 writer가
+   닫히면 EOF, reader가 없으면 `-EPIPE`를 냅니다. 커널 셸에서 `sh`를
+   치면 내장 유저 셸(`userland/sh`)이 포그라운드로 뜨고, 그 안에서
+   `seq 20 | count` 같은 파이프라인과 `>`/`<` 리다이렉션이
+   fork+dup2+exec+wait로 실제로 돕니다.
 
 ## 명령어
 
@@ -64,6 +75,8 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `elfbad`(손상된 ELF 3종이 로더 검증에서 거부되는지 확인)
 `ls [경로]`(FAT 디스크 디렉터리 목록) `cat <파일>`(파일 출력)
 `exec <파일> [인자...]`(디스크의 ELF를 링 3로 실행)
+`sh`(유저 셸 포그라운드 실행: 파이프라인·리다이렉션·내장 명령,
+`exit`로 커널 셸 복귀)
 `rm <파일>`(파일 삭제) `mkdir <디렉터리>`(8.3 이름으로 생성)
 `sync`(디스크 쓰기 flush)
 `reboot`(PS/2 컨트롤러 리셋)
@@ -100,7 +113,20 @@ pid/업타임을 찍고, 잘못된 포인터 write와 없는 시스템 콜이 �
 -14(EFAULT)/-38(ENOSYS)로 돌아오는 것까지 보여준 뒤 0.4초 간격으로
 다섯 번 tick을 찍고 exit 코드 42로 종료합니다. `userbad`는 커널
 메모리를 읽으려다 폴트로 죽고 셸은 멀쩡합니다. `ps`의 RING 열이
-0(커널)/3(유저)을 구분합니다.
+0(커널)/3(유저)을, PPID 열이 fork 부모를 구분합니다.
+
+프로세스/셸 확인법: `sh`를 실행하면 유저 셸 프롬프트(`sh$`)가 뜹니다.
+`seq 20 | count`는 SEQ.ELF의 출력이 파이프로 COUNT.ELF에 흘러
+`lines=20 bytes=51`을 찍고, `echo hello museos | upper | count`는
+3단 파이프라인을, `echo hi > OUT.TXT` 후 `cat OUT.TXT`는
+리다이렉션을 보여줍니다. `demo`는 이 장면들을 자동으로 돌리고,
+`selftest`는 fork/wait 종료 코드, 메모리 격리, 파이프 EOF,
+dup2+exec, 20000바이트 파이프 전송 체크섬, exec 실패 시 이미지
+유지, `-EPIPE`/`-EBADF`/`-ECHILD`, 폴트 난 자식의 종료 코드
+142 회수까지 14개 검사를 세어 통과 수를 찍습니다. 외부 명령은
+디스크의 SEQ/COUNT/CAT/ECHO/UPPER.ELF(coreutils 멀티콜,
+argv[0]로 분기)이며, `.ELF` 접미사와 대소문자는 생략 가능합니다.
+`exit`를 치면 종료 코드와 함께 커널 셸로 돌아옵니다.
 
 ## 시스템 콜 ABI
 
@@ -129,6 +155,13 @@ pid/업타임을 찍고, 잘못된 포인터 write와 없는 시스템 콜이 �
 | 16 | stat | path, buf | 0 / -2 ENOENT. buf = {u64 size, u64 is_dir} |
 | 17 | fstat | fd, buf | stat과 같은 구조체 |
 | 18 | getdents | fd(디렉터리), buf, len | 64바이트 레코드들 {char name[48], u64 size, u64 is_dir}의 바이트 수 |
+| 19 | fork | - | 부모: 자식 pid, 자식: 0 / -12 ENOMEM (주소 공간 eager 복사, fd 상속) |
+| 20 | execve | path, argv(char* 배열, NULL 종료) | 성공 시 돌아오지 않음 / -2 ENOENT / -8 ENOEXEC (실패 시 옛 이미지 유지, fd 유지) |
+| 21 | waitpid | pid(-1=아무 자식), status* | 회수한 자식 pid / -10 ECHILD. *status = 종료 코드 그대로 (폴트 종료는 128+벡터) |
+| 22 | pipe | fds[2] | 0 / -23 ENFILE / -24 EMFILE (4KiB 링, 블로킹, EOF/EPIPE 규칙은 아래) |
+| 23 | dup | old | 가장 낮은 빈 fd / -9 EBADF |
+| 24 | dup2 | old, new | new / -9 EBADF (new는 먼저 닫힘) |
+| 25 | getppid | - | 부모 태스크 id (0=커널이 띄움/재부모화됨) |
 
 파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 stdin(키보드,
 블로킹 읽기; 셸과 키보드 링을 공유)/stdout/stderr로 시작합니다.
@@ -142,7 +175,17 @@ O_TRUNC=512, O_APPEND=1024. 경로는 NUL 종료 문자열(최대 255바이트)�
 close나 종료 시 따로 flush할 게 없습니다. 종료/kill 시 열린 fd는
 전부 닫힙니다. 같은 파일을 두 fd로 열면 크기 변화는 다음 연산 때
 디렉터리 엔트리를 다시 읽어 반영되지만, 열린 파일을 unlink하면
-이후 연산은 -ENOENT입니다(POSIX식 유지 없음).
+이후 연산은 -ENOENT입니다(POSIX식 유지 없음). 파이프 fd는
+read/write/close/dup/dup2/fork 상속이 되고, lseek는 -ESPIPE입니다.
+파이프 read는 비어 있고 writer가 남아 있으면 블로킹, 마지막
+writer가 닫히면 0(EOF)을 반환합니다. write는 링이 차면 블로킹,
+reader가 하나도 없으면 -EPIPE(-32)입니다(일부라도 썼으면 쓴 만큼
+반환). 프로세스가 종료하면 fd가 그 자리에서 닫혀 파이프 상대에게
+EOF/EPIPE가 전달됩니다. fork로 상속한 파일 fd는 오프셋이 복사본이라
+부모·자식이 오프셋을 공유하지 않습니다(POSIX와 다름).
+부모가 먼저 종료한 자식은 커널로 재부모화되어 wait 없이 슬롯이
+재사용됩니다. execve는 디스크에 파일이 없을 때 내장 sh/hello로
+폴백합니다.
 
 유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
 검증한 뒤 물리 주소로 복사합니다. 커널 포인터를 넘기면 폴트가 아니라
@@ -155,8 +198,8 @@ close나 종료 시 따로 flush할 게 없습니다. 종료/kill 시 열린 fd�
   또는 내장 asm 블롭 코드 페이지 (R-X)
 - 이미지 끝 ~ +4MiB `brk` 힙 (RW, NX, 페이지 단위 성장/축소, 0으로 채움)
 - `0x8010000000`~ 익명 `mmap` 영역 (스택 가드 전까지 bump 할당)
-- `0x801FFB000` 가드 페이지 (미매핑)
-- `0x801FFC000`~`0x8020000000` 스택 4페이지 (RW, NX, user)
+- `0x801FF7000` 가드 페이지 (미매핑)
+- `0x801FF8000`~`0x8020000000` 스택 8페이지 (RW, NX, user)
 
 ELF 로더 검증: ELF64/리틀엔디언/x86-64, ET_EXEC/ET_DYN(PIE는 로드
 바이어스 재배치), PT_INTERP 거부, 프로그램 헤더·세그먼트 파일 범위,
@@ -199,7 +242,7 @@ filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거�
 ```bash
 make          # 유저랜드 ELF + 커널 빌드 + ESP/데이터 디스크 이미지 생성
 make build    # BOOTX64.EFI만 빌드 (hello.elf 먼저 빌드)
-make userland # 유저랜드 ELF(hello/filedemo)만 빌드
+make userland # 유저랜드 ELF(hello/filedemo/sh/tools)만 빌드
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
 make run      # QEMU + UEFI 펌웨어로 부팅 (virtio-blk 데이터 디스크 포함)
@@ -251,20 +294,32 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 - `userland/filedemo/` — 파일 시스템 콜 데모 (open/read/write/
   append/lseek/unlink/mkdir/getdents + 오류 경로 검증).
   `FILEDEMO.ELF`로 데이터 디스크에 들어갑니다
+- `userland/sh/` — 유저 셸 (토크나이저, 내장 명령, 파이프라인·
+  리다이렉션, `demo`/`selftest`). `userland/sh.elf`는 커널에
+  내장되고 `SH.ELF`로 디스크에도 들어갑니다
+- `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
+  argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
-- `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO.ELF, FILEDEMO.ELF,
-  README.TXT, long-name.txt, BIN/)를 만드는 Python 스크립트
+- `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
+  SEQ/COUNT/CAT/ECHO/UPPER.ELF, README.TXT, long-name.txt, BIN/)를
+  만드는 Python 스크립트
 
 ## 한계 (아직 없는 것)
 
 - 가상 주소 공간은 여전히 identity 매핑 (KASLR·스택 가드 페이지 없음)
 - APIC 대신 레거시 PIC, 단일 CPU, 태스크 스택 가드 페이지 없음
   (스택 하단 카나리로 감지만)
-- 유저 프로그램은 내장 hello.elf와 디스크의 HELLO/FILEDEMO.ELF뿐
-  (fork, 동적 링킹 없음). ELF는 정적 ET_EXEC/ET_DYN만,
-  유저 힙은 brk 최대 4MiB
+- fork는 COW 없이 주소 공간 전체를 복사합니다(최대 32MiB 윈도우).
+  시그널·프로세스 그룹·작업 제어·cwd 없음, 동적 링킹 없음.
+  ELF는 정적 ET_EXEC/ET_DYN만, 유저 힙은 brk 최대 4MiB.
+  태스크 테이블 16개가 동시 프로세스 수 상한이고, 파이프는
+  16개·각 4KiB입니다. 블로킹은 wait 큐가 아니라 10ms sleep 폴링이라
+  파이프 처리량에 타이머 입자가 묻습니다. 유저 셸은 따옴표·글롭·
+  환경 변수·백그라운드 실행이 없고, 커널 셸과 키보드 링을 공유해
+  `sh` 실행 중에는 커널 셸이 포그라운드로 양보합니다(마우스 창
+  조작은 그 동안 멈춥니다)
 - 스토리지는 레거시 virtio-blk(폴링) + FAT12/16/32 읽기/쓰기만
   (AHCI/NVMe/USB 스토리지, 현대 virtio 1.0 없음). 새로 만드는 이름은
   8.3만 되고 LFN 생성은 없습니다. 저널링이 없어 쓰기 도중 크래시가
@@ -279,5 +334,5 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 
 ## 다음 단계 로드맵
 
-virtio-net + TCP/IP → fork/exec + 파이프 →
+virtio-net + TCP/IP → musl libc 포팅 →
 커널 고위 주소 매핑 → APIC 타이머 → 우선순위/멀티코어(SMP) 스케줄링

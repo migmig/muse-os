@@ -1,7 +1,7 @@
 [2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: failed to load Boot0001 "UEFI Non-Block Boot Device" from PciRoot(0x0)/Pci(0x2,0x0): Not Found
 BdsDxe: loading Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
-[loader] MuseOS 0.9.0 loader starting (UEFI phase)
+[loader] MuseOS 0.10.0 loader starting (UEFI phase)
 [loader] GOP framebuffer 1920x1080 format=1 stride=1920
 [loader] ACPI RSDP at 0xf77e014
 [loader] calling ExitBootServices...
@@ -9,11 +9,11 @@ BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x
 [kernel] memory map: 129 regions, usable 203 MiB, total 255 MiB, RSDP 0xf77e014
 [kernel] GDT loaded (kcode=0x08 kdata=0x10 udata=0x18 ucode=0x20 TSS=0x28, IST1 for #DF)
 [kernel] IDT loaded (exceptions + IRQ 32..47)
-[kernel] frame allocator: 51879 free / 51879 usable frames (4 KiB)
+[kernel] frame allocator: 51851 free / 51851 usable frames (4 KiB)
 [kernel] heap: 2048 KiB free-list allocator, alloc enabled
-[kernel] paging: own page tables at 0x300000, image 0xda73000..0xdb03000 (5 sections), W^X, null page unmapped
+[kernel] paging: own page tables at 0x300000, image 0xda4b000..0xdaf7000 (5 sections), W^X, null page unmapped
 [kernel] protection: NX=true WP=true SMEP=false SMAP=false UMIP=false
-[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR=0xda740e9
+[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR=0xda4c0e9
 [kernel] PIC remapped to 32/40, PIT timer 100 Hz (IRQ0)
 [kernel] PS/2 keyboard ready (IRQ1, scancode set 1)
 [kernel] PS/2 mouse ready (IRQ12, 4-byte packets, IntelliMouse wheel)
@@ -26,30 +26,600 @@ BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x
 [kernel] interrupts enabled (sti) - kernel is live
 [kernel] window manager: 1920x1080 back buffers (15 MiB), mouse cursor live
 [kernel] shell ready (PS/2 keyboard + mouse input)
-[shell] command: mouse
-[shell] command: mouse
-[shell] command: mouse
+[shell] command: sh
+[elf] loading embedded sh.elf (33192 bytes)
+[elf] segment 0x8000000000..0x80000045f2 filesz=17906 flags=R-X
+[elf] segment 0x8000005000..0x8000005fb4 filesz=4020 flags=R--
+[elf] segment 0x8000006000..0x8000006068 filesz=104 flags=RW-
+[elf] segment 0x8000007000..0x8000007001 filesz=0 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=4 dyn=false brk=0x8000008000..0x8000408000 rsp=0x8001ffffa0
+[sched] spawned task 2 (sh) stack 0x331000
+[user] spawned ring-3 task 2 (sh) cr3=0x31c000
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001ffffa0
+[user-out] [sh] MuseOS user shell (ring 3) pid=
+[user-out] 2
+[user-out]  ppid=
+[user-out] 0
+[user-out] 
+[user-out] [sh] fork/exec/pipe shell - 'help', 'demo', 'selftest', 'exit'
+[user-out] sh$ 
+[user-out] s
+[user-out] e
+[user-out] l
+[user-out] f
+[user-out] t
+[user-out] e
+[user-out] s
+[user-out] t
+[user-out] 
+[user-out] [selftest] shell pid=
+[user-out] 2
+[user-out]  ppid=
+[user-out] 0
+[user-out] 
+[user-out] [selftest] ok   
+[user-out] getpid > 0
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x8000000dad, user stack 0x8001ffd690
+[user] task 3 (sh) exit code=42
+[proc] waitpid: task 2 reaped child 3 code=42
+[user-out] [selftest] ok   
+[user-out] fork/waitpid exit code 42
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x8000000e0a, user stack 0x8001ffd690
+[user] task 3 (sh) exit code=9
+[proc] waitpid: task 2 reaped child 3 code=9
+[user-out] [selftest] ok   
+[user-out] child getppid == shell pid
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x8000000e64, user stack 0x8001ffd690
+[user] task 3 (sh) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[user-out] [selftest] ok   
+[user-out] fork memory isolation (parent var still 111)
+[user-out] 
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[sched] spawned task 3 (sh) stack 0x339000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x8000000ec9, user stack 0x8001ffd690
+[user] task 3 (sh) exit code=5
+[proc] waitpid: task 2 reaped child 3 code=5
+[user-out] [selftest] ok   
+[user-out] pipe child->parent 12 bytes + EOF + exit 5
+[user-out] 
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000012ae, user stack 0x8001ffd690
+[fat] read SEQ.ELF (25208 bytes, first cluster 83)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 3 now SEQ.ELF (25208 bytes, entry 0x8000000000)
+[user] task 3 (seq.elf) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[user-out] [selftest] ok   
+[user-out] dup2+exec SEQ.ELF 5 -> 10 pipe bytes
+[user-out] 
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x8000001437, user stack 0x8001ffd690
+[user] task 3 (sh) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[user-out] [selftest] ok   
+[user-out] pipe 20000-byte transfer + checksum
+[user-out] 
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[user-out] [selftest] ok   
+[user-out] dup pipe write end + EOF after last close
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x800000177d, user stack 0x8001ffd690
+[user] task 3 (sh) exit code=3
+[proc] waitpid: task 2 reaped child 3 code=3
+[user-out] [selftest] ok   
+[user-out] exec missing file -> -ENOENT, child survives
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000017cf, user stack 0x8001ffd690
+[fat] read README.TXT (802 bytes, first cluster 23)
+[proc] exec README.TXT failed: bad ELF magic
+[user] task 3 (sh) exit code=4
+[proc] waitpid: task 2 reaped child 3 code=4
+[user-out] [selftest] ok   
+[user-out] exec non-ELF -> -ENOEXEC, child survives
+[user-out] 
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[user-out] [selftest] ok   
+[user-out] write to readerless pipe -> -EPIPE (-32)
+[user-out] 
+[user-out] [selftest] ok   
+[user-out] bad fd read/write/close/dup/dup2 -> -EBADF (-9)
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x339000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x8000001931, user stack 0x8001ffd690
+[user] task 3 fault in ring 3: page fault #PF vector=14 error=0x5 rip=0x8000001bac cr2=0x100000 - killing task only
+[user] task 3 (sh) killed by fault code=142
+[proc] waitpid: task 2 reaped child 3 code=142
+[user-out] [selftest] ok   
+[user-out] child ring-3 fault -> wait code 142, parent alive
+[user-out] 
+[user-out] [selftest] ok   
+[user-out] waitpid with no children -> -ECHILD (-10)
+[user-out] 
+[user-out] [selftest] 
+[user-out] 14
+[user-out] /
+[user-out] 14
+[user-out]  checks passed, pipe bytes verified: 
+[user-out] 20026
+[user-out] 
+[user-out] sh$ 
+[user-out] s
+[user-out] e
+[user-out] q
+[user-out]  
+[user-out] 2
+[user-out] 0
+[user-out]  
+[user-out] |
+[user-out]  
+[user-out] c
+[user-out] o
+[user-out] u
+[user-out] n
+[user-out] t
+[user-out] 
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[sched] spawned task 4 (sh) stack 0x36b000
+[proc] fork: task 2 -> child 4 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffdb50
+[fat] read seq.ELF (25208 bytes, first cluster 83)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 3 now seq.ELF (25208 bytes, entry 0x8000000000)
+[user] task 3 (seq.elf) exit code=0
+[user] task 4 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffdb50
+[fat] read count.ELF (25208 bytes, first cluster 108)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 4 now count.ELF (25208 bytes, entry 0x8000000000)
+[user-out] lines=
+[user-out] 20
+[user-out]  bytes=
+[user-out] 51
+[user-out] 
+[user] task 4 (count.elf) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[proc] waitpid: task 2 reaped child 4 code=0
+[user-out] [sh] pipeline exit codes: 0 0
+[user-out] sh$ 
+[user-out] e
+[user-out] c
+[user-out] h
+[user-out] o
+[user-out]  
+[user-out] h
+[user-out] e
+[user-out] l
+[user-out] l
+[user-out] o
+[user-out]  
+[user-out] m
+[user-out] u
+[user-out] s
+[user-out] e
+[user-out] o
+[user-out] s
+[user-out]  
+[user-out] |
+[user-out]  
+[user-out] u
+[user-out] p
+[user-out] p
+[user-out] e
+[user-out] r
+[user-out] 
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[sched] spawned task 4 (sh) stack 0x36b000
+[proc] fork: task 2 -> child 4 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffdb50
+[user] task 3 (sh) exit code=0
+[user] task 4 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffdb50
+[fat] read upper.ELF (25208 bytes, first cluster 183)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 4 now upper.ELF (25208 bytes, entry 0x8000000000)
+[user-out] HELLO MUSEOS
+[user] task 4 (upper.elf) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[proc] waitpid: task 2 reaped child 4 code=0
+[user-out] [sh] pipeline exit codes: 0 0
+[user-out] sh$ 
+[user-out] e
+[user-out] c
+[user-out] h
+[user-out] o
+[user-out]  
+[user-out] h
+[user-out] i
+[user-out]  
+[user-out] >
+[user-out]  
+[user-out] O
+[user-out] U
+[user-out] T
+[user-out] .
+[user-out] T
+[user-out] X
+[user-out] T
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffdb50
+[fat] create OUT.TXT in dir cluster 0
+[file] open OUT.TXT -> fd 3
+[fat] write 2 bytes at 0 -> size 2 (1 clusters)
+[fat] write 1 bytes at 2 -> size 3 (1 clusters)
+[user] task 3 (sh) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[user-out] sh$ 
+[user-out] c
+[user-out] a
+[user-out] t
+[user-out]  
+[user-out] O
+[user-out] U
+[user-out] T
+[user-out] .
+[user-out] T
+[user-out] X
+[user-out] T
+[user-out] 
+[file] open OUT.TXT -> fd 3
+[user-out] hi
+[user-out] sh$ 
+[user-out] c
+[user-out] o
+[user-out] u
+[user-out] n
+[user-out] t
+[user-out]  
+[user-out] <
+[user-out]  
+[user-out] R
+[user-out] E
+[user-out] A
+[user-out] D
+[user-out] M
+[user-out] E
+[user-out] .
+[user-out] T
+[user-out] X
+[user-out] T
+[user-out] 
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffdb50
+[file] open README.TXT -> fd 3
+[fat] read count.ELF (25208 bytes, first cluster 108)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 3 now count.ELF (25208 bytes, entry 0x8000000000)
+[user-out] lines=
+[user-out] 19
+[user-out]  bytes=
+[user-out] 802
+[user-out] 
+[user] task 3 (count.elf) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[user-out] sh$ 
+[user-out] d
+[user-out] e
+[user-out] m
+[user-out] o
+[user-out] 
+[user-out] [demo] seq 20 | count
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[sched] spawned task 4 (sh) stack 0x36b000
+[proc] fork: task 2 -> child 4 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffb390
+[fat] read seq.ELF (25208 bytes, first cluster 83)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 3 now seq.ELF (25208 bytes, entry 0x8000000000)
+[user] task 3 (seq.elf) exit code=0
+[user] task 4 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffb390
+[fat] read count.ELF (25208 bytes, first cluster 108)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 4 now count.ELF (25208 bytes, entry 0x8000000000)
+[user-out] lines=
+[user-out] 20
+[user-out]  bytes=
+[user-out] 51
+[user-out] 
+[proc] waitpid: task 2 reaped child 3 code=0
+[user] task 4 (count.elf) exit code=0
+[proc] waitpid: task 2 reaped child 4 code=0
+[user-out] [sh] pipeline exit codes: 0 0
+[user-out] [demo] echo hello museos | upper | count
+[pipe] pipe 0 -> fds 3 (read) 4 (write)
+[sched] spawned task 3 (sh) stack 0x34e000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[pipe] pipe 1 -> fds 4 (read) 5 (write)
+[sched] spawned task 4 (sh) stack 0x36b000
+[proc] fork: task 2 -> child 4 (16 user pages copied)
+[sched] spawned task 5 (sh) stack 0x388000
+[proc] fork: task 2 -> child 5 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffb390
+[user] task 3 (sh) exit code=0
+[user] task 4 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffb390
+[fat] read upper.ELF (25208 bytes, first cluster 183)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 4 now upper.ELF (25208 bytes, entry 0x8000000000)
+[user] task 4 (upper.elf) exit code=0
+[user] task 5 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffb390
+[fat] read count.ELF (25208 bytes, first cluster 108)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 5 now count.ELF (25208 bytes, entry 0x8000000000)
+[user-out] lines=
+[user-out] 1
+[user-out]  bytes=
+[user-out] 13
+[user-out] 
+[user] task 5 (count.elf) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[proc] waitpid: task 2 reaped child 4 code=0
+[proc] waitpid: task 2 reaped child 5 code=0
+[user-out] [sh] pipeline exit codes: 0 0 0
+[user-out] [demo] seq 5
+[sched] spawned task 3 (sh) stack 0x339000
+[proc] fork: task 2 -> child 3 (16 user pages copied)
+[user] task 3 fork child resuming in ring 3 at 0x80000022c5, user stack 0x8001ffb390
+[fat] read seq.ELF (25208 bytes, first cluster 83)
+[elf] segment 0x8000000000..0x8000002e9b filesz=11931 flags=R-X
+[elf] segment 0x8000003000..0x8000004484 filesz=5252 flags=R--
+[elf] segment 0x8000005000..0x80000050d0 filesz=208 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=3 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[proc] exec: task 3 now seq.ELF (25208 bytes, entry 0x8000000000)
+[user-out] 1
+2
+3
+4
+5
+[user] task 3 (seq.elf) exit code=0
+[proc] waitpid: task 2 reaped child 3 code=0
+[user-out] sh$ 
+[user-out] e
+[user-out] x
+[user-out] i
+[user-out] t
+[user-out] 
+[user] task 2 (sh) exit code=0
+[shell] command: version
 [shell] command: ls
-[shell] command: exec hello.elf
-[fat] read hello.elf (20904 bytes, first cluster 2)
-[exec] hello.elf (20904 bytes) from FAT disk
+[shell] command: exec FILEDEMO.ELF
+[fat] read FILEDEMO.ELF (25000 bytes, first cluster 25)
+[exec] FILEDEMO.ELF (25000 bytes) from FAT disk
+[elf] segment 0x8000000000..0x8000002492 filesz=9362 flags=R-X
+[elf] segment 0x8000003000..0x8000003a1d filesz=2589 flags=R--
+[elf] segment 0x8000004000..0x8000004030 filesz=48 flags=RW-
+[elf] segment 0x8000005000..0x8000005008 filesz=0 flags=RW-
+[elf] loaded: entry=0x8000000000 segments=4 dyn=false brk=0x8000006000..0x8000406000 rsp=0x8001ffffa0
+[sched] spawned task 2 (filedemo.e) stack 0x32f000
+[user] spawned ring-3 task 2 (filedemo.e) cr3=0x31c000
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001ffffa0
+[user-out] [file] filedemo pid=
+[user-out] 2
+[user-out]  starting
+[user-out] [file] stat README.TXT size=
+[user-out] 802
+[user-out]  is_dir=
+[user-out] false
+[user-out] 
+[user-out] [file] ok: 
+[user-out] stat README.TXT
+[user-out] 
+[file] open README.TXT -> fd 3
+[user-out] [file] ok: 
+[user-out] open README.TXT
+[user-out] 
+[user-out] [file] read README.TXT 
+[user-out] 802
+[user-out]  bytes, first line: 
+[user-out] MuseOS data disk (FAT16 on virtio-blk)
+[user-out] 
+[user-out] [file] ok: 
+[user-out] read README.TXT full size
+[user-out] 
+[user-out] [file] write(read-only fd) errno=
+[user-out] -
+[user-out] 9
+[user-out] 
+[user-out] [file] ok: 
+[user-out] write to O_RDONLY fd gives EBADF
+[user-out] 
+[user-out] [file] read(kernel ptr) errno=
+[user-out] -
+[user-out] 14
+[user-out] 
+[user-out] [file] ok: 
+[user-out] read to kernel pointer gives EFAULT
+[user-out] 
+[user-out] [file] ok: 
+[user-out] close README.TXT
+[user-out] 
+[user-out] [file] ok: 
+[user-out] double close gives EBADF
+[user-out] 
+[user-out] [file] open NOPE.TXT errno=
+[user-out] -
+[user-out] 2
+[user-out] 
+[user-out] [file] ok: 
+[user-out] open missing file gives ENOENT
+[user-out] 
+[user-out] [file] open(kernel ptr) errno=
+[user-out] -
+[user-out] 14
+[user-out] 
+[user-out] [file] ok: 
+[user-out] open with kernel pointer gives EFAULT
+[user-out] 
+[user-out] [file] OUTPUT.TXT does not exist yet, creating
+[fat] create OUTPUT.TXT in dir cluster 0
+[file] open OUTPUT.TXT -> fd 3
+[user-out] [file] ok: 
+[user-out] open OUTPUT.TXT O_CREAT|O_TRUNC
+[user-out] 
+[fat] write 949 bytes at 0 -> size 949 (1 clusters)
+[fat] write 950 bytes at 949 -> size 1899 (2 clusters)
+[user-out] [file] wrote OUTPUT.TXT 
+[user-out] 949
+[user-out]  + 
+[user-out] 950
+[user-out]  = 
+[user-out] 1899
+[user-out]  bytes
+[user-out] [file] ok: 
+[user-out] write OUTPUT.TXT
+[user-out] 
+[user-out] [file] ok: 
+[user-out] fstat OUTPUT.TXT size
+[user-out] 
+[user-out] [file] ok: 
+[user-out] close OUTPUT.TXT
+[user-out] 
+[file] open OUTPUT.TXT -> fd 3
+[user-out] [file] read back 
+[user-out] 1899
+[user-out]  bytes, verified=
+[user-out] true
+[user-out] 
+[user-out] [file] ok: 
+[user-out] OUTPUT.TXT read-back matches
+[user-out] 
+[user-out] [file] lseek END-46 -> 
+[user-out] 1853
+[user-out] , tail ok=
+[user-out] true
+[user-out] 
+[user-out] [file] ok: 
+[user-out] lseek + tail read
+[user-out] 
+[file] open OUTPUT.TXT -> fd 3
+[fat] write 32 bytes at 1899 -> size 1931 (2 clusters)
+[user-out] [file] append 
+[user-out] 32
+[user-out]  bytes -> OUTPUT.TXT size 
+[user-out] 1931
+[user-out] 
+[user-out] [file] ok: 
+[user-out] append grows OUTPUT.TXT
+[user-out] 
+[fat] create TEMP.TXT in dir cluster 0
+[file] open TEMP.TXT -> fd 3
+[fat] write 10 bytes at 0 -> size 10 (1 clusters)
+[fat] unlink TEMP.TXT (10 bytes freed)
+[user-out] [file] unlink TEMP.TXT -> 
+[user-out] 0
+[user-out] , reopen errno=
+[user-out] -
+[user-out] 2
+[user-out] 
+[user-out] [file] ok: 
+[user-out] unlink removes TEMP.TXT
+[user-out] 
+[fat] mkdir DEMODIR (cluster 234)
+[user-out] [file] mkdir DEMODIR -> 
+[user-out] 0
+[user-out] 
+[user-out] [file] ok: 
+[user-out] mkdir DEMODIR (or EEXIST)
+[user-out] 
+[fat] create DEMODIR/INNER.TXT in dir cluster 234
+[file] open DEMODIR/INNER.TXT -> fd 3
+[user-out] [file] ok: 
+[user-out] create DEMODIR/INNER.TXT
+[user-out] 
+[fat] write 26 bytes at 0 -> size 26 (1 clusters)
+[user-out] [file] DEMODIR/INNER.TXT read 
+[user-out] 26
+[user-out]  bytes ok=
+[user-out] true
+[user-out] 
+[user-out] [file] ok: 
+[user-out] subdir file write/read
+[user-out] 
+[file] open / -> fd 3
+[user-out] [file] ok: 
+[user-out] open / as directory
+[user-out] 
+[user-out] [file] getdents / -> 
+[user-out] 14
+[user-out]  entries, OUTPUT.TXT listed=
+[user-out] true
+[user-out] 
+[user-out] [file] ok: 
+[user-out] getdents lists OUTPUT.TXT
+[user-out] 
+[user-out] [file] all file syscall checks passed, exiting 0
+[user] task 2 (filedemo.e) exit code=0
+[shell] command: elf
+[elf] loading embedded hello.elf (20904 bytes)
 [elf] segment 0x8000000000..0x8000001d72 filesz=7538 flags=R-X
 [elf] segment 0x8000002000..0x80000026c0 filesz=1728 flags=R--
 [elf] segment 0x8000003000..0x8000003030 filesz=48 flags=RW-
 [elf] segment 0x8000004000..0x8000004010 filesz=0 flags=RW-
 [elf] loaded: entry=0x8000000000 segments=4 dyn=false brk=0x8000005000..0x8000405000 rsp=0x8001ffffa0
-[sched] spawned task 2 (hello.elf) stack 0x32a000
-[user] spawned ring-3 task 2 (hello.elf) cr3=0x31c000
+[sched] spawned task 2 (hello) stack 0x32e000
+[user] spawned ring-3 task 2 (hello) cr3=0x31c000
 [user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001ffffa0
 [user-out] [elf] hello from ELF ring 3! pid=
 [user-out] 2
 [user-out]  argc=
 [user-out] 1
 [user-out]  argv0=
-[user-out] hello.elf
+[user-out] hello
 [user-out] 
 [user-out] [elf] uptime_ticks=
-[user-out] 3308
+[user-out] 4983
 [user-out] 
 [user-out] [elf] heap 
 [user-out] init
@@ -157,6 +727,13 @@ BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x
 [user-out] 0
 [user-out] 
 [user-out] [elf] done, exiting with code 7
-[user] task 2 (hello.elf) exit code=7
+[user] task 2 (hello) exit code=7
+[shell] command: userbad
+[user] blob ubad 165 bytes
+[sched] spawned task 2 (ubad) stack 0x32a000
+[user] spawned ring-3 task 2 (ubad) cr3=0x31c000
+[user] task 2 entering ring 3 at 0x8000000000, user stack 0x8001fffff8
+[user-out] [userbad] reading kernel memory at 0x100000...
+[user] task 2 fault in ring 3: page fault #PF vector=14 error=0x5 rip=0x800000001d cr2=0x100000 - killing task only
+[user] task 2 (ubad) killed by fault code=142
 [shell] command: ps
-[shell] command: mem

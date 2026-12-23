@@ -1,4 +1,4 @@
-//! MuseOS 0.9.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.10.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -717,7 +717,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.9.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.10.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -734,7 +734,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.9.0", COL_CYAN),
+        ("MuseOS 0.10.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1631,13 +1631,14 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.9.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.10.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
     print("Ring-3 user mode + syscalls: try 'user', 'userbad', 'userbusy'.\n");
     print("ELF loader + user heap: try 'elf' (hello.elf), 'elfbad'.\n");
     print("File syscalls + FAT write: try 'exec FILEDEMO.ELF', then 'ls'.\n");
+    print("fork/exec/pipe + user shell: try 'sh', then 'seq 20 | count'.\n");
     print("Mouse: drag the title bar; taskbar buttons hide/show windows.\n");
     match storage::storage_info() {
         Some(d) => {
@@ -1700,6 +1701,7 @@ fn print_help() {
     print("  ls [path]       list FAT disk directory (default /)\n");
     print("  cat <file>      print a file from the FAT disk\n");
     print("  exec <file> [args] run an ELF file from the FAT disk\n");
+    print("  sh              userland shell (fork/exec/pipe, foreground)\n");
     print("  rm <file>       delete a file from the FAT disk\n");
     print("  mkdir <dir>     create a directory (8.3 name)\n");
     print("  sync            flush disk writes\n");
@@ -1927,12 +1929,13 @@ fn print_ps() {
     // Build the whole table first, then print once: other tasks (the
     // sleeper) cannot interleave lines into the middle of the table.
     let mut out = alloc::string::String::new();
-    let _ = writeln!(out, " ID NAME       RING STATE     TICKS  SWITCH  PROGRESS  STACK");
+    let _ = writeln!(out, " ID PPID NAME       RING STATE     TICKS  SWITCH  PROGRESS  STACK");
     for row in rows.iter().flatten() {
         let _ = writeln!(
             out,
-            "  {} {:<10} {:<4} {:<10} {:<6} {:<7} {:<9} {}",
+            "  {} {:<4} {:<10} {:<4} {:<10} {:<6} {:<7} {:<9} {}",
             row.id,
+            row.parent,
             row.name,
             if row.user { 3 } else { 0 },
             row.state.name(),
@@ -2048,7 +2051,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.9.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.10.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -2227,6 +2230,39 @@ fn run_command(line: &str) {
                 print("\n");
             }
         }
+        "sh" => match kernel::spawn_user_sh() {
+            Ok(id) => {
+                print("user shell task ");
+                print_u64(id as u64);
+                print(" (foreground; 'exit' returns here)\n");
+                // Foreground: the kernel shell must not compete
+                // with sh for the shared keyboard ring, so sleep
+                // until sh exits instead of reading keys.
+                loop {
+                    match kernel::task_exit_code(id) {
+                        Some(code) => {
+                            print("[kernel] sh exited with code ");
+                            if code < 0 {
+                                print("-");
+                                print_u64((-code) as u64);
+                            } else {
+                                print_u64(code as u64);
+                            }
+                            print("\n");
+                            break;
+                        }
+                        None => kernel::sleep_ms(50),
+                    }
+                }
+            }
+            Err(why) => {
+                set_color(COL_YELLOW);
+                print("sh load failed: ");
+                print(why);
+                print("\n");
+                set_color(COL_WHITE);
+            }
+        },
         "ls" | "dir" => cmd_ls(arg),
         "cat" => cmd_cat(arg),
         "exec" => cmd_exec(arg),
@@ -2412,7 +2448,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.9.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.10.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
