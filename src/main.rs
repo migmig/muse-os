@@ -1,4 +1,4 @@
-//! MuseOS 0.10.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.11.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -717,7 +717,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.10.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.11.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -734,7 +734,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.10.0", COL_CYAN),
+        ("MuseOS 0.11.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1631,7 +1631,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.10.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.11.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
@@ -2051,7 +2051,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.10.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.11.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -2448,7 +2448,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.10.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.11.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

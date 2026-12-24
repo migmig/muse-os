@@ -56,6 +56,8 @@ Try:
                       seq 20 | count
                       echo hello | upper
                       demo / selftest / exit
+                      helloc / cfile   C + musl libc demos
+                      seq 20 | wc      C wc in a pipeline
 """
 
 LONG_NAME_TXT = b"""\
@@ -276,6 +278,9 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", nargs="+",
                         help="hello.elf [filedemo.elf] [sh.elf] [tools.elf] 출력이미지")
+    parser.add_argument("--helloc", help="musl C demo ELF (HELLOC.ELF)")
+    parser.add_argument("--cfile", help="musl C file/fork demo ELF (CFILE.ELF)")
+    parser.add_argument("--wc", help="musl C wc ELF (WC.ELF)")
     parser.add_argument("--size-mib", type=int, default=16,
                         help="이미지 크기 MiB (기본 16)")
     args = parser.parse_args(argv)
@@ -305,6 +310,9 @@ def main(argv):
         filedemo = read_input(filedemo_path) if filedemo_path else None
         sh = read_input(sh_path) if sh_path else None
         tools = read_input(tools_path) if tools_path else None
+        helloc = read_input(args.helloc) if args.helloc else None
+        cfile = read_input(args.cfile) if args.cfile else None
+        wc = read_input(args.wc) if args.wc else None
     except (OSError, ValueError) as e:
         print("mkdisk: %s" % e, file=sys.stderr)
         return 1
@@ -323,6 +331,12 @@ def main(argv):
         # coreutils 멀티콜: 같은 ELF를 argv[0] 이름별로 복사
         for tool_name in ("SEQ", "COUNT", "CAT", "ECHO", "UPPER"):
             tree.append(Node(tool_name + ".ELF", data=tools))
+    if helloc is not None:
+        tree.append(Node("HELLOC.ELF", data=helloc))
+    if cfile is not None:
+        tree.append(Node("CFILE.ELF", data=cfile))
+    if wc is not None:
+        tree.append(Node("WC.ELF", data=wc))
     tree += [
         Node("BIN", children=[
             Node("HELLO.ELF", data=hello),

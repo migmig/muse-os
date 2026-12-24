@@ -33,10 +33,20 @@ pub struct ElfImage {
     /// Page-aligned end of the highest segment: the initial brk.
     pub brk_base: u64,
     pub is_dyn: bool,
+    /// Relocated address of the program headers in memory (for
+    /// AT_PHDR); 0 when the phdrs are not inside any PT_LOAD.
+    pub phdr_va: u64,
+    pub phnum: u64,
+    pub phentsize: u64,
+    /// PT_DYNAMIC present: a self-relocating static PIE (musl
+    /// rcrt1). The kernel runs those with the Linux syscall ABI.
+    pub has_dynamic: bool,
 }
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -124,11 +134,21 @@ pub fn parse(
     }; MAX_SEGMENTS];
     let mut count = 0usize;
     let mut min_vaddr = u64::MAX;
+    let mut has_dynamic = false;
+    let mut phdr_vaddr: Option<u64> = None;
     for i in 0..phnum {
         let off = (phoff + i * phentsize) as usize;
         let p_type = rd32(bytes, off).ok_or("truncated phdr")?;
         if p_type == PT_INTERP {
             return Err("PT_INTERP: dynamic linking unsupported");
+        }
+        if p_type == PT_DYNAMIC {
+            has_dynamic = true;
+            continue;
+        }
+        if p_type == PT_PHDR {
+            phdr_vaddr = rd64(bytes, off + 16);
+            continue;
         }
         if p_type != PT_LOAD {
             continue;
@@ -228,11 +248,33 @@ pub fn parse(
     }
 
     let brk_base = (highest_end + 0xFFF) & !0xFFF;
+    // AT_PHDR: prefer the PT_PHDR vaddr; otherwise the phdrs are
+    // reachable when the first PT_LOAD covers the ELF header
+    // (offset 0), which is how static PIEs are linked.
+    let phdr_va = match phdr_vaddr {
+        Some(v) => v.checked_add(bias).unwrap_or(0),
+        None => {
+            let mut va = 0;
+            for seg in segments[..count].iter() {
+                if seg.offset <= phoff
+                    && phoff + phnum * phentsize <= seg.offset + seg.filesz
+                {
+                    va = seg.vaddr + (phoff - seg.offset);
+                    break;
+                }
+            }
+            va
+        }
+    };
     Ok(ElfImage {
         entry,
         segments,
         count,
         brk_base,
         is_dyn,
+        phdr_va,
+        phnum,
+        phentsize,
+        has_dynamic,
     })
 }

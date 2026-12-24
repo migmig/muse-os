@@ -2097,6 +2097,12 @@ pub struct UserSpace {
     /// Register state to resume with (fork child); None = enter at
     /// entry/rsp like a freshly loaded program.
     fork_regs: Option<UserRegs>,
+    /// FS base (TLS) the task starts with; fork inherits, exec
+    /// resets to 0 and musl sets it via arch_prctl.
+    fs_base: u64,
+    /// True for self-relocating static PIEs (musl): syscalls use
+    /// Linux x86_64 numbers/semantics instead of the Muse ABI.
+    linux_abi: bool,
 }
 
 /// Saved ring-3 register state a fork child resumes with.
@@ -2141,6 +2147,9 @@ enum OpenFd {
     },
     PipeRead(u32),
     PipeWrite(u32),
+    /// /dev/null and /dev/zero (Linux layer only).
+    DevNull,
+    DevZero,
 }
 
 const MAX_FDS: usize = 16;
@@ -2292,6 +2301,10 @@ struct Task {
     waited: bool,
     /// Fork-child resume state, consumed on first run.
     fork_regs: Option<UserRegs>,
+    /// FS base MSR value for this task (TLS); loaded on switch.
+    fs_base: u64,
+    /// Syscall ABI selector: Linux numbers for musl static PIEs.
+    linux_abi: bool,
 }
 
 impl Task {
@@ -2473,6 +2486,8 @@ fn init_scheduler() {
             parent: 0,
             waited: false,
             fork_regs: None,
+            fs_base: 0,
+            linux_abi: false,
         });
         *ptr::addr_of_mut!(CURRENT) = 0;
     }
@@ -2571,6 +2586,8 @@ fn spawn_inner(
                     parent,
                     fds,
                     fork_regs,
+                    fs_base,
+                    linux_abi,
                 ) = match user.take() {
                     Some(u) => (
                         u.cr3,
@@ -2584,6 +2601,8 @@ fn spawn_inner(
                         u.parent,
                         u.fds,
                         u.fork_regs,
+                        u.fs_base,
+                        u.linux_abi,
                     ),
                     None => (
                         0,
@@ -2597,6 +2616,8 @@ fn spawn_inner(
                         0,
                         None,
                         None,
+                        0,
+                        false,
                     ),
                 };
                 tasks[i] = Some(Task {
@@ -2628,6 +2649,8 @@ fn spawn_inner(
                     parent,
                     waited: false,
                     fork_regs,
+                    fs_base,
+                    linux_abi,
                 });
                 slot = Some(i);
                 break;
@@ -2689,14 +2712,18 @@ fn schedule_locked() {
                 t.state = TaskState::Ready;
             }
         }
-        let (new_rsp, next_kstack, next_cr3) = match &mut tasks[next] {
+        let (new_rsp, next_kstack, next_cr3, next_fs) = match &mut tasks[next] {
             Some(t) => {
                 t.state = TaskState::Running;
                 t.switches += 1;
-                (t.rsp, t.kstack_top, t.cr3)
+                (t.rsp, t.kstack_top, t.cr3, t.fs_base)
             }
             None => return,
         };
+        // TLS: each task has its own FS base (musl sets it with
+        // arch_prctl; kernel tasks run with 0). Loading it here,
+        // with cli held, keeps user TLS from leaking across tasks.
+        wrmsr(0xC000_0100, next_fs); // IA32_FS_BASE
         *ptr::addr_of_mut!(CURRENT) = next;
         // Ring 3 -> ring 0 transitions must land on the incoming
         // task's kernel stack, via TSS.RSP0 (interrupts/exceptions)
@@ -3592,6 +3619,15 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 sleep_ms(10);
             }
         }
+        Some(OpenFd::DevNull) => 0,
+        Some(OpenFd::DevZero) => {
+            let zeros = alloc::vec![0u8; len];
+            if copy_to_user(buf_ptr, &zeros) {
+                len as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
         Some(OpenFd::Stdin) => {
             // Blocking keyboard read: wait for the first key, then
             // collect what is available up to len / newline. The
@@ -3718,6 +3754,13 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 done += want;
             }
             done as i64
+        }
+        Some(OpenFd::DevNull) | Some(OpenFd::DevZero) => {
+            if validate_user_range(buf_ptr, len, false) {
+                len as i64
+            } else {
+                ERR_EFAULT
+            }
         }
         Some(OpenFd::Stdout) | Some(OpenFd::Stderr) => {
             if len > 1024 {
@@ -4016,7 +4059,7 @@ fn copy_user_subtree(
 
 fn sys_fork(frame: &SyscallFrame) -> i64 {
     let cur = current_task_id();
-    let (name, parent_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds) = {
+    let (name, parent_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, fs_base, linux_abi) = {
         let flags = irq_save();
         let snap = unsafe {
             match &(*ptr::addr_of!(TASKS))[cur] {
@@ -4028,6 +4071,8 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
                     t.brk_max,
                     t.mmap_next,
                     t.fds.clone(),
+                    t.fs_base,
+                    t.linux_abi,
                 )),
                 _ => None,
             }
@@ -4107,6 +4152,8 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
         parent: cur,
         fds: Some(core::mem::take(&mut fds)),
         fork_regs: Some(regs),
+        fs_base,
+        linux_abi,
     };
     match spawn_inner(name, user_task_entry, 0, Some(space)) {
         Some(id) => {
@@ -4213,6 +4260,8 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
                     t.mmap_next = space.mmap_next;
                     t.name = name;
                     t.fork_regs = None;
+                    t.fs_base = 0;
+                    t.linux_abi = space.linux_abi;
                     (space.entry, space.rsp, old)
                 }
                 None => (0, 0, alloc::vec::Vec::new()),
@@ -4226,6 +4275,7 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         out
     };
     free_user_frames(&old_frames);
+    wrmsr(0xC000_0100, 0); // new image starts with no TLS base
     crate::klog!(
         "[proc] exec: task {} now {} ({} bytes, entry {:#x})",
         cur,
@@ -4288,9 +4338,914 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Linux x86_64 syscall compatibility layer (0.11.0, musl port).
+//
+// A self-relocating static PIE (PT_DYNAMIC, no PT_INTERP — what
+// musl's rcrt1 produces) runs with linux_abi set, and its syscalls
+// land here instead of the Muse ABI table. Numbers and semantics
+// follow Linux so an unmodified musl libc works: TLS via
+// arch_prctl(ARCH_SET_FS), mallocng via mmap(PROT_NONE)+mprotect,
+// stdio via writev/readv/ioctl(TCGETS/TIOCGWINSZ), fork/execve/
+// wait4, openat/newfstatat with the Linux struct stat layout,
+// getdents64, clock_gettime, getrandom, uname.
+//
+// Honest limits: no threads (clone with CLONE_VM -> ENOSYS, plain
+// fork via clone(SIGCHLD) works), no signal delivery
+// (rt_sigaction/rt_sigprocmask accept and ignore), no sockets, no
+// file-backed mmap, no cwd (paths resolve from the FAT root),
+// futex is a single-threaded approximation (spurious wakeups).
+// Unknown numbers return -ENOSYS and are logged once per call.
+// ---------------------------------------------------------------------------
+
+fn linux_abi_current() -> bool {
+    let cur = current_task_id();
+    unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) => t.linux_abi,
+            None => false,
+        }
+    }
+}
+
+/// Chunked read: sys_read caps at 64 KiB; stop on a short read so
+/// pipes/keyboard keep their blocking semantics.
+fn linux_read(fd: u64, buf: u64, len: u64) -> i64 {
+    if len <= 32 * 1024 {
+        return sys_read(fd, buf, len);
+    }
+    let mut done = 0u64;
+    while done < len {
+        let want = (len - done).min(32 * 1024);
+        let n = sys_read(fd, buf + done, want);
+        if n < 0 {
+            return if done > 0 { done as i64 } else { n };
+        }
+        done += n as u64;
+        if (n as u64) < want {
+            break;
+        }
+    }
+    done as i64
+}
+
+/// Chunked write: console writes cap at 1024 bytes in sys_write.
+fn linux_write(fd: u64, buf: u64, len: u64) -> i64 {
+    let mut done = 0u64;
+    while done < len {
+        let want = (len - done).min(1024);
+        let n = sys_write(fd, buf + done, want);
+        if n < 0 {
+            return if done > 0 { done as i64 } else { n };
+        }
+        if n == 0 {
+            break;
+        }
+        done += n as u64;
+    }
+    done as i64
+}
+
+fn linux_iov(fd: u64, iov_ptr: u64, iovcnt: u64, write: bool) -> i64 {
+    if iovcnt > 64 {
+        return ERR_EINVAL;
+    }
+    let mut total = 0i64;
+    for i in 0..iovcnt {
+        let mut raw = [0u8; 16];
+        if !copy_from_user(&mut raw, iov_ptr + i * 16, 16) {
+            return if total > 0 { total } else { ERR_EFAULT };
+        }
+        let base = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        if len == 0 {
+            continue;
+        }
+        let n = if write {
+            linux_write(fd, base, len)
+        } else {
+            linux_read(fd, base, len)
+        };
+        if n < 0 {
+            return if total > 0 { total } else { n };
+        }
+        total += n;
+        if (n as u64) < len {
+            break; // short transfer: stop like Linux
+        }
+    }
+    total
+}
+
+/// Linux x86_64 struct stat (144 bytes).
+fn linux_write_stat(buf_ptr: u64, mode: u32, size: u64, is_dir: bool) -> i64 {
+    let mut buf = [0u8; 144];
+    let put64 = |buf: &mut [u8; 144], off: usize, v: u64| {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    let put32 = |buf: &mut [u8; 144], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    put64(&mut buf, 0, 1); // st_dev
+    put64(&mut buf, 8, 1); // st_ino
+    put64(&mut buf, 16, if is_dir { 2 } else { 1 }); // st_nlink
+    put32(&mut buf, 24, mode); // st_mode
+    // uid/gid/rdev stay 0
+    put64(&mut buf, 48, size); // st_size
+    put64(&mut buf, 56, 4096); // st_blksize
+    put64(&mut buf, 64, (size + 511) / 512); // st_blocks
+    if copy_to_user(buf_ptr, &buf) {
+        0
+    } else {
+        ERR_EFAULT
+    }
+}
+
+fn linux_fd_mode(fd: &OpenFd) -> (u32, u64, bool) {
+    match fd {
+        OpenFd::Stdin | OpenFd::Stdout | OpenFd::Stderr | OpenFd::DevNull
+        | OpenFd::DevZero => (0o020620, 0, false), // S_IFCHR
+        OpenFd::PipeRead(_) | OpenFd::PipeWrite(_) => (0o010600, 0, false), // S_IFIFO
+        OpenFd::File { handle, .. } => {
+            if handle.is_dir {
+                (0o040755, 0, true) // S_IFDIR
+            } else {
+                (0o100644, handle.size as u64, false) // S_IFREG
+            }
+        }
+    }
+}
+
+fn linux_open(path_ptr: u64, flags: u64) -> i64 {
+    // /dev/null and /dev/zero are the only device nodes.
+    if let Ok(path) = copy_path_from_user(path_ptr) {
+        let dev = match path.as_str() {
+            "/dev/null" | "dev/null" => Some(OpenFd::DevNull),
+            "/dev/zero" | "dev/zero" => Some(OpenFd::DevZero),
+            _ => None,
+        };
+        if let Some(dev) = dev {
+            return match free_fd_slot() {
+                Some(fd) => {
+                    store_fd(fd, Some(dev));
+                    fd as i64
+                }
+                None => ERR_EMFILE,
+            };
+        }
+    }
+    // Muse open flags already use Linux values for the bits we
+    // honour (acc/O_CREAT/O_EXCL/O_TRUNC/O_APPEND); O_CLOEXEC,
+    // O_NONBLOCK, O_NOFOLLOW etc. are accepted and ignored.
+    let fd = sys_open(path_ptr, flags & (3 | 64 | 128 | 512 | 1024));
+    if fd >= 0 && flags & 0o200000 != 0 {
+        // O_DIRECTORY: fail if it is not a directory.
+        let is_dir = matches!(
+            current_fd(fd as u64),
+            Some(OpenFd::File { handle, .. }) if handle.is_dir
+        );
+        if !is_dir {
+            let _ = sys_close(fd as u64);
+            return -20; // ENOTDIR
+        }
+    }
+    fd
+}
+
+fn linux_stat_path(path_ptr: u64, buf_ptr: u64) -> i64 {
+    let path = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if path == "/dev/null" || path == "/dev/zero" || path == "dev/null" || path == "dev/zero" {
+        return linux_write_stat(buf_ptr, 0o020666, 0, false);
+    }
+    match crate::storage::fs_stat(&path) {
+        Ok((size, is_dir)) => {
+            let mode = if is_dir { 0o040755 } else { 0o100644 };
+            linux_write_stat(buf_ptr, mode, size as u64, is_dir)
+        }
+        Err(e) => e.errno(),
+    }
+}
+
+/// getdents64: linux_dirent64 records from the FAT directory.
+fn linux_getdents64(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    if len < 64 || len > 64 * 1024 {
+        return ERR_EINVAL;
+    }
+    match current_fd(fd) {
+        None => ERR_EBADF,
+        Some(OpenFd::File { handle, offset }) => {
+            if !handle.is_dir {
+                return -20; // ENOTDIR
+            }
+            let entries = match crate::storage::fs_list_handle(&handle) {
+                Ok(e) => e,
+                Err(e) => return e.errno(),
+            };
+            let start = offset as usize;
+            if start >= entries.len() {
+                return 0;
+            }
+            let mut buf = alloc::vec![0u8; len as usize];
+            let mut used = 0usize;
+            let mut count = 0usize;
+            for e in entries[start..].iter() {
+                let name = e.name.as_bytes();
+                let reclen = (19 + name.len() + 1 + 7) & !7;
+                if used + reclen > buf.len() {
+                    break;
+                }
+                let rec = &mut buf[used..used + reclen];
+                rec[0..8].copy_from_slice(&1u64.to_le_bytes()); // d_ino
+                rec[8..16]
+                    .copy_from_slice(&((start + count + 1) as i64).to_le_bytes()); // d_off
+                rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+                rec[18] = if e.is_dir { 4 } else { 8 }; // DT_DIR/DT_REG
+                rec[19..19 + name.len()].copy_from_slice(name);
+                used += reclen;
+                count += 1;
+            }
+            if count == 0 {
+                return ERR_EINVAL; // buffer too small for one record
+            }
+            if !copy_to_user(buf_ptr, &buf[..used]) {
+                return ERR_EFAULT;
+            }
+            store_fd(
+                fd,
+                Some(OpenFd::File {
+                    handle,
+                    offset: (start + count) as u64,
+                }),
+            );
+            used as i64
+        }
+        Some(_) => -20, // ENOTDIR
+    }
+}
+
+/// Seconds since the Unix epoch from the CMOS RTC (UTC), plus the
+/// sub-second part from the PIT tick count.
+fn linux_realtime() -> (i64, i64) {
+    let (y, mo, d, h, mi, sec) = rtc_time();
+    // Days-from-civil (Howard Hinnant's algorithm).
+    let yy = if mo <= 2 { y as i64 - 1 } else { y as i64 };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = if mo > 2 { mo as i64 - 3 } else { mo as i64 + 9 };
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64;
+    (secs, ((ticks() % 100) * 10_000_000) as i64)
+}
+
+fn linux_clock(clock: u64, ts_ptr: u64) -> i64 {
+    let (sec, nsec) = match clock {
+        0 => linux_realtime(), // CLOCK_REALTIME
+        1 | 4 | 7 => {
+            // MONOTONIC / MONOTONIC_RAW / BOOTTIME: PIT ticks.
+            let t = ticks();
+            ((t / 100) as i64, ((t % 100) * 10_000_000) as i64)
+        }
+        2 | 3 => {
+            // PROCESS/THREAD_CPUTIME: task ticks run.
+            let cur = current_task_id();
+            let run = unsafe {
+                match &(*ptr::addr_of!(TASKS))[cur] {
+                    Some(t) => t.ticks_run,
+                    None => 0,
+                }
+            };
+            ((run / 100) as i64, ((run % 100) * 10_000_000) as i64)
+        }
+        _ => return ERR_EINVAL,
+    };
+    if ts_ptr == 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&sec.to_le_bytes());
+    buf[8..16].copy_from_slice(&nsec.to_le_bytes());
+    if copy_to_user(ts_ptr, &buf) {
+        0
+    } else {
+        ERR_EFAULT
+    }
+}
+
+fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
+    let (a, b, c, d, e, _g) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+    match f.rax {
+        0 => linux_read(a, b, c),                    // read
+        1 => linux_write(a, b, c),                   // write
+        2 => linux_open(a, b),                       // open
+        3 => sys_close(a),                           // close
+        4 | 6 => linux_stat_path(a, b),              // stat / lstat
+        5 => match current_fd(a) {                   // fstat
+            None => ERR_EBADF,
+            Some(fd) => {
+                let (mode, size, is_dir) = linux_fd_mode(&fd);
+                linux_write_stat(b, mode, size, is_dir)
+            }
+        },
+        7 => {
+            // poll: report readable/writable for stdio/pipes/files
+            // without blocking semantics beyond the timeout==0 case
+            // musl uses for its secure-mode fd check. A real wait
+            // would need a wait queue; non-zero timeouts poll at
+            // 10 ms granularity until something is ready.
+            let nfds = b.min(64);
+            let timeout_ms = c as i64;
+            let deadline = if timeout_ms < 0 {
+                u64::MAX
+            } else {
+                ticks() + (timeout_ms as u64 + 9) / 10
+            };
+            loop {
+                let mut ready = 0i64;
+                for i in 0..nfds {
+                    let mut raw = [0u8; 8];
+                    if !copy_from_user(&mut raw, a + i * 8, 8) {
+                        return ERR_EFAULT;
+                    }
+                    let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+                    let events = i16::from_le_bytes(raw[4..6].try_into().unwrap());
+                    let mut revents: i16 = 0;
+                    if fd < 0 {
+                        // Linux ignores negative fds.
+                    } else {
+                        match current_fd(fd as u64) {
+                            None => revents = 0x20, // POLLNVAL
+                            Some(OpenFd::PipeRead(id)) => {
+                                let flags = irq_save();
+                                let (len, writers) = unsafe {
+                                    match &(*ptr::addr_of!(PIPES))[id as usize] {
+                                        Some(p) => (p.len, p.writers),
+                                        None => (0, 0),
+                                    }
+                                };
+                                irq_restore(flags);
+                                if events & 1 != 0 && len > 0 {
+                                    revents |= 1; // POLLIN
+                                }
+                                if writers == 0 {
+                                    revents |= 0x10; // POLLHUP
+                                }
+                            }
+                            Some(OpenFd::PipeWrite(id)) => {
+                                let flags = irq_save();
+                                let readers = unsafe {
+                                    match &(*ptr::addr_of!(PIPES))[id as usize] {
+                                        Some(p) => p.readers,
+                                        None => 0,
+                                    }
+                                };
+                                irq_restore(flags);
+                                if readers == 0 {
+                                    revents |= 0x8; // POLLERR
+                                } else if events & 4 != 0 {
+                                    revents |= 4; // POLLOUT
+                                }
+                            }
+                            Some(OpenFd::Stdin) => {
+                                if events & 1 != 0 {
+                                    revents |= 1;
+                                }
+                            }
+                            Some(_) => {
+                                revents = events & 0x5; // IN|OUT as asked
+                            }
+                        }
+                    }
+                    if revents != 0 {
+                        ready += 1;
+                    }
+                    let out = revents.to_le_bytes();
+                    if !copy_to_user(a + i * 8 + 6, &out) {
+                        return ERR_EFAULT;
+                    }
+                }
+                if ready > 0 || ticks() >= deadline {
+                    return ready;
+                }
+                sleep_ms(10);
+            }
+        }
+        8 => sys_lseek(a, b as i64, c),              // lseek
+        9 => {
+            // mmap(addr, len, prot, flags, fd, offset): anonymous
+            // private only; file mappings are ENODEV (documented).
+            let flags = d;
+            if flags & 0x20 == 0 {
+                return -19; // ENODEV: not MAP_ANONYMOUS
+            }
+            if e as i64 != -1 && e as i64 != 0 {
+                // musl passes fd=-1; tolerate 0 from odd callers
+                // only when ANONYMOUS is set (Linux ignores fd).
+            }
+            let fixed = flags & 0x10 != 0; // MAP_FIXED
+            sys_mmap_at(a, b, c, fixed)
+        }
+        10 => sys_mprotect(a, b, c),                 // mprotect
+        11 => sys_munmap(a, b),                      // munmap
+        12 => sys_brk(a),                            // brk
+        13 => 0, // rt_sigaction: accepted, never delivered
+        14 => {
+            // rt_sigprocmask: report an empty mask.
+            if c != 0 {
+                let zero = [0u8; 8];
+                if !copy_to_user(c, &zero) {
+                    return ERR_EFAULT;
+                }
+            }
+            0
+        }
+        16 => {
+            // ioctl: TCGETS/TIOCGWINSZ on the console, else ENOTTY.
+            const TCGETS: u64 = 0x5401;
+            const TIOCGWINSZ: u64 = 0x5413;
+            let is_tty = matches!(
+                current_fd(a),
+                Some(OpenFd::Stdin) | Some(OpenFd::Stdout) | Some(OpenFd::Stderr)
+            );
+            if !is_tty {
+                return if current_fd(a).is_none() {
+                    ERR_EBADF
+                } else {
+                    -25 // ENOTTY
+                };
+            }
+            match b {
+                TCGETS => {
+                    let termios = [0u8; 36];
+                    if copy_to_user(c, &termios) {
+                        0
+                    } else {
+                        ERR_EFAULT
+                    }
+                }
+                TIOCGWINSZ => {
+                    // struct winsize { u16 row, col, xpixel, ypixel }
+                    let mut ws = [0u8; 8];
+                    ws[0..2].copy_from_slice(&50u16.to_le_bytes());
+                    ws[2..4].copy_from_slice(&160u16.to_le_bytes());
+                    if copy_to_user(c, &ws) {
+                        0
+                    } else {
+                        ERR_EFAULT
+                    }
+                }
+                _ => -25, // ENOTTY
+            }
+        }
+        17 => {
+            // pread64(fd, buf, len, offset): lseek+read, restore.
+            let cur = sys_lseek(a, 0, 1);
+            if cur < 0 {
+                return cur;
+            }
+            let at = sys_lseek(a, d as i64, 0);
+            if at < 0 {
+                return at;
+            }
+            let n = linux_read(a, b, c);
+            let _ = sys_lseek(a, cur, 0);
+            n
+        }
+        18 => {
+            // pwrite64
+            let cur = sys_lseek(a, 0, 1);
+            if cur < 0 {
+                return cur;
+            }
+            let at = sys_lseek(a, d as i64, 0);
+            if at < 0 {
+                return at;
+            }
+            let n = linux_write(a, b, c);
+            let _ = sys_lseek(a, cur, 0);
+            n
+        }
+        19 => linux_iov(a, b, c, false),             // readv
+        20 => linux_iov(a, b, c, true),              // writev
+        21 => {
+            // access(path, mode): existence via stat.
+            match copy_path_from_user(a) {
+                Ok(path) => match crate::storage::fs_stat(&path) {
+                    Ok(_) => 0,
+                    Err(e) => e.errno(),
+                },
+                Err(e) => e,
+            }
+        }
+        22 => sys_pipe(a),                           // pipe
+        24 => {
+            yield_now();
+            0
+        } // sched_yield
+        25 => ERR_ENOMEM, // mremap: not supported, malloc falls back
+        28 => 0,          // madvise: hint only
+        32 => sys_dup(a),                            // dup
+        33 => sys_dup2(a, b),                        // dup2
+        35 => {
+            // nanosleep(req, rem)
+            let mut raw = [0u8; 16];
+            if !copy_from_user(&mut raw, a, 16) {
+                return ERR_EFAULT;
+            }
+            let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+            if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+                return ERR_EINVAL;
+            }
+            sleep_ms(((sec as u64) * 1000 + (nsec as u64) / 1_000_000).min(60_000));
+            0
+        }
+        39 => current_task_id() as i64,              // getpid
+        56 => {
+            // clone: plain fork form only (flags == SIGCHLD, no
+            // shared VM/stack). Threads are ENOSYS (documented).
+            if a == 17 && b == 0 {
+                sys_fork(f)
+            } else {
+                ERR_ENOSYS
+            }
+        }
+        57 => sys_fork(f),                           // fork
+        58 => sys_fork(f),                           // vfork == fork here
+        59 => sys_exec(a, b),                        // execve (envp ignored)
+        60 | 231 => user_task_terminate(a as i64, "exit"), // exit/exit_group
+        61 => {
+            // wait4(pid, status, options, rusage): Linux status
+            // encoding (exit code << 8), WNOHANG honoured, rusage
+            // zeroed when requested.
+            if d != 0 {
+                let zero = [0u8; 144];
+                if !copy_to_user(d, &zero) {
+                    return ERR_EFAULT;
+                }
+            }
+            let cur = current_task_id();
+            loop {
+                let mut found_child = false;
+                let mut reaped: Option<(usize, i64)> = None;
+                let flags = irq_save();
+                unsafe {
+                    let tasks = &mut *ptr::addr_of_mut!(TASKS);
+                    for t in tasks.iter_mut().flatten() {
+                        if t.parent != cur || t.id == cur || t.waited {
+                            continue;
+                        }
+                        if a as i64 > 0 && t.id as i64 != a as i64 {
+                            continue;
+                        }
+                        found_child = true;
+                        if t.state == TaskState::Finished {
+                            t.waited = true;
+                            reaped = Some((t.id, t.exit_code));
+                            break;
+                        }
+                    }
+                }
+                irq_restore(flags);
+                if let Some((id, code)) = reaped {
+                    if b != 0 {
+                        let status = (((code & 0xFF) as i32) << 8).to_le_bytes();
+                        if !copy_to_user(b, &status) {
+                            return ERR_EFAULT;
+                        }
+                    }
+                    return id as i64;
+                }
+                if !found_child {
+                    return ERR_ECHILD;
+                }
+                if c & 1 != 0 {
+                    return 0; // WNOHANG: children exist, none done
+                }
+                sleep_ms(10);
+            }
+        }
+        62 => ERR_ENOSYS, // kill: no signal delivery
+        63 => {
+            // uname: struct utsname, 6 x 65-byte fields.
+            let fields: [&str; 6] = [
+                "MuseOS",
+                "museos",
+                "0.11.0",
+                "MuseOS 0.11.0 musl",
+                "x86_64",
+                "(none)",
+            ];
+            let mut buf = [0u8; 65 * 6];
+            for (i, s) in fields.iter().enumerate() {
+                buf[i * 65..i * 65 + s.len()].copy_from_slice(s.as_bytes());
+            }
+            if copy_to_user(a, &buf) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        72 => {
+            // fcntl: F_GETFD/F_SETFD/F_GETFL/F_SETFL minimal.
+            if current_fd(a).is_none() {
+                return ERR_EBADF;
+            }
+            match b {
+                1 => 0, // F_GETFD: no CLOEXEC tracking
+                2 => 0, // F_SETFD
+                3 => 2, // F_GETFL: O_RDWR-ish
+                4 => 0, // F_SETFL: O_NONBLOCK not supported, ignored
+                _ => ERR_EINVAL,
+            }
+        }
+        74 | 75 => {
+            // fsync/fdatasync: writes are write-through already.
+            if current_fd(a).is_none() {
+                ERR_EBADF
+            } else {
+                0
+            }
+        }
+        77 => {
+            // ftruncate(fd, len): only truncation to 0 via reopen
+            // semantics is not safe here; support len==size no-op
+            // and len==0 by truncating through fs_open flags is
+            // not possible without the path. ENOSYS (documented).
+            let _ = b;
+            ERR_ENOSYS
+        }
+        79 => {
+            // getcwd: no cwd concept, everything is the FAT root.
+            if b < 2 {
+                return ERR_EINVAL;
+            }
+            if copy_to_user(a, b"/\0") {
+                a as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
+        80 => {
+            // chdir: only the root exists.
+            match copy_path_from_user(a) {
+                Ok(p) if p == "/" || p == "." || p.is_empty() => 0,
+                Ok(_) => ERR_ENOENT,
+                Err(e) => e,
+            }
+        }
+        83 => match copy_path_from_user(a) {
+            // mkdir(path, mode)
+            Ok(path) => match crate::storage::fs_mkdir(&path) {
+                Ok(()) => 0,
+                Err(e) => e.errno(),
+            },
+            Err(e) => e,
+        },
+        87 => match copy_path_from_user(a) {
+            // unlink
+            Ok(path) => match crate::storage::fs_unlink(&path) {
+                Ok(()) => 0,
+                Err(e) => e.errno(),
+            },
+            Err(e) => e,
+        },
+        89 => ERR_EINVAL, // readlink: no symlinks
+        96 => {
+            // gettimeofday(tv, tz)
+            let (sec, nsec) = linux_realtime();
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&sec.to_le_bytes());
+            buf[8..16].copy_from_slice(&(nsec / 1000).to_le_bytes());
+            if a == 0 || copy_to_user(a, &buf) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        102 | 104 | 107 | 108 => 0, // getuid/getgid/geteuid/getegid
+        110 => {
+            let cur = current_task_id();
+            unsafe {
+                match &(*ptr::addr_of!(TASKS))[cur] {
+                    Some(t) => t.parent as i64,
+                    None => 0,
+                }
+            }
+        } // getppid
+        131 => 0, // sigaltstack: accepted, unused (no signals)
+        157 => 0, // prctl: name etc. accepted and ignored
+        158 => {
+            // arch_prctl(code, addr): ARCH_SET_FS / ARCH_GET_FS.
+            const ARCH_SET_FS: u64 = 0x1002;
+            const ARCH_GET_FS: u64 = 0x1003;
+            match a {
+                ARCH_SET_FS => {
+                    if b >= USER_LIMIT {
+                        return ERR_EINVAL;
+                    }
+                    let cur = current_task_id();
+                    let flags = irq_save();
+                    unsafe {
+                        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                            t.fs_base = b;
+                        }
+                    }
+                    irq_restore(flags);
+                    wrmsr(0xC000_0100, b);
+                    0
+                }
+                ARCH_GET_FS => {
+                    let cur = current_task_id();
+                    let fs = unsafe {
+                        match &(*ptr::addr_of!(TASKS))[cur] {
+                            Some(t) => t.fs_base,
+                            None => 0,
+                        }
+                    };
+                    if copy_to_user(b, &fs.to_le_bytes()) {
+                        0
+                    } else {
+                        ERR_EFAULT
+                    }
+                }
+                _ => ERR_EINVAL,
+            }
+        }
+        186 => current_task_id() as i64, // gettid
+        201 => {
+            // time(tloc)
+            let (sec, _) = linux_realtime();
+            if a != 0 && !copy_to_user(a, &sec.to_le_bytes()) {
+                return ERR_EFAULT;
+            }
+            sec
+        }
+        202 => {
+            // futex(uaddr, op, val, timeout, ...): single-threaded
+            // approximation. WAIT returns EAGAIN on value mismatch,
+            // otherwise sleeps briefly and returns 0 (spurious
+            // wakeup is legal). WAKE wakes nobody: 0.
+            let op = b & 0x7F;
+            match op {
+                0 | 9 => {
+                    // FUTEX_WAIT / FUTEX_WAIT_BITSET
+                    let mut raw = [0u8; 4];
+                    if !copy_from_user(&mut raw, a, 4) {
+                        return ERR_EFAULT;
+                    }
+                    let cur_val = u32::from_le_bytes(raw);
+                    if cur_val != c as u32 {
+                        -11 // EAGAIN
+                    } else {
+                        sleep_ms(10);
+                        0
+                    }
+                }
+                1 | 10 => 0, // FUTEX_WAKE / WAKE_BITSET
+                _ => ERR_ENOSYS,
+            }
+        }
+        217 => linux_getdents64(a, b, c),            // getdents64
+        218 => current_task_id() as i64,             // set_tid_address
+        228 => linux_clock(a, b),                    // clock_gettime
+        229 => {
+            // clock_getres: 10 ms PIT granularity, honestly.
+            let mut buf = [0u8; 16];
+            buf[8..16].copy_from_slice(&10_000_000i64.to_le_bytes());
+            if b == 0 || copy_to_user(b, &buf) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        257 => {
+            // openat(dirfd, path, flags, mode): AT_FDCWD only.
+            if a as i64 != -100 {
+                return -20; // ENOTDIR: no dirfd-relative paths
+            }
+            linux_open(b, c)
+        }
+        258 => {
+            // mkdirat(dirfd, path, mode)
+            if a as i64 != -100 {
+                return -20;
+            }
+            match copy_path_from_user(b) {
+                Ok(path) => match crate::storage::fs_mkdir(&path) {
+                    Ok(()) => 0,
+                    Err(e) => e.errno(),
+                },
+                Err(e) => e,
+            }
+        }
+        262 => {
+            // newfstatat(dirfd, path, buf, flags)
+            if a as i64 != -100 {
+                return -20;
+            }
+            linux_stat_path(b, c)
+        }
+        263 => {
+            // unlinkat(dirfd, path, flags)
+            if a as i64 != -100 {
+                return -20;
+            }
+            match copy_path_from_user(b) {
+                Ok(path) => match crate::storage::fs_unlink(&path) {
+                    Ok(()) => 0,
+                    Err(e) => e.errno(),
+                },
+                Err(e) => e,
+            }
+        }
+        269 => {
+            // faccessat(dirfd, path, mode, flags)
+            if a as i64 != -100 {
+                return -20;
+            }
+            match copy_path_from_user(b) {
+                Ok(path) => match crate::storage::fs_stat(&path) {
+                    Ok(_) => 0,
+                    Err(e) => e.errno(),
+                },
+                Err(e) => e,
+            }
+        }
+        273 => 0, // set_robust_list: single thread, nothing to do
+        292 => {
+            // dup3(old, new, flags)
+            if a == b {
+                ERR_EINVAL
+            } else {
+                sys_dup2(a, b)
+            }
+        }
+        293 => sys_pipe(a), // pipe2 (flags ignored)
+        302 => {
+            // prlimit64(pid, resource, new, old)
+            if d != 0 {
+                let (cur_lim, max_lim): (u64, u64) = match b {
+                    3 => (USER_STACK_PAGES * FRAME_SIZE, USER_STACK_PAGES * FRAME_SIZE), // RLIMIT_STACK
+                    7 => (MAX_FDS as u64, MAX_FDS as u64), // RLIMIT_NOFILE
+                    _ => (u64::MAX, u64::MAX),
+                };
+                let mut buf = [0u8; 16];
+                buf[0..8].copy_from_slice(&cur_lim.to_le_bytes());
+                buf[8..16].copy_from_slice(&max_lim.to_le_bytes());
+                if !copy_to_user(d, &buf) {
+                    return ERR_EFAULT;
+                }
+            }
+            0
+        }
+        318 => {
+            // getrandom(buf, len, flags): xorshift stream seeded
+            // from TSC/ticks. Not cryptographic (documented).
+            if b > 64 * 1024 {
+                return ERR_EINVAL;
+            }
+            static RSEED: AtomicU64 = AtomicU64::new(0x243F_6A88_85A3_08D3);
+            let tsc: u64;
+            unsafe {
+                core::arch::asm!("rdtsc", out("rax") tsc, lateout("rdx") _,
+                    options(nomem, nostack));
+            }
+            let mut x = RSEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+                ^ tsc
+                ^ (ticks() << 17);
+            let mut buf = alloc::vec![0u8; b as usize];
+            for byte in buf.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *byte = (x >> 40) as u8;
+            }
+            if copy_to_user(a, &buf) {
+                b as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
+        334 => ERR_ENOSYS, // rseq
+        n => {
+            crate::klog!("[linux] unknown syscall {} -> ENOSYS", n);
+            ERR_ENOSYS
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
     let f = unsafe { &mut *frame };
+    if linux_abi_current() {
+        f.rax = linux_dispatch(f) as u64;
+        return;
+    }
     let ret: i64 = match f.rax {
         SYS_WRITE => sys_write(f.rdi, f.rsi, f.rdx),
         SYS_OPEN => sys_open(f.rdi, f.rsi),
@@ -4509,6 +5464,8 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             parent: 0,
             fds: None,
             fork_regs: None,
+            fs_base: 0,
+            linux_abi: false,
         })
     };
     match build(&mut frames) {
@@ -4588,38 +5545,102 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
             );
         }
         let stack = map_user_stack(pml4, frames)?;
-        // Initial stack: argv strings near the top, then the
+        // Initial stack: argv/envp strings near the top, then the
         // argc/argv/envp/auxv block, 16-byte aligned. Everything
-        // must fit in the top stack page.
+        // must fit in the top stack page. The auxv carries what a
+        // musl static PIE needs to self-relocate and initialise
+        // TLS: AT_PHDR/PHENT/PHNUM, AT_PAGESZ, AT_RANDOM (stack
+        // canary), AT_HWCAP, AT_ENTRY, uid/gid (all zero).
+        let linux = img.is_dyn && img.has_dynamic;
+        let env: &[&str] = if linux {
+            &["HOME=/", "PATH=/", "MUSEOS=0.11"]
+        } else {
+            &[]
+        };
         let top_frame = stack[USER_STACK_PAGES as usize - 1];
-        let mut str_vas: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         let mut cursor = USER_STACK_TOP;
-        for arg in argv.iter().rev() {
-            let len = arg.len().min(255);
-            cursor -= (len + 1) as u64;
-            if cursor < USER_STACK_TOP - FRAME_SIZE + 512 {
-                return None; // argv too long for the top page
+        let put_str = |cursor: &mut u64, text: &str| -> Option<u64> {
+            let len = text.len().min(255);
+            *cursor -= (len + 1) as u64;
+            if *cursor < USER_STACK_TOP - FRAME_SIZE + 1024 {
+                return None; // strings too long for the top page
             }
             unsafe {
-                let dst = (top_frame + (cursor - (USER_STACK_TOP - FRAME_SIZE))) as *mut u8;
-                ptr::copy_nonoverlapping(arg.as_ptr(), dst, len);
+                let dst =
+                    (top_frame + (*cursor - (USER_STACK_TOP - FRAME_SIZE))) as *mut u8;
+                ptr::copy_nonoverlapping(text.as_ptr(), dst, len);
                 *dst.add(len) = 0;
             }
-            str_vas.push(cursor);
+            Some(*cursor)
+        };
+        // AT_RANDOM: 16 bytes from a xorshift seeded by the timer
+        // and TSC. Not cryptographic; it only seeds the stack
+        // canary and musl's arc4random key schedule.
+        cursor -= 16;
+        let random_va = cursor;
+        {
+            static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+            let tsc: u64;
+            unsafe {
+                core::arch::asm!("rdtsc", out("rax") tsc, lateout("rdx") _,
+                    options(nomem, nostack));
+            }
+            let mut x = SEED
+                .fetch_add(0x2545_F491_4F6C_DD1D, Ordering::Relaxed)
+                ^ tsc
+                ^ (ticks() << 32);
+            let dst = (top_frame + (cursor - (USER_STACK_TOP - FRAME_SIZE))) as *mut u8;
+            for i in 0..16 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                unsafe { *dst.add(i) = (x >> 32) as u8 };
+            }
+        }
+        let mut env_vas: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        for e in env.iter().rev() {
+            env_vas.push(put_str(&mut cursor, e)?);
+        }
+        env_vas.reverse();
+        let mut str_vas: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        for arg in argv.iter().rev() {
+            str_vas.push(put_str(&mut cursor, arg)?);
         }
         str_vas.reverse();
-        // Slots: argc, argv[..], NULL, envp NULL, auxv pairs, AT_NULL.
-        let n_slots = 1 + str_vas.len() + 1 + 1 + 6;
+        // auxv pairs (type, value), terminated by AT_NULL.
+        let hwcap = cpuid(1, 0).3 as u64; // leaf 1 EDX feature bits
+        let auxv: [(u64, u64); 14] = [
+            (3, img.phdr_va),        // AT_PHDR
+            (4, img.phentsize),      // AT_PHENT
+            (5, img.phnum),          // AT_PHNUM
+            (6, FRAME_SIZE),         // AT_PAGESZ
+            (7, 0),                  // AT_BASE (static PIE: self)
+            (8, 0),                  // AT_FLAGS
+            (9, img.entry),          // AT_ENTRY
+            (11, 0),                 // AT_UID
+            (12, 0),                 // AT_EUID
+            (13, 0),                 // AT_GID
+            (14, 0),                 // AT_EGID
+            (16, hwcap),             // AT_HWCAP
+            (17, 100),               // AT_CLKTCK
+            (25, random_va),         // AT_RANDOM
+        ];
+        // Slots: argc, argv[..], NULL, envp[..], NULL, auxv, AT_NULL.
+        let n_slots = 1 + str_vas.len() + 1 + env_vas.len() + 1 + auxv.len() * 2 + 2;
         let rsp = (cursor - (n_slots as u64) * 8) & !15;
+        if rsp < USER_STACK_TOP - FRAME_SIZE {
+            return None;
+        }
         let mut slots: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         slots.push(str_vas.len() as u64);
         slots.extend_from_slice(&str_vas);
         slots.push(0); // argv NULL
+        slots.extend_from_slice(&env_vas);
         slots.push(0); // envp NULL
-        slots.push(6); // AT_PAGESZ
-        slots.push(FRAME_SIZE);
-        slots.push(9); // AT_ENTRY
-        slots.push(img.entry);
+        for (k, v) in auxv.iter() {
+            slots.push(*k);
+            slots.push(*v);
+        }
         slots.push(0); // AT_NULL
         slots.push(0);
         unsafe {
@@ -4645,6 +5666,8 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
             parent: 0,
             fds: None,
             fork_regs: None,
+            fs_base: 0,
+            linux_abi: img.is_dyn && img.has_dynamic,
         })
     };
     match build(&mut frames) {
@@ -4775,20 +5798,38 @@ fn sys_brk(new_brk: u64) -> i64 {
 }
 
 /// mmap syscall: anonymous mapping from the bump region below the
-/// stack guard. prot: 1=R, 2=W, 4=X; W+X rejected (W^X).
+/// stack guard. prot: 1=R, 2=W, 4=X (0 = PROT_NONE reservation,
+/// still present/readable — x86 has no read bit; mprotect can
+/// raise it later, which is how musl's mallocng reserves groups);
+/// W+X rejected (W^X).
 fn sys_mmap(len: u64, prot: u64) -> i64 {
-    if len == 0 || len > MMAP_MAX_LEN || prot & !0b111 != 0 || prot == 0 {
+    sys_mmap_at(0, len, prot, false)
+}
+
+/// mmap with an optional fixed address (Linux MAP_FIXED). Fixed
+/// mappings must land in the mmap region on free pages; the bump
+/// pointer only advances for non-fixed mappings.
+fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
+    if len == 0 || len > MMAP_MAX_LEN || prot & !0b111 != 0 {
         return ERR_EINVAL;
     }
     if prot & 2 != 0 && prot & 4 != 0 {
         return ERR_EINVAL; // W+X
     }
     let cur = current_task_id();
-    let (cr3, next) = unsafe {
+    let (cr3, bump) = unsafe {
         match &(*ptr::addr_of!(TASKS))[cur] {
             Some(t) if t.cr3 != 0 => (t.cr3, t.mmap_next),
             _ => return ERR_EINVAL,
         }
+    };
+    let next = if fixed {
+        if addr % FRAME_SIZE != 0 || addr < USER_MMAP_BASE {
+            return ERR_EINVAL;
+        }
+        addr
+    } else {
+        bump
     };
     let pages = (len + FRAME_SIZE - 1) / FRAME_SIZE;
     let end = match next.checked_add(pages * FRAME_SIZE) {
@@ -4843,7 +5884,9 @@ fn sys_mmap(len: u64, prot: u64) -> i64 {
         if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
             t.user_frames.extend_from_slice(&leaf_frames);
             t.user_frames.extend_from_slice(&table_frames);
-            t.mmap_next = end;
+            if !fixed {
+                t.mmap_next = end;
+            }
         }
     }
     irq_restore(irq);
@@ -4893,6 +5936,67 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
     irq_restore(irq);
     free_user_frames(&freed);
     crate::klog!("[user] munmap {:#x} len={} ({} pages freed)", addr, len, freed.len());
+    0
+}
+
+/// mprotect: change W/NX on already-mapped user pages (musl
+/// mallocng reserves PROT_NONE then raises to RW). W+X rejected;
+/// unmapped page in range -> ENOMEM like Linux.
+fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
+    if len == 0 || prot & !0b111 != 0 {
+        return ERR_EINVAL;
+    }
+    if prot & 2 != 0 && prot & 4 != 0 {
+        return ERR_EINVAL; // W+X
+    }
+    let start = addr & !(FRAME_SIZE - 1);
+    let end = match addr
+        .checked_add(len)
+        .map(|e| (e + FRAME_SIZE - 1) & !(FRAME_SIZE - 1))
+    {
+        Some(e) => e,
+        None => return ERR_EINVAL,
+    };
+    if start < USER_BASE || end > USER_LIMIT {
+        return ERR_EINVAL;
+    }
+    let cur = current_task_id();
+    let cr3 = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) if t.cr3 != 0 => t.cr3,
+            _ => return ERR_EINVAL,
+        }
+    };
+    // Validate the whole range first so a bad page changes nothing.
+    let mut va = start;
+    while va < end {
+        if translate_user(va).is_none() {
+            return ERR_ENOMEM;
+        }
+        va += FRAME_SIZE;
+    }
+    let mut va = start;
+    while va < end {
+        let mut table = cr3;
+        for level in 0..3 {
+            let shift = 39 - level * 9;
+            let entry =
+                unsafe { *(table as *const u64).add(((va >> shift) & 511) as usize) };
+            table = entry & PTE_ADDR;
+        }
+        let leaf = unsafe { &mut *(table as *mut u64).add(((va >> 12) & 511) as usize) };
+        *leaf &= !(PTE_W | PTE_NX);
+        if prot & 2 != 0 {
+            *leaf |= PTE_W;
+        }
+        if prot & 4 == 0 {
+            *leaf |= PTE_NX;
+        }
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+        }
+        va += FRAME_SIZE;
+    }
     0
 }
 

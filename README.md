@@ -1,4 +1,4 @@
-# MuseOS 0.10.0 — Rust로 만든 진짜 커널
+# MuseOS 0.11.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -59,6 +59,19 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    치면 내장 유저 셸(`userland/sh`)이 포그라운드로 뜨고, 그 안에서
    `seq 20 | count` 같은 파이프라인과 `>`/`<` 리다이렉션이
    fork+dup2+exec+wait로 실제로 돕니다.
+9. **musl libc (C 프로그램)**: 수정하지 않은 musl 1.2.5를 정적
+   PIE(rcrt1 자체 재배치)로 링크한 진짜 C 프로그램이 돕니다.
+   커널은 PT_DYNAMIC가 있는 ET_DYN 이미지를 Linux ABI 프로세스로
+   표시하고, 그 프로세스의 syscall만 Linux x86_64 번호/시맨틱
+   호환 레이어로 보냅니다(기존 Rust 유저랜드는 Muse ABI 그대로).
+   TLS는 `arch_prctl(ARCH_SET_FS)` + 태스크별 FS 베이스 저장/복원,
+   mallocng는 `mmap(PROT_NONE)`+`mprotect`, stdio는
+   readv/writev/ioctl(TCGETS·TIOCGWINSZ)로 돕니다. auxv에는
+   AT_PHDR/PHENT/PHNUM, AT_PAGESZ, AT_RANDOM(스택 카나리),
+   AT_HWCAP, AT_ENTRY, uid/gid(전부 0)가 들어갑니다. 디스크의
+   `helloc`(printf/malloc/TLS/time/uname/readdir, 검사 23개),
+   `cfile`(stdio 파일 IO + fork/pipe/waitpid + WC exec, 검사
+   18개), `wc`(C판 coreutils, `seq 20 | wc`)가 데모입니다.
 
 ## 명령어
 
@@ -187,6 +200,27 @@ EOF/EPIPE가 전달됩니다. fork로 상속한 파일 fd는 오프셋이 복사
 재사용됩니다. execve는 디스크에 파일이 없을 때 내장 sh/hello로
 폴백합니다.
 
+Linux 호환 레이어 (musl 프로세스 전용): read/write, open/openat,
+close, stat/lstat/fstat/newfstatat(Linux struct stat 144바이트),
+poll, lseek, mmap(익명 전용, MAP_FIXED 포함)/mprotect/munmap/brk,
+rt_sigaction/rt_sigprocmask(받아서 무시 — 시그널 전달 없음),
+ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
+access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
+nanosleep, getpid/getppid/gettid, clone(SIGCHLD 형태만 = fork,
+스레드는 ENOSYS)/fork/vfork/execve(envp 무시)/exit/exit_group,
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.11.0"),
+fcntl(최소), fsync/fdatasync(write-through라 no-op), getcwd("/"),
+chdir(루트만), mkdir/mkdirat, unlink/unlinkat, readlink(EINVAL),
+gettimeofday/time/clock_gettime/clock_getres(RTC+PIT, 10ms 입자),
+getuid 계열(전부 0), sigaltstack/prctl(무시), arch_prctl(FS),
+futex(단일 스레드 근사: 값 불일치 EAGAIN, 아니면 짧게 자고
+spurious wakeup), getdents64, set_tid_address, set_robust_list,
+prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
+암호용 아님), /dev/null·/dev/zero. 모르는 번호는 -ENOSYS를
+반환하고 시리얼에 로그를 남깁니다. 환경 변수는 HOME=/, PATH=/,
+MUSEOS=0.11이 들어갑니다. mremap은 ENOMEM, ftruncate·소켓·
+파일 mmap은 미지원입니다.
+
 유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
 검증한 뒤 물리 주소로 복사합니다. 커널 포인터를 넘기면 폴트가 아니라
 -EFAULT가 돌아옵니다.
@@ -242,7 +276,8 @@ filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거�
 ```bash
 make          # 유저랜드 ELF + 커널 빌드 + ESP/데이터 디스크 이미지 생성
 make build    # BOOTX64.EFI만 빌드 (hello.elf 먼저 빌드)
-make userland # 유저랜드 ELF(hello/filedemo/sh/tools)만 빌드
+make userland # 유저랜드 ELF(hello/filedemo/sh/tools + C/musl)만 빌드
+make c-userland # C + musl 데모만 빌드 (Linux x86_64 + gcc 필요)
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
 make run      # QEMU + UEFI 펌웨어로 부팅 (virtio-blk 데이터 디스크 포함)
@@ -251,6 +286,16 @@ make help     # 도움말
 ```
 
 `./build.sh`와 `./run.sh`도 그대로 쓸 수 있습니다 (내부적으로 make 호출).
+
+C 프로그램(musl)은 `tools/build-musl.sh`가 빌드합니다: musl 1.2.5
+릴리스를 내려받아 SHA-256을 검증하고, `userland/c/.musl/` 캐시에
+한 번만 빌드한 뒤(git에 넣지 않음) `userland/c/*.c`를 정적 PIE로
+링크합니다. `musl-gcc -static-pie`는 스펙이 항상 -dynamic-linker를
+붙여 PT_INTERP가 생기므로, rcrt1.o로 직접 링크합니다. Linux
+x86_64 + gcc가 필요하고, 그 외 환경(macOS 등)에서는 경고 후
+건너뛰어 커널·Rust 유저랜드만 빌드되며 디스크에 C ELF가 빠집니다
+(macOS에서 C 빌드는 검증하지 못했습니다). musl 캐시를 지우려면
+`make clean-musl`.
 
 시리얼 커널 로그를 보려면:
 
@@ -299,11 +344,15 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   내장되고 `SH.ELF`로 디스크에도 들어갑니다
 - `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
   argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
+- `userland/c/` — C 데모 3개 (helloc/cfile/wc). musl 1.2.5 정적
+  PIE로 링크돼 HELLOC/CFILE/WC.ELF로 디스크에 들어갑니다.
+  빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
-  SEQ/COUNT/CAT/ECHO/UPPER.ELF, README.TXT, long-name.txt, BIN/)를
+  SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC.ELF, README.TXT,
+  long-name.txt, BIN/)를
   만드는 Python 스크립트
 
 ## 한계 (아직 없는 것)
@@ -329,10 +378,16 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 - 입력은 PS/2 키보드/마우스만 (USB HID 없음). 창은 셸+About
   2개 고정, 크기 조절·최대화 없음. 휠은 `mouse` 명령의
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
+- musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
+  스레드(pthread), 시그널 전달, 동적 링킹, 소켓, 파일 mmap,
+  posix_spawn(CLONE_VM), cwd/dirfd 상대 경로가 없습니다.
+  PROT_NONE 매핑은 x86에 읽기 비트가 없어 실제로는 읽힙니다.
+  mmap은 bump 할당이라 munmap한 공간을 재사용하지 않고,
+  유저 스택은 32KiB 고정입니다. getrandom은 암호용이 아닙니다
 - 네트워크 없음
 - 프레임 할당자는 4GiB까지의 물리 메모리만 관리
 
 ## 다음 단계 로드맵
 
-virtio-net + TCP/IP → musl libc 포팅 →
+virtio-net + TCP/IP → 시그널 + 작업 제어 →
 커널 고위 주소 매핑 → APIC 타이머 → 우선순위/멀티코어(SMP) 스케줄링

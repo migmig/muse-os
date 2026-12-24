@@ -6,7 +6,7 @@
 #   make img      muse-os.img (FAT16 ESP) 생성
 #   make disk     disk.img (FAT16 데이터 디스크, HELLO/FILEDEMO/SH/도구 ELF 포함) 생성
 #   make run      QEMU + UEFI 펌웨어(OVMF/edk2)로 부팅 (데이터 디스크 포함)
-#   make clean    빌드 산출물 삭제
+#   make clean    빌드 산출물 삭제 (musl 캐시는 clean-musl)
 #   make help     도움말
 #
 # 환경변수 오버라이드:
@@ -25,6 +25,8 @@ SH_ELF := userland/sh.elf
 SH_SRC := userland/sh/target/$(USER_TARGET)/release/sh
 TOOLS_ELF := userland/tools.elf
 TOOLS_SRC := userland/tools/target/$(USER_TARGET)/release/tools
+C_ELFS := userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf
+C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
@@ -39,14 +41,20 @@ UNAME_M := $(shell uname -m)
 # rustup으로 설치한 cargo가 PATH에 없을 수 있다 (특히 macOS 새 셸)
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all build img disk run clean help check-rust check-python userland
+.PHONY: all build img disk run clean clean-musl help check-rust check-python userland c-userland
 
 all: img disk
 
 build: $(EFI)
 
 # 유저랜드 ELF (hello는 커널에 include_bytes!로 내장, filedemo는 디스크행)
-userland: $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF)
+userland: $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS)
+
+# C + musl libc 데모 (Linux x86_64 + gcc 필요; 아니면 경고 후 건너뜀)
+c-userland: $(C_ELFS)
+
+$(C_ELFS): $(C_SRCS) tools/build-musl.sh
+	sh tools/build-musl.sh
 
 $(HELLO_ELF): userland/hello/src/main.rs userland/hello/Cargo.toml \
 		userland/hello/linker.ld userland/hello/.cargo/config.toml | check-rust
@@ -84,8 +92,12 @@ $(IMG): $(EFI) tools/mkesp.py | check-python
 
 disk: $(DISK)
 
-$(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) tools/mkdisk.py | check-python
-	$(PYTHON) tools/mkdisk.py $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(DISK)
+$(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkdisk.py | check-python
+	@args=""; \
+	[ -f userland/c/helloc.elf ] && args="$$args --helloc userland/c/helloc.elf"; \
+	[ -f userland/c/cfile.elf ] && args="$$args --cfile userland/c/cfile.elf"; \
+	[ -f userland/c/wc.elf ] && args="$$args --wc userland/c/wc.elf"; \
+	$(PYTHON) tools/mkdisk.py $$args $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(DISK)
 
 check-rust:
 	@command -v cargo >/dev/null 2>&1 || { \
@@ -188,13 +200,17 @@ clean:
 	(cd userland/filedemo && cargo clean) 2>/dev/null || rm -rf userland/filedemo/target
 	(cd userland/sh && cargo clean) 2>/dev/null || rm -rf userland/sh/target
 	(cd userland/tools && cargo clean) 2>/dev/null || rm -rf userland/tools/target
-	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF)
+	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS)
+
+clean-musl:
+	rm -rf userland/c/.musl
 
 help:
 	@echo "MuseOS — make 타깃"
 	@echo "  make          커널 빌드 + ESP 이미지 생성 (기본)"
 	@echo "  make build    BOOTX64.EFI만 빌드 (유저랜드 ELF 포함)"
-	@echo "  make userland 유저랜드 ELF(hello/filedemo/sh/tools)만 빌드"
+	@echo "  make userland 유저랜드 ELF(hello/filedemo/sh/tools + C/musl)만 빌드"
+	@echo "  make c-userland C + musl 데모만 빌드 (Linux x86_64 + gcc, musl 다운로드)" 
 	@echo "  make img      muse-os.img (FAT16 ESP) 생성"
 	@echo "  make disk     disk.img (FAT16 데이터 디스크) 생성"
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 포함)"

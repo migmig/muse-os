@@ -10,3 +10,5 @@ userland/sh.elf
 userland/sh/target/
 userland/tools.elf
 userland/tools/target/
+userland/c/*.elf
+userland/c/.musl/
