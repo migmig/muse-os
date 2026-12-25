@@ -1,4 +1,4 @@
-/* helloc.c — musl libc demo for MuseOS 0.11.0.
+/* helloc.c — musl libc demo for MuseOS 0.12.0.
  *
  * A plain C program, statically linked against unmodified musl
  * 1.2.5 (static PIE), running on MuseOS through the kernel's
@@ -47,7 +47,7 @@ int main(int argc, char **argv)
     printf("env HOME=%s MUSEOS=%s\n", home ? home : "(null)",
            museos ? museos : "(null)");
     CHECK(home && strcmp(home, "/") == 0, "getenv HOME");
-    CHECK(museos && strcmp(museos, "0.11") == 0, "getenv MUSEOS");
+    CHECK(museos && strcmp(museos, "0.12") == 0, "getenv MUSEOS");
 
     /* TLS: __thread variable must be per-thread storage via FS. */
     tls_counter++;

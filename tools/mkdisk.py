@@ -58,6 +58,8 @@ Try:
                       demo / selftest / exit
                       helloc / cfile   C + musl libc demos
                       seq 20 | wc      C wc in a pipeline
+                      netdemo          C sockets: DNS + HTTP + loopback
+  net / ping 10.0.2.2 / nslookup example.com / httpget example.com
 """
 
 LONG_NAME_TXT = b"""\
@@ -281,6 +283,7 @@ def main(argv):
     parser.add_argument("--helloc", help="musl C demo ELF (HELLOC.ELF)")
     parser.add_argument("--cfile", help="musl C file/fork demo ELF (CFILE.ELF)")
     parser.add_argument("--wc", help="musl C wc ELF (WC.ELF)")
+    parser.add_argument("--netdemo", help="musl C sockets demo ELF (NETDEMO.ELF)")
     parser.add_argument("--size-mib", type=int, default=16,
                         help="이미지 크기 MiB (기본 16)")
     args = parser.parse_args(argv)
@@ -313,6 +316,7 @@ def main(argv):
         helloc = read_input(args.helloc) if args.helloc else None
         cfile = read_input(args.cfile) if args.cfile else None
         wc = read_input(args.wc) if args.wc else None
+        netdemo = read_input(args.netdemo) if args.netdemo else None
     except (OSError, ValueError) as e:
         print("mkdisk: %s" % e, file=sys.stderr)
         return 1
@@ -337,6 +341,8 @@ def main(argv):
         tree.append(Node("CFILE.ELF", data=cfile))
     if wc is not None:
         tree.append(Node("WC.ELF", data=wc))
+    if netdemo is not None:
+        tree.append(Node("NETDEMO.ELF", data=netdemo))
     tree += [
         Node("BIN", children=[
             Node("HELLO.ELF", data=hello),

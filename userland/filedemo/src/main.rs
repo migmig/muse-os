@@ -179,7 +179,7 @@ fn rust_main(_argc: i64, _argv: *const *const u8) -> i64 {
     check(size > 0 && !is_dir, "stat README.TXT");
     let fd = openz(b"README.TXT\0", O_RDONLY);
     check(fd >= 3, "open README.TXT");
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 4096];
     let n = read(fd, &mut buf);
     let first_line_end = buf[..n.max(0) as usize]
         .iter()
@@ -300,7 +300,7 @@ fn rust_main(_argc: i64, _argv: *const *const u8) -> i64 {
     // 8) getdents on the root directory.
     let dir = openz(b"/\0", O_RDONLY);
     check(dir >= 3, "open / as directory");
-    let mut dents = [0u8; 64 * 16];
+    let mut dents = [0u8; 64 * 64];
     let dn = unsafe {
         syscall3(
             SYS_GETDENTS,

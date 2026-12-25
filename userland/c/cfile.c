@@ -1,4 +1,4 @@
-/* cfile.c — musl file IO + fork/pipe demo for MuseOS 0.11.0.
+/* cfile.c — musl file IO + fork/pipe demo for MuseOS 0.12.0.
  *
  * Writes COUT.TXT with stdio, reads it back and verifies, checks
  * fseek/ftell, then forks: the child writes through a pipe and

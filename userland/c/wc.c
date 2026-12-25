@@ -1,4 +1,4 @@
-/* wc.c — a small coreutils-style wc in C (musl), MuseOS 0.11.0.
+/* wc.c — a small coreutils-style wc in C (musl), MuseOS 0.12.0.
  *
  * Usage: wc [file]   (stdin when no file is given)
  * Prints "lines words bytes" (+ filename). Works in shell

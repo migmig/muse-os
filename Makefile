@@ -14,6 +14,7 @@
 #   ACCEL                   QEMU 가속 (kvm / hvf / tcg, 기본 자동 감지)
 #   MEM                     게스트 메모리 (기본 256M)
 #   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
+#   NET                     user(기본, slirp 네트워크) / none(NIC 없이 부팅)
 
 TARGET  := x86_64-unknown-uefi
 USER_TARGET := x86_64-unknown-none
@@ -25,14 +26,21 @@ SH_ELF := userland/sh.elf
 SH_SRC := userland/sh/target/$(USER_TARGET)/release/sh
 TOOLS_ELF := userland/tools.elf
 TOOLS_SRC := userland/tools/target/$(USER_TARGET)/release/tools
-C_ELFS := userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf
-C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c
+C_ELFS := userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf userland/c/netdemo.elf
+C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c userland/c/netdemo.c
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
 DISK    := disk.img
 VARS    := .ovmf-vars.fd
 MEM     ?= 256M
+# QEMU user networking (slirp): guest 10.0.2.15/24 via DHCP,
+# gateway 10.0.2.2, DNS 10.0.2.3. NET=none boots without a NIC.
+# Port forward example:
+#   make run QEMU_ARGS="-netdev user,id=net0,hostfwd=tcp::18080-:8080"
+# (then the built-in -netdev below must be replaced; simpler:
+#  NET=none make run QEMU_ARGS="-netdev user,id=net0,hostfwd=tcp::18080-:8080 -device virtio-net-pci,netdev=net0,disable-modern=on")
+NET     ?= user
 PYTHON  ?= python3
 
 UNAME_S := $(shell uname -s)
@@ -82,7 +90,7 @@ $(TOOLS_ELF): userland/tools/src/main.rs userland/tools/Cargo.toml \
 
 img: $(IMG)
 
-$(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs src/storage.rs Cargo.toml .cargo/config.toml $(HELLO_ELF) $(SH_ELF) | check-rust
+$(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs src/storage.rs src/net.rs Cargo.toml .cargo/config.toml $(HELLO_ELF) $(SH_ELF) | check-rust
 	cargo build --release
 	cp $(EFI_SRC) $(EFI)
 	@echo "OK: $(EFI)"
@@ -97,6 +105,7 @@ $(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkd
 	[ -f userland/c/helloc.elf ] && args="$$args --helloc userland/c/helloc.elf"; \
 	[ -f userland/c/cfile.elf ] && args="$$args --cfile userland/c/cfile.elf"; \
 	[ -f userland/c/wc.elf ] && args="$$args --wc userland/c/wc.elf"; \
+	[ -f userland/c/netdemo.elf ] && args="$$args --netdemo userland/c/netdemo.elf"; \
 	$(PYTHON) tools/mkdisk.py $$args $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(DISK)
 
 check-rust:
@@ -192,7 +201,8 @@ run: $(IMG) $(DISK)
 		-drive format=raw,file=$(IMG) \
 		-drive if=none,format=raw,file=$(DISK),id=musedisk \
 		-device virtio-blk-pci,drive=musedisk,disable-modern=on \
-		-net none $(QEMU_ARGS)
+		$(if $(filter none,$(NET)),-net none,-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on) \
+		$(QEMU_ARGS)
 
 clean:
 	cargo clean 2>/dev/null || rm -rf target
@@ -213,7 +223,8 @@ help:
 	@echo "  make c-userland C + musl 데모만 빌드 (Linux x86_64 + gcc, musl 다운로드)" 
 	@echo "  make img      muse-os.img (FAT16 ESP) 생성"
 	@echo "  make disk     disk.img (FAT16 데이터 디스크) 생성"
-	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 포함)"
+	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 + virtio-net user 네트워크)"
+	@echo "                NET=none make run  # NIC 없이 부팅"
 	@echo "  make clean    빌드 산출물 삭제"
 	@echo ""
 	@echo "준비물:"

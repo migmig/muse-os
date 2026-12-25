@@ -2150,6 +2150,13 @@ enum OpenFd {
     /// /dev/null and /dev/zero (Linux layer only).
     DevNull,
     DevZero,
+    /// Network socket (net.rs table id). Refcounted like pipes:
+    /// dup/fork add a reference, close/exit remove one.
+    Socket(u32),
+    /// Virtual read-only file: 0 = /etc/resolv.conf, 1 = /etc/hosts.
+    /// Content is generated from the live network configuration,
+    /// which is what makes musl getaddrinfo() work unmodified.
+    Virtual { kind: u8, offset: u64 },
 }
 
 const MAX_FDS: usize = 16;
@@ -2207,7 +2214,12 @@ fn pipe_alloc_locked() -> Option<u32> {
 }
 
 /// A new fd slot now references this pipe end (dup/fork).
+/// Socket fds share the same refcount discipline.
 fn pipe_ref(fd: &OpenFd) {
+    if let OpenFd::Socket(id) = fd {
+        crate::net::sock_ref(*id);
+        return;
+    }
     let (id, is_read) = match fd {
         OpenFd::PipeRead(id) => (*id, true),
         OpenFd::PipeWrite(id) => (*id, false),
@@ -2229,6 +2241,10 @@ fn pipe_ref(fd: &OpenFd) {
 /// An fd slot referencing this pipe end was destroyed. The pipe is
 /// freed when both counts reach zero.
 fn pipe_unref(fd: &OpenFd) {
+    if let OpenFd::Socket(id) = fd {
+        crate::net::sock_unref(*id);
+        return;
+    }
     let (id, is_read) = match fd {
         OpenFd::PipeRead(id) => (*id, true),
         OpenFd::PipeWrite(id) => (*id, false),
@@ -3085,6 +3101,17 @@ const SYS_PIPE: u64 = 22;
 const SYS_DUP: u64 = 23;
 const SYS_DUP2: u64 = 24;
 const SYS_GETPPID: u64 = 25;
+const SYS_SOCKET: u64 = 26;
+const SYS_CONNECT: u64 = 27;
+const SYS_BIND: u64 = 28;
+const SYS_LISTEN: u64 = 29;
+const SYS_ACCEPT: u64 = 30;
+const SYS_SEND: u64 = 31;
+const SYS_RECV: u64 = 32;
+const SYS_SENDTO: u64 = 33;
+const SYS_RECVFROM: u64 = 34;
+const SYS_SHUTDOWN: u64 = 35;
+const SYS_GETSOCKNAME: u64 = 36;
 
 const ERR_EBADF: i64 = -9;
 const ERR_ECHILD: i64 = -10;
@@ -3660,6 +3687,36 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 ERR_EFAULT
             }
         }
+        Some(OpenFd::Socket(id)) => {
+            if !validate_user_range(buf_ptr, len, true) {
+                return ERR_EFAULT;
+            }
+            let mut buf = alloc::vec![0u8; len];
+            let n = sock_recv_blocking(id, &mut buf, false);
+            if n > 0 && !copy_to_user(buf_ptr, &buf[..n as usize]) {
+                return ERR_EFAULT;
+            }
+            n
+        }
+        Some(OpenFd::Virtual { kind, offset }) => {
+            if !validate_user_range(buf_ptr, len, true) {
+                return ERR_EFAULT;
+            }
+            let content = virtual_file_content(kind);
+            let start = (offset as usize).min(content.len());
+            let n = len.min(content.len() - start);
+            if !copy_to_user(buf_ptr, &content[start..start + n]) {
+                return ERR_EFAULT;
+            }
+            store_fd(
+                fd,
+                Some(OpenFd::Virtual {
+                    kind,
+                    offset: offset + n as u64,
+                }),
+            );
+            n as i64
+        }
         Some(OpenFd::File { mut handle, offset }) => {
             if !handle.readable {
                 return ERR_EBADF;
@@ -3774,6 +3831,14 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 ERR_EFAULT
             }
         }
+        Some(OpenFd::Socket(id)) => {
+            let mut buf = alloc::vec![0u8; len];
+            if !copy_from_user(&mut buf, buf_ptr, len) {
+                return ERR_EFAULT;
+            }
+            sock_send_blocking(id, &buf, None)
+        }
+        Some(OpenFd::Virtual { .. }) => ERR_EBADF,
         Some(OpenFd::File { mut handle, offset }) => {
             if !handle.writable {
                 return ERR_EBADF;
@@ -4115,7 +4180,10 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
     // Record them so a spawn failure can roll the counts back.
     let mut inherited_pipes: alloc::vec::Vec<OpenFd> = alloc::vec::Vec::new();
     for fd in fds.iter().flatten() {
-        if matches!(fd, OpenFd::PipeRead(_) | OpenFd::PipeWrite(_)) {
+        if matches!(
+            fd,
+            OpenFd::PipeRead(_) | OpenFd::PipeWrite(_) | OpenFd::Socket(_)
+        ) {
             pipe_ref(fd);
             inherited_pipes.push(fd.clone());
         }
@@ -4466,6 +4534,10 @@ fn linux_fd_mode(fd: &OpenFd) -> (u32, u64, bool) {
         OpenFd::Stdin | OpenFd::Stdout | OpenFd::Stderr | OpenFd::DevNull
         | OpenFd::DevZero => (0o020620, 0, false), // S_IFCHR
         OpenFd::PipeRead(_) | OpenFd::PipeWrite(_) => (0o010600, 0, false), // S_IFIFO
+        OpenFd::Socket(_) => (0o140600, 0, false), // S_IFSOCK
+        OpenFd::Virtual { kind, .. } => {
+            (0o100444, virtual_file_content(*kind).len() as u64, false)
+        }
         OpenFd::File { handle, .. } => {
             if handle.is_dir {
                 (0o040755, 0, true) // S_IFDIR
@@ -4482,6 +4554,10 @@ fn linux_open(path_ptr: u64, flags: u64) -> i64 {
         let dev = match path.as_str() {
             "/dev/null" | "dev/null" => Some(OpenFd::DevNull),
             "/dev/zero" | "dev/zero" => Some(OpenFd::DevZero),
+            "/etc/resolv.conf" | "etc/resolv.conf" => {
+                Some(OpenFd::Virtual { kind: 0, offset: 0 })
+            }
+            "/etc/hosts" | "etc/hosts" => Some(OpenFd::Virtual { kind: 1, offset: 0 }),
             _ => None,
         };
         if let Some(dev) = dev {
@@ -4519,6 +4595,15 @@ fn linux_stat_path(path_ptr: u64, buf_ptr: u64) -> i64 {
     };
     if path == "/dev/null" || path == "/dev/zero" || path == "dev/null" || path == "dev/zero" {
         return linux_write_stat(buf_ptr, 0o020666, 0, false);
+    }
+    let virtual_kind = match path.as_str() {
+        "/etc/resolv.conf" | "etc/resolv.conf" => Some(0u8),
+        "/etc/hosts" | "etc/hosts" => Some(1u8),
+        _ => None,
+    };
+    if let Some(kind) = virtual_kind {
+        let size = virtual_file_content(kind).len() as u64;
+        return linux_write_stat(buf_ptr, 0o100444, size, false);
     }
     match crate::storage::fs_stat(&path) {
         Ok((size, is_dir)) => {
@@ -4636,6 +4721,538 @@ fn linux_clock(clock: u64, ts_ptr: u64) -> i64 {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Sockets (0.12.0): syscall layer over net.rs. Blocking is sleep-
+// polling at 10 ms granularity, like pipes; nonblocking sockets
+// (SOCK_NONBLOCK / fcntl O_NONBLOCK / MSG_DONTWAIT) return -EAGAIN,
+// and a nonblocking connect returns -EINPROGRESS with completion
+// reported through poll POLLOUT + getsockopt SO_ERROR, which is
+// the contract musl's resolver relies on.
+// ---------------------------------------------------------------------------
+
+fn virtual_file_content(kind: u8) -> alloc::vec::Vec<u8> {
+    let info = crate::net::info();
+    let mut text = alloc::string::String::new();
+    match kind {
+        0 => {
+            // /etc/resolv.conf
+            let dns = if info.dns != [0, 0, 0, 0] {
+                info.dns
+            } else {
+                [10, 0, 2, 3]
+            };
+            text.push_str("nameserver ");
+            text.push_str(&crate::net::ip_str(dns));
+            text.push_str("\noptions timeout:2 attempts:2\n");
+        }
+        _ => {
+            // /etc/hosts
+            text.push_str("127.0.0.1 localhost\n");
+            if info.configured {
+                text.push_str(&crate::net::ip_str(info.ip));
+                text.push_str(" museos\n");
+            }
+        }
+    }
+    text.into_bytes()
+}
+
+fn sock_id_of(fd: u64) -> Result<u32, i64> {
+    match current_fd(fd) {
+        Some(OpenFd::Socket(id)) => Ok(id),
+        Some(_) => Err(-88), // ENOTSOCK
+        None => Err(ERR_EBADF),
+    }
+}
+
+/// Parse a user sockaddr_in (16 bytes: family u16 LE, port BE,
+/// addr, padding). AF_UNSPEC is reported as family 0.
+fn parse_sockaddr(ptr: u64, len: u64) -> Result<(crate::net::Ip, u16), i64> {
+    if len < 16 {
+        return Err(ERR_EINVAL);
+    }
+    let mut raw = [0u8; 16];
+    if !copy_from_user(&mut raw, ptr, 16) {
+        return Err(ERR_EFAULT);
+    }
+    let family = u16::from_le_bytes([raw[0], raw[1]]);
+    if family != 2 {
+        // AF_INET only (IPv4 stack); AF_INET6 -> EAFNOSUPPORT.
+        return Err(-97);
+    }
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    let ip: crate::net::Ip = raw[4..8].try_into().unwrap();
+    Ok((ip, port))
+}
+
+fn write_sockaddr(ptr: u64, len_ptr: u64, ip: crate::net::Ip, port: u16) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    let mut cap = [0u8; 4];
+    if len_ptr == 0 || !copy_from_user(&mut cap, len_ptr, 4) {
+        return ERR_EFAULT;
+    }
+    let cap = u32::from_le_bytes(cap);
+    let mut raw = [0u8; 16];
+    raw[0..2].copy_from_slice(&2u16.to_le_bytes());
+    raw[2..4].copy_from_slice(&port.to_be_bytes());
+    raw[4..8].copy_from_slice(&ip);
+    let n = (cap as usize).min(16);
+    if n > 0 && !copy_to_user(ptr, &raw[..n]) {
+        return ERR_EFAULT;
+    }
+    if !copy_to_user(len_ptr, &16u32.to_le_bytes()) {
+        return ERR_EFAULT;
+    }
+    0
+}
+
+fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
+    if domain != 2 {
+        return -97; // EAFNOSUPPORT (AF_INET only)
+    }
+    let nonblock = ty & 0o4000 != 0; // SOCK_NONBLOCK
+    let base = ty & 0xFF;
+    let kind = match (base, proto) {
+        (1, 0) | (1, 6) => crate::net::SockKind::Stream,  // SOCK_STREAM/TCP
+        (2, 0) | (2, 17) => crate::net::SockKind::Dgram,  // SOCK_DGRAM/UDP
+        _ => return -93,                                    // EPROTONOSUPPORT
+    };
+    let fd = match free_fd_slot() {
+        Some(f) => f,
+        None => return ERR_EMFILE,
+    };
+    match crate::net::sock_create(kind, nonblock) {
+        Ok(id) => {
+            store_fd(fd, Some(OpenFd::Socket(id)));
+            crate::klog!("[net] socket -> fd {} (id {})", fd, id);
+            fd as i64
+        }
+        Err(e) => -e,
+    }
+}
+
+fn sock_connect(fd: u64, addr_ptr: u64, len: u64) -> i64 {
+    let id = match sock_id_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let (ip, port) = match parse_sockaddr(addr_ptr, len) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if let Err(e) = crate::net::sock_connect_start(id, ip, port) {
+        return -e;
+    }
+    // A nonblocking TCP connect reports EINPROGRESS even when the
+    // refusal (RST) lands before we first look; completion and the
+    // pending error are then reported via poll + SO_ERROR, which
+    // is the contract musl's resolver and portable code rely on.
+    if crate::net::sock_nonblock(id) {
+        return match crate::net::sock_connect_status(id) {
+            Ok(true) => 0,
+            _ => -115, // EINPROGRESS
+        };
+    }
+    // UDP connect is instant; TCP waits.
+    loop {
+        match crate::net::sock_connect_status(id) {
+            Ok(true) => return 0,
+            Ok(false) => {
+                if crate::net::sock_nonblock(id) {
+                    return -115; // EINPROGRESS
+                }
+                sleep_ms(10);
+            }
+            Err(e) => return -e,
+        }
+    }
+}
+
+fn sock_accept(fd: u64, addr_ptr: u64, len_ptr: u64) -> i64 {
+    let id = match sock_id_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let new_fd = match free_fd_slot() {
+        Some(f) => f,
+        None => return ERR_EMFILE,
+    };
+    let (rcvtimeo, _) = crate::net::sock_timeouts(id);
+    let deadline = if rcvtimeo > 0 {
+        ticks() + rcvtimeo / 10
+    } else {
+        u64::MAX
+    };
+    loop {
+        match crate::net::sock_accept(id) {
+            Ok(child) => {
+                store_fd(new_fd, Some(OpenFd::Socket(child)));
+                if addr_ptr != 0 {
+                    if let Some((_, remote)) = crate::net::sock_addrs(child) {
+                        let _ = write_sockaddr(addr_ptr, len_ptr, remote.0, remote.1);
+                    }
+                }
+                return new_fd as i64;
+            }
+            Err(e) if e == crate::net::EAGAIN => {
+                if crate::net::sock_nonblock(id) || ticks() >= deadline {
+                    return -crate::net::EAGAIN;
+                }
+                sleep_ms(10);
+            }
+            Err(e) => return -e,
+        }
+    }
+}
+
+/// Blocking send of the whole buffer (TCP) or one datagram (UDP).
+fn sock_send_blocking(id: u32, data: &[u8], dst: Option<(crate::net::Ip, u16)>) -> i64 {
+    let (_, sndtimeo) = crate::net::sock_timeouts(id);
+    let deadline = if sndtimeo > 0 {
+        ticks() + sndtimeo / 10
+    } else {
+        u64::MAX
+    };
+    let mut done = 0usize;
+    loop {
+        match crate::net::sock_send(id, &data[done..], dst) {
+            Ok(n) => {
+                done += n;
+                if done >= data.len() || dst.is_some() {
+                    return done as i64;
+                }
+                if n == 0 {
+                    sleep_ms(10);
+                }
+            }
+            Err(e) if e == crate::net::EAGAIN => {
+                if crate::net::sock_nonblock(id) || ticks() >= deadline {
+                    return if done > 0 {
+                        done as i64
+                    } else {
+                        -crate::net::EAGAIN
+                    };
+                }
+                sleep_ms(10);
+            }
+            Err(e) => {
+                return if done > 0 { done as i64 } else { -e };
+            }
+        }
+    }
+}
+
+fn sock_recv_blocking(id: u32, buf: &mut [u8], peek: bool) -> i64 {
+    match sock_recvfrom_blocking(id, buf, peek, false) {
+        Ok((n, _)) => n as i64,
+        Err(e) => -e,
+    }
+}
+
+fn sock_recvfrom_blocking(
+    id: u32,
+    buf: &mut [u8],
+    peek: bool,
+    dontwait: bool,
+) -> Result<(usize, Option<(crate::net::Ip, u16)>), i64> {
+    let (rcvtimeo, _) = crate::net::sock_timeouts(id);
+    let deadline = if rcvtimeo > 0 {
+        ticks() + rcvtimeo / 10
+    } else {
+        u64::MAX
+    };
+    loop {
+        match crate::net::sock_recv(id, buf, peek) {
+            Ok(r) => return Ok(r),
+            Err(e) if e == crate::net::EAGAIN => {
+                if dontwait || crate::net::sock_nonblock(id) || ticks() >= deadline {
+                    return Err(crate::net::EAGAIN);
+                }
+                sleep_ms(10);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn sys_sendto(fd: u64, buf_ptr: u64, len: u64, flags: u64, addr_ptr: u64, addr_len: u64) -> i64 {
+    let id = match sock_id_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    if len > 64 * 1024 {
+        return ERR_EINVAL;
+    }
+    let dst = if addr_ptr != 0 {
+        match parse_sockaddr(addr_ptr, addr_len) {
+            Ok(a) => Some(a),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    let mut buf = alloc::vec![0u8; len as usize];
+    if !copy_from_user(&mut buf, buf_ptr, len as usize) {
+        return ERR_EFAULT;
+    }
+    let _ = flags; // MSG_NOSIGNAL etc. accepted; no signals exist
+    sock_send_blocking(id, &buf, dst)
+}
+
+fn sys_recvfrom(fd: u64, buf_ptr: u64, len: u64, flags: u64, addr_ptr: u64, len_ptr: u64) -> i64 {
+    let id = match sock_id_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    if len > 64 * 1024 {
+        return ERR_EINVAL;
+    }
+    if !validate_user_range(buf_ptr, len as usize, true) {
+        return ERR_EFAULT;
+    }
+    let peek = flags & 0x2 != 0; // MSG_PEEK
+    let dontwait = flags & 0x40 != 0; // MSG_DONTWAIT
+    let mut buf = alloc::vec![0u8; len as usize];
+    match sock_recvfrom_blocking(id, &mut buf, peek, dontwait) {
+        Ok((n, from)) => {
+            if !copy_to_user(buf_ptr, &buf[..n]) {
+                return ERR_EFAULT;
+            }
+            if addr_ptr != 0 {
+                if let Some((ip, port)) = from {
+                    let _ = write_sockaddr(addr_ptr, len_ptr, ip, port);
+                }
+            }
+            n as i64
+        }
+        Err(e) => -e,
+    }
+}
+
+/// sendmsg/recvmsg with a single flat buffer assembled from the
+/// iovec array (musl's resolver uses recvmsg for DNS answers).
+fn sys_msg(fd: u64, msg_ptr: u64, flags: u64, send: bool) -> i64 {
+    let id = match sock_id_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    // struct msghdr: name*, namelen u32 (+pad), iov*, iovlen,
+    // control*, controllen, flags i32. (x86_64 layout, 56 bytes)
+    let mut raw = [0u8; 56];
+    if !copy_from_user(&mut raw, msg_ptr, 56) {
+        return ERR_EFAULT;
+    }
+    let name_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let name_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as u64;
+    let iov_ptr = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let iov_len = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    if iov_len > 64 {
+        return ERR_EINVAL;
+    }
+    let mut iovs: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    let mut total = 0u64;
+    for i in 0..iov_len {
+        let mut entry = [0u8; 16];
+        if !copy_from_user(&mut entry, iov_ptr + i * 16, 16) {
+            return ERR_EFAULT;
+        }
+        let base = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+        total += len;
+        if total > 64 * 1024 {
+            return ERR_EINVAL;
+        }
+        iovs.push((base, len));
+    }
+    if send {
+        let dst = if name_ptr != 0 && name_len >= 16 {
+            match parse_sockaddr(name_ptr, name_len) {
+                Ok(a) => Some(a),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+        let mut buf = alloc::vec![0u8; total as usize];
+        let mut off = 0usize;
+        for (base, len) in &iovs {
+            if !copy_from_user(&mut buf[off..], *base, *len as usize) {
+                return ERR_EFAULT;
+            }
+            off += *len as usize;
+        }
+        sock_send_blocking(id, &buf, dst)
+    } else {
+        let peek = flags & 0x2 != 0;
+        let dontwait = flags & 0x40 != 0;
+        let mut buf = alloc::vec![0u8; total as usize];
+        match sock_recvfrom_blocking(id, &mut buf, peek, dontwait) {
+            Ok((n, from)) => {
+                let mut off = 0usize;
+                for (base, len) in &iovs {
+                    if off >= n {
+                        break;
+                    }
+                    let chunk = (*len as usize).min(n - off);
+                    if !copy_to_user(*base, &buf[off..off + chunk]) {
+                        return ERR_EFAULT;
+                    }
+                    off += chunk;
+                }
+                if name_ptr != 0 {
+                    if let Some((ip, port)) = from {
+                        // msg_namelen is at offset 8 (u32).
+                        let mut raw2 = [0u8; 16];
+                        raw2[0..2].copy_from_slice(&2u16.to_le_bytes());
+                        raw2[2..4].copy_from_slice(&port.to_be_bytes());
+                        raw2[4..8].copy_from_slice(&ip);
+                        let cap = (name_len as usize).min(16);
+                        if cap > 0 {
+                            let _ = copy_to_user(name_ptr, &raw2[..cap]);
+                        }
+                        let _ = copy_to_user(msg_ptr + 8, &16u32.to_le_bytes());
+                    }
+                }
+                // msg_flags = 0 (no MSG_TRUNC reporting: datagrams
+                // larger than the buffer are truncated silently,
+                // documented).
+                let _ = copy_to_user(msg_ptr + 48, &0i32.to_le_bytes());
+                n as i64
+            }
+            Err(e) => -e,
+        }
+    }
+}
+
+fn sys_setsockopt(fd: u64, level: u64, name: u64, val_ptr: u64, len: u64) -> i64 {
+    let id = match sock_id_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let mut raw = [0u8; 16];
+    let n = (len as usize).min(16);
+    if n > 0 && !copy_from_user(&mut raw, val_ptr, n) {
+        return ERR_EFAULT;
+    }
+    let value = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+    match (level, name) {
+        (1, 2) => {
+            // SO_REUSEADDR
+            if value != 0 {
+                crate::net::sock_set_reuseaddr(id);
+            }
+            0
+        }
+        (1, 6) | (1, 9) => 0, // SO_BROADCAST / SO_KEEPALIVE: accepted
+        (1, 20) | (1, 21) => {
+            // SO_RCVTIMEO / SO_SNDTIMEO (struct timeval)
+            if len < 16 {
+                return ERR_EINVAL;
+            }
+            let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let usec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+            if sec < 0 || usec < 0 {
+                return ERR_EINVAL;
+            }
+            let ms = (sec as u64) * 1000 + (usec as u64) / 1000;
+            crate::net::sock_set_timeout(id, name == 20, ms);
+            0
+        }
+        (6, 1) => 0, // TCP_NODELAY: we never Nagle-delay anyway
+        _ => -92,    // ENOPROTOOPT (incl. TCP_FASTOPEN_CONNECT,
+                     // which makes musl fall back to connect())
+    }
+}
+
+fn sys_getsockopt(fd: u64, level: u64, name: u64, val_ptr: u64, len_ptr: u64) -> i64 {
+    let id = match sock_id_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let mut cap_raw = [0u8; 4];
+    if !copy_from_user(&mut cap_raw, len_ptr, 4) {
+        return ERR_EFAULT;
+    }
+    let cap = u32::from_le_bytes(cap_raw) as usize;
+    let mut out = [0u8; 16];
+    let out_len = match (level, name) {
+        (1, 3) => {
+            // SO_TYPE
+            let ty: i32 = match crate::net::sock_kind(id) {
+                Some(crate::net::SockKind::Stream) => 1,
+                Some(crate::net::SockKind::Dgram) => 2,
+                None => return ERR_EBADF,
+            };
+            out[0..4].copy_from_slice(&ty.to_le_bytes());
+            4
+        }
+        (1, 4) => {
+            // SO_ERROR: pending async error, cleared on read.
+            let err = crate::net::sock_take_error(id) as i32;
+            out[0..4].copy_from_slice(&err.to_le_bytes());
+            4
+        }
+        (1, 20) | (1, 21) => {
+            let (rcv, snd) = crate::net::sock_timeouts(id);
+            let ms = if name == 20 { rcv } else { snd };
+            out[0..8].copy_from_slice(&((ms / 1000) as i64).to_le_bytes());
+            out[8..16].copy_from_slice(&(((ms % 1000) * 1000) as i64).to_le_bytes());
+            16
+        }
+        (1, 2) | (6, 1) => {
+            out[0..4].copy_from_slice(&1i32.to_le_bytes());
+            4
+        }
+        _ => return -92, // ENOPROTOOPT
+    };
+    let n = cap.min(out_len);
+    if n > 0 && !copy_to_user(val_ptr, &out[..n]) {
+        return ERR_EFAULT;
+    }
+    if !copy_to_user(len_ptr, &(out_len as u32).to_le_bytes()) {
+        return ERR_EFAULT;
+    }
+    0
+}
+
+/// Readiness for poll/select: (readable, writable, err, hup).
+fn fd_readiness(fd: u64) -> Option<(bool, bool, bool, bool)> {
+    match current_fd(fd)? {
+        OpenFd::Socket(id) => {
+            let p = crate::net::sock_poll(id);
+            Some((p.readable, p.writable, p.err, p.hup))
+        }
+        OpenFd::PipeRead(id) => {
+            let flags = irq_save();
+            let (len, writers) = unsafe {
+                match &(*ptr::addr_of!(PIPES))[id as usize] {
+                    Some(p) => (p.len, p.writers),
+                    None => (0, 0),
+                }
+            };
+            irq_restore(flags);
+            Some((len > 0, false, false, writers == 0))
+        }
+        OpenFd::PipeWrite(id) => {
+            let flags = irq_save();
+            let readers = unsafe {
+                match &(*ptr::addr_of!(PIPES))[id as usize] {
+                    Some(p) => p.readers,
+                    None => 0,
+                }
+            };
+            irq_restore(flags);
+            Some((false, readers > 0, readers == 0, false))
+        }
+        OpenFd::Stdin => Some((true, false, false, false)),
+        OpenFd::Stdout | OpenFd::Stderr => Some((false, true, false, false)),
+        _ => Some((true, true, false, false)),
+    }
+}
+
 fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
     let (a, b, c, d, e, _g) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
     match f.rax {
@@ -4713,6 +5330,21 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                             Some(OpenFd::Stdin) => {
                                 if events & 1 != 0 {
                                     revents |= 1;
+                                }
+                            }
+                            Some(OpenFd::Socket(id)) => {
+                                let p = crate::net::sock_poll(id);
+                                if events & 1 != 0 && p.readable {
+                                    revents |= 1; // POLLIN
+                                }
+                                if events & 4 != 0 && p.writable {
+                                    revents |= 4; // POLLOUT
+                                }
+                                if p.err {
+                                    revents |= 0x8; // POLLERR
+                                }
+                                if p.hup {
+                                    revents |= 0x10; // POLLHUP
                                 }
                             }
                             Some(_) => {
@@ -4834,14 +5466,101 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         21 => {
             // access(path, mode): existence via stat.
             match copy_path_from_user(a) {
-                Ok(path) => match crate::storage::fs_stat(&path) {
-                    Ok(_) => 0,
-                    Err(e) => e.errno(),
-                },
+                Ok(path) => {
+                    if matches!(
+                        path.as_str(),
+                        "/etc/resolv.conf"
+                            | "etc/resolv.conf"
+                            | "/etc/hosts"
+                            | "etc/hosts"
+                            | "/dev/null"
+                            | "/dev/zero"
+                    ) {
+                        0
+                    } else {
+                        match crate::storage::fs_stat(&path) {
+                            Ok(_) => 0,
+                            Err(e) => e.errno(),
+                        }
+                    }
+                }
                 Err(e) => e,
             }
         }
         22 => sys_pipe(a),                           // pipe
+        23 => {
+            // select(nfds, readfds, writefds, exceptfds, timeout):
+            // fd_set is a 128-byte bitmask; we only have 16 fds.
+            let nfds = a.min(MAX_FDS as u64);
+            let timeout_ms: i64 = if e == 0 {
+                -1
+            } else {
+                let mut raw = [0u8; 16];
+                if !copy_from_user(&mut raw, e, 16) {
+                    return ERR_EFAULT;
+                }
+                let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let usec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                sec * 1000 + usec / 1000
+            };
+            let read_set = |ptr: u64| -> Option<[u8; 16]> {
+                if ptr == 0 {
+                    return Some([0u8; 16]);
+                }
+                let mut raw = [0u8; 16];
+                if copy_from_user(&mut raw, ptr, 16) {
+                    Some(raw)
+                } else {
+                    None
+                }
+            };
+            let want_r = match read_set(b) {
+                Some(v) => v,
+                None => return ERR_EFAULT,
+            };
+            let want_w = match read_set(c) {
+                Some(v) => v,
+                None => return ERR_EFAULT,
+            };
+            let deadline = if timeout_ms < 0 {
+                u64::MAX
+            } else {
+                ticks() + (timeout_ms as u64) / 10
+            };
+            loop {
+                let mut out_r = [0u8; 16];
+                let mut out_w = [0u8; 16];
+                let mut ready = 0i64;
+                for fd in 0..nfds {
+                    let bit = 1u8 << (fd % 8);
+                    let byte = (fd / 8) as usize;
+                    let (readable, writable, err, hup) =
+                        fd_readiness(fd).unwrap_or((false, false, true, true));
+                    if want_r[byte] & bit != 0 && (readable || err || hup) {
+                        out_r[byte] |= bit;
+                        ready += 1;
+                    }
+                    if want_w[byte] & bit != 0 && (writable || err) {
+                        out_w[byte] |= bit;
+                        ready += 1;
+                    }
+                }
+                if ready > 0 || ticks() >= deadline {
+                    if b != 0 && !copy_to_user(b, &out_r) {
+                        return ERR_EFAULT;
+                    }
+                    if c != 0 && !copy_to_user(c, &out_w) {
+                        return ERR_EFAULT;
+                    }
+                    if d != 0 {
+                        let zero = [0u8; 16];
+                        let _ = copy_to_user(d, &zero);
+                    }
+                    return ready;
+                }
+                sleep_ms(10);
+            }
+        }
         24 => {
             yield_now();
             0
@@ -4865,6 +5584,68 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             0
         }
         39 => current_task_id() as i64,              // getpid
+        41 => sys_socket(a, b, c),                   // socket
+        42 => sock_connect(a, b, c),                 // connect
+        43 => sock_accept(a, b, c),                  // accept
+        44 => sys_sendto(a, b, c, d, e, _g),         // sendto
+        45 => sys_recvfrom(a, b, c, d, e, _g),       // recvfrom
+        46 => sys_msg(a, b, c, true),                // sendmsg
+        47 => sys_msg(a, b, c, false),               // recvmsg
+        48 => match sock_id_of(a) {
+            // shutdown
+            Ok(id) => match crate::net::sock_shutdown(id, b) {
+                Ok(()) => 0,
+                Err(e) => -e,
+            },
+            Err(e) => e,
+        },
+        49 => {
+            // bind
+            let id = match sock_id_of(a) {
+                Ok(i) => i,
+                Err(e) => return e,
+            };
+            match parse_sockaddr(b, c) {
+                Ok((ip, port)) => match crate::net::sock_bind(id, ip, port) {
+                    Ok(()) => 0,
+                    Err(e) => -e,
+                },
+                Err(e) => e,
+            }
+        }
+        50 => match sock_id_of(a) {
+            // listen
+            Ok(id) => match crate::net::sock_listen(id, b as i64) {
+                Ok(()) => 0,
+                Err(e) => -e,
+            },
+            Err(e) => e,
+        },
+        51 => match sock_id_of(a) {
+            // getsockname
+            Ok(id) => match crate::net::sock_addrs(id) {
+                Some((local, _)) => write_sockaddr(b, c, local.0, local.1),
+                None => ERR_EBADF,
+            },
+            Err(e) => e,
+        },
+        52 => match sock_id_of(a) {
+            // getpeername
+            Ok(id) => match crate::net::sock_addrs(id) {
+                Some((_, remote)) => {
+                    if remote.1 == 0 {
+                        -107 // ENOTCONN
+                    } else {
+                        write_sockaddr(b, c, remote.0, remote.1)
+                    }
+                }
+                None => ERR_EBADF,
+            },
+            Err(e) => e,
+        },
+        53 => ERR_ENOSYS, // socketpair: not implemented (documented)
+        54 => sys_setsockopt(a, b, c, d, e),         // setsockopt
+        55 => sys_getsockopt(a, b, c, d, e),         // getsockopt
         56 => {
             // clone: plain fork form only (flags == SIGCHLD, no
             // shared VM/stack). Threads are ENOSYS (documented).
@@ -4935,8 +5716,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.11.0",
-                "MuseOS 0.11.0 musl",
+                "0.12.0",
+                "MuseOS 0.12.0 musl+net",
                 "x86_64",
                 "(none)",
             ];
@@ -4958,8 +5739,23 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             match b {
                 1 => 0, // F_GETFD: no CLOEXEC tracking
                 2 => 0, // F_SETFD
-                3 => 2, // F_GETFL: O_RDWR-ish
-                4 => 0, // F_SETFL: O_NONBLOCK not supported, ignored
+                3 => {
+                    // F_GETFL: O_RDWR + O_NONBLOCK for sockets.
+                    let mut flags = 2i64;
+                    if let Some(OpenFd::Socket(id)) = current_fd(a) {
+                        if crate::net::sock_nonblock(id) {
+                            flags |= 0o4000;
+                        }
+                    }
+                    flags
+                }
+                4 => {
+                    // F_SETFL: O_NONBLOCK honoured for sockets.
+                    if let Some(OpenFd::Socket(id)) = current_fd(a) {
+                        crate::net::sock_set_nonblock(id, c & 0o4000 != 0);
+                    }
+                    0
+                }
                 _ => ERR_EINVAL,
             }
         }
@@ -5177,6 +5973,17 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             }
         }
         273 => 0, // set_robust_list: single thread, nothing to do
+        288 => {
+            // accept4(fd, addr, len, flags): SOCK_NONBLOCK honoured
+            // on the accepted socket.
+            let child_fd = sock_accept(a, b, c);
+            if child_fd >= 0 && d & 0o4000 != 0 {
+                if let Ok(id) = sock_id_of(child_fd as u64) {
+                    crate::net::sock_set_nonblock(id, true);
+                }
+            }
+            child_fd
+        }
         292 => {
             // dup3(old, new, flags)
             if a == b {
@@ -5320,6 +6127,44 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
                 }
             }
         }
+        SYS_SOCKET => sys_socket(f.rdi, f.rsi, f.rdx),
+        SYS_CONNECT => sock_connect(f.rdi, f.rsi, f.rdx),
+        SYS_BIND => match sock_id_of(f.rdi) {
+            Ok(id) => match parse_sockaddr(f.rsi, f.rdx) {
+                Ok((ip, port)) => match crate::net::sock_bind(id, ip, port) {
+                    Ok(()) => 0,
+                    Err(e) => -e,
+                },
+                Err(e) => e,
+            },
+            Err(e) => e,
+        },
+        SYS_LISTEN => match sock_id_of(f.rdi) {
+            Ok(id) => match crate::net::sock_listen(id, f.rsi as i64) {
+                Ok(()) => 0,
+                Err(e) => -e,
+            },
+            Err(e) => e,
+        },
+        SYS_ACCEPT => sock_accept(f.rdi, f.rsi, f.rdx),
+        SYS_SEND => sys_sendto(f.rdi, f.rsi, f.rdx, 0, 0, 0),
+        SYS_RECV => sys_recvfrom(f.rdi, f.rsi, f.rdx, 0, 0, 0),
+        SYS_SENDTO => sys_sendto(f.rdi, f.rsi, f.rdx, 0, f.r10, f.r8),
+        SYS_RECVFROM => sys_recvfrom(f.rdi, f.rsi, f.rdx, 0, f.r10, f.r8),
+        SYS_SHUTDOWN => match sock_id_of(f.rdi) {
+            Ok(id) => match crate::net::sock_shutdown(id, f.rsi) {
+                Ok(()) => 0,
+                Err(e) => -e,
+            },
+            Err(e) => e,
+        },
+        SYS_GETSOCKNAME => match sock_id_of(f.rdi) {
+            Ok(id) => match crate::net::sock_addrs(id) {
+                Some((local, _)) => write_sockaddr(f.rsi, f.rdx, local.0, local.1),
+                None => ERR_EBADF,
+            },
+            Err(e) => e,
+        },
         n => {
             crate::klog!("[user] unknown syscall {} -> ENOSYS", n);
             ERR_ENOSYS
@@ -5553,7 +6398,7 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         // canary), AT_HWCAP, AT_ENTRY, uid/gid (all zero).
         let linux = img.is_dyn && img.has_dynamic;
         let env: &[&str] = if linux {
-            &["HOME=/", "PATH=/", "MUSEOS=0.11"]
+            &["HOME=/", "PATH=/", "MUSEOS=0.12"]
         } else {
             &[]
         };
@@ -6402,7 +7247,11 @@ pub fn init(info: BootInfo) {
 
     crate::storage::init_storage();
 
+    crate::net::init_net();
+
     init_scheduler();
+
+    crate::net::start_netd();
 
     sti();
     crate::klog!("[kernel] interrupts enabled (sti) - kernel is live");

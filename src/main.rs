@@ -1,4 +1,4 @@
-//! MuseOS 0.11.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.12.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -23,6 +23,7 @@ extern crate alloc;
 mod elf;
 mod font;
 mod kernel;
+mod net;
 mod storage;
 
 use core::ffi::c_void;
@@ -717,7 +718,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.11.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.12.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -734,7 +735,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.11.0", COL_CYAN),
+        ("MuseOS 0.12.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1631,7 +1632,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.11.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.12.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
@@ -1649,6 +1650,26 @@ fn banner() {
             print(" mounted. Try 'ls', 'cat README.TXT', 'exec HELLO.ELF'.\n");
         }
         None => print("Disk: none (no virtio-blk); ls/cat/exec/rm unavailable.\n"),
+    }
+    {
+        if net::present() {
+            // DHCP usually lands in well under a second; give it a
+            // brief chance so the banner shows the real address.
+            net::wait_configured(2000);
+        }
+        let n = net::info();
+        if n.present {
+            print("Network: virtio-net ");
+            print(&net::ip_str(n.ip));
+            print(if n.configured {
+                if n.dhcp_bound { " (DHCP)" } else { " (static fallback)" }
+            } else {
+                " (DHCP pending)"
+            });
+            print(". Try 'net', 'ping 10.0.2.2', 'httpget example.com'.\n");
+        } else {
+            print("Network: none (no virtio-net device).\n");
+        }
     }
     if let Some(s) = gfx() {
         print("Graphics: GOP framebuffer ");
@@ -1705,6 +1726,12 @@ fn print_help() {
     print("  rm <file>       delete a file from the FAT disk\n");
     print("  mkdir <dir>     create a directory (8.3 name)\n");
     print("  sync            flush disk writes\n");
+    print("  net             network interface / DHCP / counters\n");
+    print("  netstat         socket table\n");
+    print("  ping <host>     ICMP echo (4 packets)\n");
+    print("  nslookup <name> DNS A-record lookup\n");
+    print("  httpget <host> [port] [path]  HTTP GET over TCP\n");
+    print("  nettest         checksum / bad-packet drop self-tests\n");
     print("  shutdown        power off (ACPI/QEMU port, alias: halt)\n");
 }
 
@@ -2033,6 +2060,184 @@ fn cmd_exec(arg: &str) {
     }
 }
 
+
+fn cmd_net() {
+    use core::fmt::Write as _;
+    let n = net::info();
+    let mut out = alloc::string::String::new();
+    if !n.present {
+        print("net: no virtio-net device (network disabled)\n");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "virtio-net mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5]
+    );
+    if n.configured {
+        let _ = writeln!(
+            out,
+            "ip {} mask {} gw {} dns {} ({})",
+            net::ip_str(n.ip),
+            net::ip_str(n.mask),
+            net::ip_str(n.gateway),
+            net::ip_str(n.dns),
+            if n.dhcp_bound { "DHCP" } else { "static fallback" }
+        );
+    } else {
+        let _ = writeln!(out, "ip: not configured yet (DHCP in progress)");
+    }
+    let _ = writeln!(
+        out,
+        "frames rx {} tx {} dropped {} bad-checksum {}",
+        n.rx_frames, n.tx_frames, n.rx_dropped, n.bad_csum
+    );
+    print(&out);
+}
+
+fn cmd_netstat() {
+    use core::fmt::Write as _;
+    let rows = net::socket_table();
+    if rows.is_empty() {
+        print("netstat: no sockets\n");
+        return;
+    }
+    let mut out = alloc::string::String::new();
+    let _ = writeln!(out, " ID PROTO STATE        LOCAL                REMOTE");
+    for (id, proto, state, local, remote) in rows {
+        let _ = writeln!(
+            out,
+            " {:<3} {:<5} {:<12} {}:{}  {}:{}",
+            id,
+            proto,
+            state,
+            net::ip_str(local.0),
+            local.1,
+            net::ip_str(remote.0),
+            remote.1
+        );
+    }
+    print(&out);
+}
+
+fn resolve_host(arg: &str) -> Option<net::Ip> {
+    if let Some(ip) = net::parse_ip(arg) {
+        return Some(ip);
+    }
+    match net::dns_resolve(arg) {
+        Ok(ip) => {
+            print(arg);
+            print(" -> ");
+            print(&net::ip_str(ip));
+            print("\n");
+            Some(ip)
+        }
+        Err(why) => {
+            print("dns: ");
+            print(arg);
+            print(": ");
+            print(why);
+            print("\n");
+            None
+        }
+    }
+}
+
+fn cmd_ping(arg: &str) {
+    let host = arg.split_whitespace().next().unwrap_or("");
+    if host.is_empty() {
+        print("usage: ping <host|ip>\n");
+        return;
+    }
+    let ip = match resolve_host(host) {
+        Some(ip) => ip,
+        None => return,
+    };
+    let mut ok = 0;
+    for seq in 1..=4 {
+        print("ping ");
+        print(&net::ip_str(ip));
+        print(" seq=");
+        print_u64(seq);
+        match net::ping(ip, 2000) {
+            Ok(ms) => {
+                ok += 1;
+                print(" reply time=");
+                print_u64(ms);
+                print("ms\n");
+            }
+            Err(why) => {
+                print(" ");
+                print(why);
+                print("\n");
+            }
+        }
+        if seq < 4 {
+            kernel::sleep_ms(200);
+        }
+    }
+    print("ping: ");
+    print_u64(ok);
+    print("/4 replies\n");
+}
+
+fn cmd_nslookup(arg: &str) {
+    let name = arg.split_whitespace().next().unwrap_or("");
+    if name.is_empty() {
+        print("usage: nslookup <name>\n");
+        return;
+    }
+    let _ = resolve_host(name);
+}
+
+fn cmd_httpget(arg: &str) {
+    let mut parts = arg.split_whitespace();
+    let host = match parts.next() {
+        Some(h) => h,
+        None => {
+            print("usage: httpget <host> [port] [path]\n");
+            return;
+        }
+    };
+    let mut port: u16 = 80;
+    let mut path = "/";
+    for part in parts {
+        if part.starts_with('/') {
+            path = part;
+        } else if let Ok(p) = part.parse::<u16>() {
+            port = p;
+        }
+    }
+    let ip = match resolve_host(host) {
+        Some(ip) => ip,
+        None => return,
+    };
+    print("GET http://");
+    print(host);
+    print(":");
+    print_u64(port as u64);
+    print(path);
+    print(" ...\n");
+    match net::http_get(ip, port, host, path) {
+        Ok((first_line, total, _preview)) => {
+            set_color(COL_GREEN);
+            print(&first_line);
+            print("\n");
+            set_color(COL_WHITE);
+            print("httpget: ");
+            print_u64(total as u64);
+            print(" bytes received\n");
+        }
+        Err(why) => {
+            set_color(COL_YELLOW);
+            print("httpget failed: ");
+            print(why);
+            print("\n");
+            set_color(COL_WHITE);
+        }
+    }
+}
+
 fn run_command(line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -2051,7 +2256,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.11.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.12.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -2298,6 +2503,17 @@ fn run_command(line: &str) {
             Ok(()) => print("disk flushed.\n"),
             Err(why) => print_fs_error("sync", why),
         },
+        "net" => cmd_net(),
+        "netstat" => cmd_netstat(),
+        "ping" => cmd_ping(arg),
+        "nslookup" => cmd_nslookup(arg),
+        "httpget" => cmd_httpget(arg),
+        "nettest" => {
+            for line in net::nettest() {
+                print(&line);
+                print("\n");
+            }
+        }
         "reboot" => {
             print("Rebooting...\n");
             kernel::reboot();
@@ -2448,7 +2664,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.11.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.12.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

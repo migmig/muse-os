@@ -1,10 +1,10 @@
-# MuseOS 0.11.0 — Rust로 만든 진짜 커널
+# MuseOS 0.12.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
 자체 커널로 기계를 인수합니다. 외부 크레이트는 하나도 쓰지 않습니다.
 
-![MuseOS 부팅 화면](boot-screenshot-sh.png)
+![MuseOS 네트워크 화면](boot-screenshot-net.png)
 
 ## 부팅 흐름
 
@@ -71,7 +71,21 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    AT_HWCAP, AT_ENTRY, uid/gid(전부 0)가 들어갑니다. 디스크의
    `helloc`(printf/malloc/TLS/time/uname/readdir, 검사 23개),
    `cfile`(stdio 파일 IO + fork/pipe/waitpid + WC exec, 검사
-   18개), `wc`(C판 coreutils, `seq 20 | wc`)가 데모입니다.
+   18개), `wc`(C판 coreutils, `seq 20 | wc`),
+   `netdemo`(소켓 검사 11개)가 데모입니다.
+10. **네트워크 (virtio-net + TCP/IP)**: PCI에서 레거시 virtio-net을
+   찾아 RX/TX split virtqueue를 폴링하는 `netd` 커널 스레드가
+   Ethernet/ARP/IPv4/ICMP, DHCP 클라이언트, UDP, DNS A 레코드
+   해석(CNAME 추적 포함), TCP 클라이언트/서버를 직접 구현합니다.
+   QEMU user networking(slirp)에서는 DHCP로 보통
+   `10.0.2.15/24`, 게이트웨이 `10.0.2.2`, DNS `10.0.2.3`을 받고,
+   DHCP가 끝내 실패하면 같은 값을 정적 폴백으로 쓰되 `net`
+   명령에 `static fallback`이라고 정직하게 표시합니다. TCP는
+   handshake, 순서 보장, 고정 RTO 재전송과 중복 ACK 기반 빠른
+   재전송, FIN 종료, listen/accept를 지원하지만 혼잡 제어,
+   윈도우 스케일링, SACK, 타임스탬프는 없습니다. 수신 체크섬이
+   틀린 IP/TCP/UDP 패킷은 버립니다. NIC가 없으면 네트워크만
+   비활성화되고 나머지 기능은 그대로 동작합니다.
 
 ## 명령어
 
@@ -92,8 +106,28 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `exit`로 커널 셸 복귀)
 `rm <파일>`(파일 삭제) `mkdir <디렉터리>`(8.3 이름으로 생성)
 `sync`(디스크 쓰기 flush)
+`net`(MAC/IP/DHCP 상태와 프레임·체크섬 카운터) `netstat`(소켓 표)
+`ping <호스트|IP>`(ICMP echo 4회) `nslookup <이름>`(DNS A 조회)
+`httpget <호스트> [포트] [경로]`(TCP HTTP GET 상태줄·바이트 수)
+`nettest`(체크섬 known-answer와 잘못된 체크섬 패킷 드롭 검사)
 `reboot`(PS/2 컨트롤러 리셋)
 `shutdown`(ACPI/QEMU 전원 포트)
+
+네트워크 확인법: `make run`은 기본으로 QEMU user networking과
+레거시 `virtio-net-pci`를 붙입니다. 부팅 배너와 `net`에서 DHCP
+주소(보통 `10.0.2.15`, 게이트웨이 `10.0.2.2`, DNS `10.0.2.3`)를
+확인하고, `ping 10.0.2.2`, `nslookup example.com`,
+`httpget example.com`, `nettest`를 실행할 수 있습니다. 유저 셸의
+`netdemo`는 수정하지 않은 musl의 `getaddrinfo()`와 BSD 소켓으로
+UDP DNS, TCP HTTP GET, 루프백 listen/accept/echo, 닫힌 포트
+`ECONNREFUSED`, NXDOMAIN까지 11개 검사를 셉니다.
+`netdemo http <호스트> <포트> /`, `netdemo dns <이름>`,
+`netdemo serve <포트>`(TCP 서버) 모드도 있습니다. 호스트에서
+게스트 서버로 접속하려면 예를 들어
+`NET=none make run QEMU_ARGS="-netdev user,id=net0,hostfwd=tcp::18080-:8080 -device virtio-net-pci,netdev=net0,disable-modern=on"`
+로 실행한 뒤 게스트에서 `netdemo serve 8080`, 호스트에서
+`curl http://127.0.0.1:18080/`를 사용합니다. NIC 없이 부팅하려면
+`NET=none make run`입니다.
 
 선점 확인법: `spawn` 후 `ps`를 몇 번 실행하면, yield를 전혀 하지 않는
 alpha/beta 양쪽의 PROGRESS 카운터가 모두 증가하고 sleeper가 1초마다
@@ -175,6 +209,17 @@ argv[0]로 분기)이며, `.ELF` 접미사와 대소문자는 생략 가능합�
 | 23 | dup | old | 가장 낮은 빈 fd / -9 EBADF |
 | 24 | dup2 | old, new | new / -9 EBADF (new는 먼저 닫힘) |
 | 25 | getppid | - | 부모 태스크 id (0=커널이 띄움/재부모화됨) |
+| 26 | socket | domain, type, protocol | fd / -errno (AF_INET, SOCK_STREAM/DGRAM) |
+| 27 | connect | fd, sockaddr_in*, len | 0 / -errno (TCP 블로킹, UDP는 피어 설정) |
+| 28 | bind | fd, sockaddr_in*, len | 0 / -errno |
+| 29 | listen | fd, backlog | 0 / -errno |
+| 30 | accept | fd, sockaddr_in*, len* | 새 fd / -errno |
+| 31 | send | fd, buf, len | 보낸 바이트 수 / -errno |
+| 32 | recv | fd, buf, len | 받은 바이트 수(0=EOF) / -errno |
+| 33 | sendto | fd, buf, len, sockaddr_in*(r10), addrlen(r8) | 보낸 바이트 수 / -errno |
+| 34 | recvfrom | fd, buf, len, sockaddr_in*(r10), len*(r8) | 받은 바이트 수 / -errno |
+| 35 | shutdown | fd, how(0/1/2) | 0 / -errno |
+| 36 | getsockname | fd, sockaddr_in*, len* | 0 / -errno |
 
 파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 stdin(키보드,
 블로킹 읽기; 셸과 키보드 링을 공유)/stdout/stderr로 시작합니다.
@@ -208,7 +253,10 @@ ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
 access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
 nanosleep, getpid/getppid/gettid, clone(SIGCHLD 형태만 = fork,
 스레드는 ENOSYS)/fork/vfork/execve(envp 무시)/exit/exit_group,
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.11.0"),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.12.0"),
+select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
+recvmsg/shutdown/bind/listen/getsockname/getpeername/
+setsockopt/getsockopt(최소 옵션),
 fcntl(최소), fsync/fdatasync(write-through라 no-op), getcwd("/"),
 chdir(루트만), mkdir/mkdirat, unlink/unlinkat, readlink(EINVAL),
 gettimeofday/time/clock_gettime/clock_getres(RTC+PIT, 10ms 입자),
@@ -216,10 +264,11 @@ getuid 계열(전부 0), sigaltstack/prctl(무시), arch_prctl(FS),
 futex(단일 스레드 근사: 값 불일치 EAGAIN, 아니면 짧게 자고
 spurious wakeup), getdents64, set_tid_address, set_robust_list,
 prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
-암호용 아님), /dev/null·/dev/zero. 모르는 번호는 -ENOSYS를
-반환하고 시리얼에 로그를 남깁니다. 환경 변수는 HOME=/, PATH=/,
-MUSEOS=0.11이 들어갑니다. mremap은 ENOMEM, ftruncate·소켓·
-파일 mmap은 미지원입니다.
+암호용 아님), /dev/null·/dev/zero, 커널이 현재 네트워크 설정으로
+생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용).
+모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
+환경 변수는 HOME=/, PATH=/, MUSEOS=0.12가 들어갑니다.
+mremap은 ENOMEM, ftruncate·파일 mmap·socketpair는 미지원입니다.
 
 유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
 검증한 뒤 물리 주소로 복사합니다. 커널 포인터를 넘기면 폴트가 아니라
@@ -280,7 +329,8 @@ make userland # 유저랜드 ELF(hello/filedemo/sh/tools + C/musl)만 빌드
 make c-userland # C + musl 데모만 빌드 (Linux x86_64 + gcc 필요)
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
-make run      # QEMU + UEFI 펌웨어로 부팅 (virtio-blk 데이터 디스크 포함)
+make run      # QEMU + UEFI 부팅 (virtio-blk + virtio-net user 네트워크)
+NET=none make run # NIC 없이 부팅
 make clean    # 빌드 산출물 삭제
 make help     # 도움말
 ```
@@ -333,6 +383,9 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 - `src/storage.rs` — PCI 열거, 레거시 virtio-blk 드라이버(폴링,
   읽기/쓰기/flush), FAT12/16/32 파서+라이터 (LFN 읽기, 서브디렉터리,
   MBR 파티션, 클러스터 할당/해제, 파일 생성·성장·삭제, mkdir)
+- `src/net.rs` — 레거시 virtio-net 드라이버(폴링 RX/TX virtqueue),
+  Ethernet/ARP/IPv4/ICMP, DHCP, UDP/DNS, TCP 클라이언트/서버,
+  소켓 테이블과 체크섬/드롭 카운터
 - `userland/hello/` — 링 3 유저 프로그램 (Rust no_std, 자체 링커
   스크립트, syscall 래퍼, brk free-list 힙). 빌드 산출물
   `userland/hello.elf`는 커널에 내장되며 git에는 넣지 않습니다
@@ -344,14 +397,15 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   내장되고 `SH.ELF`로 디스크에도 들어갑니다
 - `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
   argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
-- `userland/c/` — C 데모 3개 (helloc/cfile/wc). musl 1.2.5 정적
-  PIE로 링크돼 HELLOC/CFILE/WC.ELF로 디스크에 들어갑니다.
+- `userland/c/` — C 데모 4개 (helloc/cfile/wc/netdemo). musl 1.2.5
+  정적 PIE로 링크돼 HELLOC/CFILE/WC/NETDEMO.ELF로 디스크에
+  들어갑니다.
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
-  SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC.ELF, README.TXT,
+  SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO.ELF, README.TXT,
   long-name.txt, BIN/)를
   만드는 Python 스크립트
 
@@ -379,15 +433,20 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   2개 고정, 크기 조절·최대화 없음. 휠은 `mouse` 명령의
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
-  스레드(pthread), 시그널 전달, 동적 링킹, 소켓, 파일 mmap,
+  스레드(pthread), 시그널 전달, 동적 링킹, 파일 mmap,
   posix_spawn(CLONE_VM), cwd/dirfd 상대 경로가 없습니다.
   PROT_NONE 매핑은 x86에 읽기 비트가 없어 실제로는 읽힙니다.
   mmap은 bump 할당이라 munmap한 공간을 재사용하지 않고,
   유저 스택은 32KiB 고정입니다. getrandom은 암호용이 아닙니다
-- 네트워크 없음
+- 네트워크는 단일 레거시 virtio-net 인터페이스와 IPv4만 지원합니다.
+  IPv6, IP 단편화/재조립, TLS, TCP 혼잡 제어·윈도우 스케일링·
+  SACK·타임스탬프가 없고, 순서가 어긋난 TCP 데이터는 버려
+  재전송을 유도합니다. 소켓은 최대 16개, TCP 송수신 버퍼는
+  각각 16KiB이며 블로킹 대기는 10ms sleep 폴링입니다.
+  `socketpair`와 `MSG_TRUNC` 보고는 미지원입니다.
 - 프레임 할당자는 4GiB까지의 물리 메모리만 관리
 
 ## 다음 단계 로드맵
 
-virtio-net + TCP/IP → 시그널 + 작업 제어 →
-커널 고위 주소 매핑 → APIC 타이머 → 우선순위/멀티코어(SMP) 스케줄링
+시그널 + 작업 제어 → 커널 고위 주소 매핑 →
+APIC 타이머 → 우선순위/멀티코어(SMP) 스케줄링

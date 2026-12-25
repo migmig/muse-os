@@ -1,0 +1,3295 @@
+//! Network stack: legacy virtio-net driver (polling, split
+//! virtqueues) + Ethernet / ARP / IPv4 / ICMP / UDP / DHCP / DNS /
+//! TCP, written from scratch with no external crates.
+//!
+//! Design notes (honest scope):
+//! - One interface, IPv4 only, no fragmentation/reassembly (frames
+//!   over the MTU are dropped), no IPv6, no TLS.
+//! - A kernel thread (`netd`) polls the RX queue every 10 ms and
+//!   drives DHCP + TCP retransmit timers; socket syscalls also poll
+//!   opportunistically. Blocking is sleep-polling like pipes.
+//! - TCP is a minimal client+server: 3-way handshake, in-order
+//!   delivery (out-of-order segments are dropped and the peer
+//!   retransmits), fixed-RTO retransmission with exponential
+//!   backoff, fast retransmit on 3 duplicate ACKs, FIN close both
+//!   ways, short TIME_WAIT. No congestion control, no window
+//!   scaling/SACK/timestamps; the advertised window is the free
+//!   space in a 16 KiB receive buffer.
+//! - All state sits behind one spinlock (single CPU). The lock is
+//!   never held while sleeping; waiters drop it and sleep-poll.
+//! - Everything arriving from the wire is treated as hostile:
+//!   lengths, checksums and header fields are validated before use
+//!   and bad packets are counted and dropped, never panicked on.
+//! - Without a virtio-net device the stack stays disabled and the
+//!   rest of the system is unaffected.
+
+use crate::kernel::{alloc_frames, inb, inw, outb, outw, sleep_ms, ticks};
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ptr;
+use core::sync::atomic::{fence, AtomicBool, Ordering};
+
+// ---------------------------------------------------------------------------
+// Errno values (Linux numbering, returned negated by the syscall layer)
+// ---------------------------------------------------------------------------
+
+pub const EAGAIN: i64 = 11;
+pub const EINVAL: i64 = 22;
+pub const EPIPE: i64 = 32;
+pub const ENOTSOCK: i64 = 88;
+pub const EDESTADDRREQ: i64 = 89;
+pub const EMSGSIZE: i64 = 90;
+pub const EADDRINUSE: i64 = 98;
+pub const EADDRNOTAVAIL: i64 = 99;
+pub const ENETDOWN: i64 = 100;
+pub const ENETUNREACH: i64 = 101;
+pub const ECONNABORTED: i64 = 103;
+pub const ECONNRESET: i64 = 104;
+pub const ENOBUFS: i64 = 105;
+pub const EISCONN: i64 = 106;
+pub const ETIMEDOUT: i64 = 110;
+pub const ECONNREFUSED: i64 = 111;
+pub const EALREADY: i64 = 114;
+
+pub type Ip = [u8; 4];
+pub const IP_ANY: Ip = [0, 0, 0, 0];
+pub const IP_BROADCAST: Ip = [255, 255, 255, 255];
+pub const IP_LOOPBACK: Ip = [127, 0, 0, 1];
+
+pub fn ip_str(ip: Ip) -> String {
+    let mut s = String::new();
+    for (i, octet) in ip.iter().enumerate() {
+        if i > 0 {
+            s.push('.');
+        }
+        // Small hand-rolled itoa; the shell has its own printers but
+        // the net stack formats addresses for logs and tools.
+        let mut n = *octet;
+        let mut digits = [0u8; 3];
+        let mut len = 0;
+        loop {
+            digits[len] = b'0' + (n % 10);
+            len += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for j in (0..len).rev() {
+            s.push(digits[j] as char);
+        }
+    }
+    s
+}
+
+pub fn parse_ip(s: &str) -> Option<Ip> {
+    let mut ip = [0u8; 4];
+    let mut parts = s.split('.');
+    for slot in ip.iter_mut() {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        let mut v: u32 = 0;
+        for ch in part.bytes() {
+            if !ch.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (ch - b'0') as u32;
+        }
+        if v > 255 {
+            return None;
+        }
+        *slot = v as u8;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ip)
+}
+
+fn is_loopback(ip: Ip) -> bool {
+    ip[0] == 127
+}
+
+/// Internet checksum (RFC 1071) over a byte slice.
+fn csum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += (last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Checksum over pseudo-header + segment (TCP/UDP).
+fn csum_pseudo(src: Ip, dst: Ip, proto: u8, segment: &[u8]) -> u16 {
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src);
+    pseudo[4..8].copy_from_slice(&dst);
+    pseudo[9] = proto;
+    pseudo[10..12].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+    let mut sum: u32 = 0;
+    for data in [&pseudo[..], segment] {
+        let mut chunks = data.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            sum += (last as u32) << 8;
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn be16(b: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([b[off], b[off + 1]])
+}
+
+fn put_be16(b: &mut [u8], off: usize, v: u16) {
+    b[off..off + 2].copy_from_slice(&v.to_be_bytes());
+}
+
+fn put_be32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// PCI config space (mechanism #1) — same approach as storage.rs
+// ---------------------------------------------------------------------------
+
+#[inline]
+unsafe fn inl(port: u16) -> u32 {
+    let v: u32;
+    core::arch::asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack));
+    v
+}
+
+#[inline]
+unsafe fn outl(port: u16, val: u32) {
+    core::arch::asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack));
+}
+
+fn pci_addr(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    0x8000_0000
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | ((off as u32) & 0xFC)
+}
+
+fn pci_read32(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    unsafe {
+        outl(0xCF8, pci_addr(bus, dev, func, off));
+        inl(0xCFC)
+    }
+}
+
+fn pci_write32(bus: u8, dev: u8, func: u8, off: u8, val: u32) {
+    unsafe {
+        outl(0xCF8, pci_addr(bus, dev, func, off));
+        outl(0xCFC, val);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy virtio-net (transitional device, I/O BAR, split virtqueues)
+// Queue 0 = RX, queue 1 = TX. No interrupts: RX is polled by netd,
+// TX completes synchronously by polling the used ring.
+// ---------------------------------------------------------------------------
+
+const VIRTIO_VENDOR: u16 = 0x1AF4;
+const VIRTIO_NET_LEGACY: u16 = 0x1000;
+const VIRTIO_NET_MODERN: u16 = 0x1041;
+
+const VIRTIO_STATUS_ACK: u8 = 1;
+const VIRTIO_STATUS_DRIVER: u8 = 2;
+const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
+const VIRTIO_STATUS_FAILED: u8 = 128;
+
+const VRING_DESC_F_WRITE: u16 = 2;
+
+/// virtio_net_hdr (legacy, no MRG_RXBUF): flags, gso_type, hdr_len,
+/// gso_size, csum_start, csum_offset.
+const NET_HDR_LEN: usize = 10;
+const RX_BUFS: usize = 32;
+const RX_BUF_LEN: usize = 2048;
+const TX_BUF_LEN: usize = 2048;
+/// Ethernet payload we are willing to emit (no fragmentation).
+pub const MTU: usize = 1500;
+
+struct VirtQueue {
+    queue_size: u16,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    avail_idx: u16,
+    used_idx: u16,
+}
+
+impl VirtQueue {
+    fn put_desc(&self, i: usize, addr: u64, len: u32, flags: u16, next: u16) {
+        unsafe {
+            let d = (self.desc as *mut u8).add(i * 16);
+            ptr::write_unaligned(d as *mut u64, addr);
+            ptr::write_unaligned(d.add(8) as *mut u32, len);
+            ptr::write_unaligned(d.add(12) as *mut u16, flags);
+            ptr::write_unaligned(d.add(14) as *mut u16, next);
+        }
+    }
+
+    /// Publish descriptor `head` on the available ring.
+    fn submit(&mut self, head: u16) {
+        unsafe {
+            let avail = self.avail as *mut u8;
+            ptr::write_unaligned(avail as *mut u16, 1); // flags: no interrupts
+            let slot = (self.avail_idx % self.queue_size) as usize;
+            ptr::write_unaligned(avail.add(4 + slot * 2) as *mut u16, head);
+            fence(Ordering::SeqCst);
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            ptr::write_unaligned(avail.add(2) as *mut u16, self.avail_idx);
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Pop one used entry: (descriptor id, bytes written by device).
+    fn poll_used(&mut self) -> Option<(u16, u32)> {
+        let used_idx = unsafe { ptr::read_volatile((self.used + 2) as *const u16) };
+        if used_idx == self.used_idx {
+            return None;
+        }
+        let slot = (self.used_idx % self.queue_size) as usize;
+        let (id, len) = unsafe {
+            let e = (self.used as *const u8).add(4 + slot * 8);
+            (
+                ptr::read_unaligned(e as *const u32) as u16,
+                ptr::read_unaligned(e.add(4) as *const u32),
+            )
+        };
+        fence(Ordering::SeqCst);
+        self.used_idx = self.used_idx.wrapping_add(1);
+        Some((id, len))
+    }
+}
+
+struct VirtioNet {
+    io_base: u16,
+    mac: [u8; 6],
+    rx: VirtQueue,
+    tx: VirtQueue,
+    rx_bufs: u64, // RX_BUFS * RX_BUF_LEN DMA area
+    tx_buf: u64,  // one TX_BUF_LEN DMA buffer
+}
+
+impl VirtioNet {
+    fn reg8(&self, off: u16) -> u8 {
+        unsafe { inb(self.io_base + off) }
+    }
+    fn set_reg8(&self, off: u16, v: u8) {
+        unsafe { outb(self.io_base + off, v) }
+    }
+    fn reg16(&self, off: u16) -> u16 {
+        unsafe { inw(self.io_base + off) }
+    }
+    fn set_reg16(&self, off: u16, v: u16) {
+        unsafe { outw(self.io_base + off, v) }
+    }
+    fn reg32(&self, off: u16) -> u32 {
+        unsafe { inl(self.io_base + off) }
+    }
+    fn set_reg32(&self, off: u16, v: u32) {
+        unsafe { outl(self.io_base + off, v) }
+    }
+
+    fn notify(&self, queue: u16) {
+        self.set_reg16(0x10, queue); // QUEUE_NOTIFY
+    }
+
+    /// Transmit one Ethernet frame. Synchronous: submits descriptor
+    /// 0 and spin-polls the used ring (bounded). The caller holds
+    /// the net lock, so TX never races itself.
+    fn transmit(&mut self, frame: &[u8]) -> bool {
+        if frame.len() + NET_HDR_LEN > TX_BUF_LEN {
+            return false;
+        }
+        unsafe {
+            let buf = self.tx_buf as *mut u8;
+            ptr::write_bytes(buf, 0, NET_HDR_LEN); // no offloads
+            ptr::copy_nonoverlapping(frame.as_ptr(), buf.add(NET_HDR_LEN), frame.len());
+        }
+        self.tx.put_desc(
+            0,
+            self.tx_buf,
+            (NET_HDR_LEN + frame.len()) as u32,
+            0,
+            0,
+        );
+        self.tx.submit(0);
+        self.notify(1);
+        let mut spins = 0u64;
+        loop {
+            if self.tx.poll_used().is_some() {
+                let _ = self.reg8(0x13); // clear ISR
+                return true;
+            }
+            spins += 1;
+            if spins > 50_000_000 {
+                crate::klog!("[net] virtio-net TX timeout");
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn post_rx(&mut self, id: u16) {
+        let addr = self.rx_bufs + id as u64 * RX_BUF_LEN as u64;
+        self.rx.put_desc(id as usize, addr, RX_BUF_LEN as u32, VRING_DESC_F_WRITE, 0);
+        self.rx.submit(id);
+    }
+}
+
+fn setup_queue(dev: &VirtioNet, index: u16) -> Result<VirtQueue, &'static str> {
+    dev.set_reg16(0x0E, index); // QUEUE_SEL
+    let qsize = dev.reg16(0x0C); // QUEUE_NUM
+    if qsize == 0 || qsize > 1024 || !qsize.is_power_of_two() {
+        return Err("bad virtqueue size");
+    }
+    let desc_bytes = 16 * qsize as u64;
+    let avail_bytes = 6 + 2 * qsize as u64;
+    let used_off = (desc_bytes + avail_bytes + 4095) & !4095;
+    let used_bytes = 6 + 8 * qsize as u64;
+    let pages = ((used_off + used_bytes + 4095) / 4096) as usize;
+    let vring = alloc_frames(pages).ok_or("out of frames for virtqueue")?;
+    unsafe { ptr::write_bytes(vring as *mut u8, 0, pages * 4096) };
+    dev.set_reg32(0x08, (vring >> 12) as u32); // QUEUE_PFN
+    Ok(VirtQueue {
+        queue_size: qsize,
+        desc: vring,
+        avail: vring + desc_bytes,
+        used: vring + used_off,
+        avail_idx: 0,
+        used_idx: 0,
+    })
+}
+
+fn virtio_net_init(bus: u8, dev: u8, func: u8) -> Result<VirtioNet, &'static str> {
+    let bar0 = pci_read32(bus, dev, func, 0x10);
+    if bar0 & 1 == 0 {
+        return Err("virtio BAR0 is not I/O space");
+    }
+    let io_base = (bar0 & 0xFFFC) as u16;
+    if io_base == 0 {
+        return Err("virtio BAR0 unassigned");
+    }
+    // I/O space + bus mastering (DMA), INTx disabled: we poll.
+    let cmd = pci_read32(bus, dev, func, 0x04);
+    pci_write32(bus, dev, func, 0x04, cmd | (1 << 0) | (1 << 2) | (1 << 10));
+
+    // Placeholder queues, replaced below once the device is reset.
+    let empty_q = VirtQueue {
+        queue_size: 0,
+        desc: 0,
+        avail: 0,
+        used: 0,
+        avail_idx: 0,
+        used_idx: 0,
+    };
+    let mut nic = VirtioNet {
+        io_base,
+        mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+        rx: VirtQueue { ..empty_q },
+        tx: empty_q,
+        rx_bufs: 0,
+        tx_buf: 0,
+    };
+
+    nic.set_reg8(0x12, 0); // reset
+    let mut spins = 0;
+    while nic.reg8(0x12) != 0 {
+        spins += 1;
+        if spins > 1_000_000 {
+            return Err("virtio reset timeout");
+        }
+        core::hint::spin_loop();
+    }
+    nic.set_reg8(0x12, VIRTIO_STATUS_ACK);
+    nic.set_reg8(0x12, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
+
+    // Features: accept only VIRTIO_NET_F_MAC (bit 5). Everything
+    // else (checksum/GSO offloads, MRG_RXBUF, control queue, ...)
+    // stays off, so frames arrive whole with a 10-byte header.
+    let host_features = nic.reg32(0x00);
+    let guest_features = host_features & (1 << 5);
+    nic.set_reg32(0x04, guest_features);
+    if guest_features != 0 {
+        // Device config at BAR+0x14: mac[6], status u16.
+        for i in 0..6 {
+            nic.mac[i] = nic.reg8(0x14 + i as u16);
+        }
+    }
+    crate::klog!(
+        "[net] virtio-net at {:02x}:{:02x}.{} io={:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} host_features={:#x}",
+        bus, dev, func, io_base,
+        nic.mac[0], nic.mac[1], nic.mac[2], nic.mac[3], nic.mac[4], nic.mac[5],
+        host_features
+    );
+
+    nic.rx = setup_queue(&nic, 0)?;
+    nic.tx = setup_queue(&nic, 1)?;
+    if (nic.rx.queue_size as usize) < RX_BUFS {
+        nic.set_reg8(0x12, VIRTIO_STATUS_FAILED);
+        return Err("RX queue smaller than buffer count");
+    }
+    nic.rx_bufs = alloc_frames(RX_BUFS * RX_BUF_LEN / 4096).ok_or("out of frames for RX")?;
+    nic.tx_buf = alloc_frames(1).ok_or("out of frames for TX")?;
+    unsafe {
+        ptr::write_bytes(nic.rx_bufs as *mut u8, 0, RX_BUFS * RX_BUF_LEN);
+        ptr::write_bytes(nic.tx_buf as *mut u8, 0, 4096);
+    }
+    for id in 0..RX_BUFS as u16 {
+        nic.post_rx(id);
+    }
+    nic.set_reg8(
+        0x12,
+        VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK,
+    );
+    nic.notify(0);
+    crate::klog!(
+        "[net] queues rx={} tx={}, {} RX buffers posted",
+        nic.rx.queue_size, nic.tx.queue_size, RX_BUFS
+    );
+    Ok(nic)
+}
+
+fn find_virtio_net() -> Option<VirtioNet> {
+    let mut modern_seen = false;
+    for bus in 0..=7u8 {
+        for dev in 0..32u8 {
+            let id0 = pci_read32(bus, dev, 0, 0);
+            if id0 == 0xFFFF_FFFF {
+                continue;
+            }
+            let header_type = (pci_read32(bus, dev, 0, 0x0C) >> 16) as u8;
+            let funcs = if header_type & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = pci_read32(bus, dev, func, 0);
+                if id == 0xFFFF_FFFF {
+                    continue;
+                }
+                let vendor = id as u16;
+                let device = (id >> 16) as u16;
+                if vendor != VIRTIO_VENDOR {
+                    continue;
+                }
+                if device == VIRTIO_NET_MODERN {
+                    modern_seen = true;
+                    continue;
+                }
+                if device != VIRTIO_NET_LEGACY {
+                    continue;
+                }
+                crate::klog!(
+                    "[pci] found virtio-net (legacy) at {:02x}:{:02x}.{}",
+                    bus, dev, func
+                );
+                match virtio_net_init(bus, dev, func) {
+                    Ok(nic) => return Some(nic),
+                    Err(why) => {
+                        crate::klog!("[net] init failed: {}", why);
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    if modern_seen {
+        crate::klog!(
+            "[net] only modern (1.0) virtio-net found; use -device virtio-net-pci,disable-modern=on"
+        );
+    } else {
+        crate::klog!("[net] no virtio-net device on PCI bus (network disabled)");
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Stack state
+// ---------------------------------------------------------------------------
+
+const MAX_SOCKETS: usize = 16;
+const TCP_RX_CAP: usize = 16 * 1024;
+const TCP_TX_CAP: usize = 16 * 1024;
+const UDP_RX_QUEUE: usize = 16;
+const RTO_INIT_TICKS: u64 = 100; // 1 s at 100 Hz
+const RTO_MAX_TICKS: u64 = 800;
+const TCP_MAX_RETRIES: u32 = 8;
+const TIME_WAIT_TICKS: u64 = 100; // 1 s (short, documented)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SockKind {
+    Stream,
+    Dgram,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcpState {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    Closing,
+    CloseWait,
+    LastAck,
+    TimeWait,
+}
+
+impl TcpState {
+    fn name(self) -> &'static str {
+        match self {
+            TcpState::Closed => "CLOSED",
+            TcpState::Listen => "LISTEN",
+            TcpState::SynSent => "SYN-SENT",
+            TcpState::SynReceived => "SYN-RECEIVED",
+            TcpState::Established => "ESTABLISHED",
+            TcpState::FinWait1 => "FIN-WAIT-1",
+            TcpState::FinWait2 => "FIN-WAIT-2",
+            TcpState::Closing => "CLOSING",
+            TcpState::CloseWait => "CLOSE-WAIT",
+            TcpState::LastAck => "LAST-ACK",
+            TcpState::TimeWait => "TIME-WAIT",
+        }
+    }
+}
+
+struct UdpDatagram {
+    src_ip: Ip,
+    src_port: u16,
+    data: Vec<u8>,
+}
+
+struct Socket {
+    kind: SockKind,
+    /// fd references (dup/fork add, close/exit remove). The accept
+    /// queue holds one reference for queued children.
+    refs: u32,
+    nonblock: bool,
+    local_ip: Ip,
+    local_port: u16,
+    remote_ip: Ip,
+    remote_port: u16,
+    udp_connected: bool,
+    udp_rx: VecDeque<UdpDatagram>,
+    // TCP
+    state: TcpState,
+    iss: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    peer_mss: usize,
+    peer_wnd: u32,
+    /// Unacknowledged + unsent data; byte 0 is sequence tx_buf_seq.
+    tx_buf: Vec<u8>,
+    tx_buf_seq: u32,
+    rx_buf: VecDeque<u8>,
+    rx_eof: bool,
+    fin_queued: bool,
+    fin_sent: bool,
+    shutdown_rd: bool,
+    /// Pending asynchronous error (positive errno), reported once
+    /// via recv/send/poll SO_ERROR.
+    err: i64,
+    rto_deadline: u64, // 0 = no timer
+    rto_ticks: u64,
+    retries: u32,
+    dup_acks: u32,
+    connect_deadline: u64,
+    timewait_deadline: u64,
+    accept_queue: Vec<u32>,
+    backlog: usize,
+    rcvtimeo_ms: u64,
+    sndtimeo_ms: u64,
+    reuseaddr: bool,
+}
+
+impl Socket {
+    fn new(kind: SockKind) -> Socket {
+        Socket {
+            kind,
+            refs: 1,
+            nonblock: false,
+            local_ip: IP_ANY,
+            local_port: 0,
+            remote_ip: IP_ANY,
+            remote_port: 0,
+            udp_connected: false,
+            udp_rx: VecDeque::new(),
+            state: TcpState::Closed,
+            iss: 0,
+            snd_una: 0,
+            snd_nxt: 0,
+            rcv_nxt: 0,
+            peer_mss: 536,
+            peer_wnd: 0,
+            tx_buf: Vec::new(),
+            tx_buf_seq: 0,
+            rx_buf: VecDeque::new(),
+            rx_eof: false,
+            fin_queued: false,
+            fin_sent: false,
+            shutdown_rd: false,
+            err: 0,
+            rto_deadline: 0,
+            rto_ticks: RTO_INIT_TICKS,
+            retries: 0,
+            dup_acks: 0,
+            connect_deadline: 0,
+            timewait_deadline: 0,
+            accept_queue: Vec::new(),
+            backlog: 0,
+            rcvtimeo_ms: 0,
+            sndtimeo_ms: 0,
+            reuseaddr: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DhcpPhase {
+    Idle,       // no device, or finished (bound / fallback)
+    Discover,
+    Request,
+}
+
+struct NetState {
+    dev: Option<VirtioNet>,
+    mac: [u8; 6],
+    ip: Ip,
+    mask: Ip,
+    gateway: Ip,
+    dns: Ip,
+    configured: bool,
+    dhcp_bound: bool,
+    dhcp_phase: DhcpPhase,
+    dhcp_xid: u32,
+    dhcp_deadline: u64,
+    dhcp_tries: u32,
+    dhcp_offer_ip: Ip,
+    dhcp_server: Ip,
+    arp: [Option<(Ip, [u8; 6], u64)>; 8],
+    sockets: [Option<Socket>; MAX_SOCKETS],
+    next_ephemeral: u16,
+    ip_id: u16,
+    isn_counter: u32,
+    ping_seq: u16,
+    ping_wait: Option<(u16, u16, Option<u64>)>, // id, seq, reply tick
+    dns_wait: Option<DnsWait>,
+    // Counters for `net` / `nettest`.
+    rx_frames: u64,
+    tx_frames: u64,
+    rx_dropped: u64,
+    bad_csum: u64,
+}
+
+struct DnsWait {
+    port: u16,
+    id: u16,
+    result: Option<Result<Ip, &'static str>>,
+    cname: Option<String>,
+}
+
+static NET_LOCK: AtomicBool = AtomicBool::new(false);
+static mut NET: Option<NetState> = None;
+
+fn net_lock() {
+    while NET_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn net_unlock() {
+    NET_LOCK.store(false, Ordering::Release);
+}
+
+/// Run `f` with the stack locked. The state always exists after
+/// init_net (device may be absent).
+fn with_net<T>(f: impl FnOnce(&mut NetState) -> T) -> T {
+    net_lock();
+    let out = unsafe {
+        let state = (*ptr::addr_of_mut!(NET))
+            .as_mut()
+            .expect("net state before init");
+        f(state)
+    };
+    net_unlock();
+    out
+}
+
+/// Probe for the NIC and set up (unconfigured) stack state. Called
+/// from kernel::init before the scheduler starts; DHCP runs later
+/// in the netd thread once ticks advance.
+pub fn init_net() {
+    let dev = find_virtio_net();
+    let mac = dev.as_ref().map(|d| d.mac).unwrap_or([0; 6]);
+    let state = NetState {
+        dev,
+        mac,
+        ip: IP_ANY,
+        mask: [255, 255, 255, 0],
+        gateway: IP_ANY,
+        dns: IP_ANY,
+        configured: false,
+        dhcp_bound: false,
+        dhcp_phase: DhcpPhase::Idle,
+        dhcp_xid: 0,
+        dhcp_deadline: 0,
+        dhcp_tries: 0,
+        dhcp_offer_ip: IP_ANY,
+        dhcp_server: IP_ANY,
+        arp: [None; 8],
+        sockets: [const { None }; MAX_SOCKETS],
+        next_ephemeral: 49152,
+        ip_id: 1,
+        isn_counter: 0,
+        ping_seq: 0,
+        ping_wait: None,
+        dns_wait: None,
+        rx_frames: 0,
+        tx_frames: 0,
+        rx_dropped: 0,
+        bad_csum: 0,
+    };
+    unsafe {
+        *ptr::addr_of_mut!(NET) = Some(state);
+    }
+}
+
+/// Spawn the netd polling thread if a NIC is present. Called after
+/// the scheduler exists.
+pub fn start_netd() {
+    let present = with_net(|s| s.dev.is_some());
+    if !present {
+        return;
+    }
+    match crate::kernel::spawn("netd", netd_entry, 0) {
+        Some(id) => crate::klog!("[net] netd polling thread task {}", id),
+        None => crate::klog!("[net] WARNING: netd spawn failed; network will not progress"),
+    }
+}
+
+fn netd_entry(_arg: u64) {
+    // Kick off DHCP now that the timer runs.
+    with_net(|s| {
+        if s.dev.is_some() && !s.configured {
+            s.dhcp_phase = DhcpPhase::Discover;
+            s.dhcp_tries = 0;
+            s.dhcp_deadline = 0; // send immediately in poll
+            s.dhcp_xid = 0x4D55_0000 ^ (ticks() as u32) ^ (s.mac[5] as u32);
+        }
+    });
+    loop {
+        poll();
+        sleep_ms(10);
+    }
+}
+
+/// Process received frames and timers. Safe to call from any task.
+pub fn poll() {
+    with_net(|s| s.poll_locked());
+}
+
+impl NetState {
+    fn poll_locked(&mut self) {
+        // Drain the RX queue.
+        loop {
+            let frame = match self.dev.as_mut() {
+                Some(dev) => match dev.rx.poll_used() {
+                    Some((id, len)) => {
+                        let len = len as usize;
+                        let mut frame = Vec::new();
+                        if len > NET_HDR_LEN && len <= RX_BUF_LEN && (id as usize) < RX_BUFS {
+                            let start = dev.rx_bufs as usize
+                                + id as usize * RX_BUF_LEN
+                                + NET_HDR_LEN;
+                            let payload = len - NET_HDR_LEN;
+                            frame = unsafe {
+                                core::slice::from_raw_parts(start as *const u8, payload)
+                                    .to_vec()
+                            };
+                        }
+                        dev.post_rx(id);
+                        dev.notify(0);
+                        frame
+                    }
+                    None => break,
+                },
+                None => break,
+            };
+            if frame.is_empty() {
+                self.rx_dropped += 1;
+                continue;
+            }
+            self.rx_frames += 1;
+            self.process_frame(&frame);
+        }
+        self.dhcp_tick();
+        self.tcp_timers();
+        self.reap_sockets();
+    }
+
+    // -------------------------------------------------------------------
+    // Ethernet / ARP / IPv4 transmit path
+    // -------------------------------------------------------------------
+
+    fn send_frame(&mut self, dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) -> bool {
+        if payload.len() > MTU {
+            return false;
+        }
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.extend_from_slice(&dst_mac);
+        frame.extend_from_slice(&self.mac);
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        frame.extend_from_slice(payload);
+        // Ethernet minimum frame size (without FCS).
+        while frame.len() < 60 {
+            frame.push(0);
+        }
+        match self.dev.as_mut() {
+            Some(dev) => {
+                if dev.transmit(&frame) {
+                    self.tx_frames += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    fn arp_learn(&mut self, ip: Ip, mac: [u8; 6]) {
+        if ip == IP_ANY || mac == [0; 6] {
+            return;
+        }
+        let now = ticks();
+        let mut oldest = 0usize;
+        let mut oldest_tick = u64::MAX;
+        for (i, slot) in self.arp.iter_mut().enumerate() {
+            match slot {
+                Some((known, m, t)) if *known == ip => {
+                    *m = mac;
+                    *t = now;
+                    return;
+                }
+                Some((_, _, t)) => {
+                    if *t < oldest_tick {
+                        oldest_tick = *t;
+                        oldest = i;
+                    }
+                }
+                None => {
+                    *slot = Some((ip, mac, now));
+                    return;
+                }
+            }
+        }
+        self.arp[oldest] = Some((ip, mac, now));
+    }
+
+    fn arp_lookup(&self, ip: Ip) -> Option<[u8; 6]> {
+        for slot in self.arp.iter().flatten() {
+            if slot.0 == ip {
+                return Some(slot.1);
+            }
+        }
+        None
+    }
+
+    fn arp_request(&mut self, target: Ip) {
+        let mut pkt = [0u8; 28];
+        put_be16(&mut pkt, 0, 1); // Ethernet
+        put_be16(&mut pkt, 2, 0x0800); // IPv4
+        pkt[4] = 6;
+        pkt[5] = 4;
+        put_be16(&mut pkt, 6, 1); // request
+        pkt[8..14].copy_from_slice(&self.mac);
+        pkt[14..18].copy_from_slice(&self.ip);
+        // target MAC zero
+        pkt[24..28].copy_from_slice(&target);
+        self.send_frame([0xFF; 6], 0x0806, &pkt);
+    }
+
+    /// Next-hop IP for a destination (itself on-link, else gateway).
+    fn next_hop(&self, dst: Ip) -> Ip {
+        if dst == IP_BROADCAST {
+            return dst;
+        }
+        let on_link = (0..4).all(|i| dst[i] & self.mask[i] == self.ip[i] & self.mask[i]);
+        if on_link || self.gateway == IP_ANY {
+            dst
+        } else {
+            self.gateway
+        }
+    }
+
+    /// Send an IPv4 packet. Returns false when the next hop's MAC
+    /// is not yet known (an ARP request has been issued; callers
+    /// with retransmission timers simply retry). Loopback and
+    /// own-address destinations are delivered internally.
+    fn ip_send(&mut self, src: Ip, dst: Ip, proto: u8, payload: &[u8]) -> bool {
+        if payload.len() + 20 > MTU {
+            return false;
+        }
+        let total = 20 + payload.len();
+        let mut pkt = alloc::vec![0u8; total];
+        pkt[0] = 0x45; // IPv4, IHL 5
+        put_be16(&mut pkt, 2, total as u16);
+        self.ip_id = self.ip_id.wrapping_add(1);
+        put_be16(&mut pkt, 4, self.ip_id);
+        put_be16(&mut pkt, 6, 0x4000); // DF, no fragmentation
+        pkt[8] = 64; // TTL
+        pkt[9] = proto;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
+        let sum = csum(&pkt[..20]);
+        put_be16(&mut pkt, 10, sum);
+        pkt[20..].copy_from_slice(payload);
+
+        if is_loopback(dst) || (self.configured && dst == self.ip) {
+            self.handle_ipv4(&pkt);
+            return true;
+        }
+        if self.dev.is_none() {
+            return false;
+        }
+        if dst == IP_BROADCAST {
+            return self.send_frame([0xFF; 6], 0x0800, &pkt);
+        }
+        let hop = self.next_hop(dst);
+        match self.arp_lookup(hop) {
+            Some(mac) => self.send_frame(mac, 0x0800, &pkt),
+            None => {
+                self.arp_request(hop);
+                false
+            }
+        }
+    }
+
+    /// Blocking ARP resolution for syscall/command context (never
+    /// called with the lock held or from netd).
+    fn resolve_mac_blocking(dst: Ip) -> bool {
+        if is_loopback(dst) || dst == IP_BROADCAST {
+            return true;
+        }
+        for _ in 0..200 {
+            let done = with_net(|s| {
+                if s.dev.is_none() {
+                    return true; // nothing to resolve; send will fail
+                }
+                let hop = s.next_hop(dst);
+                if hop == IP_BROADCAST || dst == s.ip || s.arp_lookup(hop).is_some() {
+                    true
+                } else {
+                    s.arp_request(hop);
+                    false
+                }
+            });
+            if done {
+                return true;
+            }
+            sleep_ms(10);
+        }
+        false
+    }
+
+    // -------------------------------------------------------------------
+    // Receive path
+    // -------------------------------------------------------------------
+
+    fn process_frame(&mut self, frame: &[u8]) {
+        if frame.len() < 14 {
+            self.rx_dropped += 1;
+            return;
+        }
+        let dst_mac: [u8; 6] = frame[0..6].try_into().unwrap();
+        if dst_mac != self.mac && dst_mac != [0xFF; 6] && dst_mac[0] & 1 == 0 {
+            self.rx_dropped += 1; // not for us (unicast to someone else)
+            return;
+        }
+        match be16(frame, 12) {
+            0x0806 => self.handle_arp(&frame[14..]),
+            0x0800 => self.handle_ipv4(&frame[14..]),
+            _ => {
+                self.rx_dropped += 1;
+            }
+        }
+    }
+
+    fn handle_arp(&mut self, pkt: &[u8]) {
+        if pkt.len() < 28
+            || be16(pkt, 0) != 1
+            || be16(pkt, 2) != 0x0800
+            || pkt[4] != 6
+            || pkt[5] != 4
+        {
+            self.rx_dropped += 1;
+            return;
+        }
+        let oper = be16(pkt, 6);
+        let sender_mac: [u8; 6] = pkt[8..14].try_into().unwrap();
+        let sender_ip: Ip = pkt[14..18].try_into().unwrap();
+        let target_ip: Ip = pkt[24..28].try_into().unwrap();
+        self.arp_learn(sender_ip, sender_mac);
+        if oper == 1 && self.configured && target_ip == self.ip {
+            let mut reply = [0u8; 28];
+            put_be16(&mut reply, 0, 1);
+            put_be16(&mut reply, 2, 0x0800);
+            reply[4] = 6;
+            reply[5] = 4;
+            put_be16(&mut reply, 6, 2); // reply
+            reply[8..14].copy_from_slice(&self.mac);
+            reply[14..18].copy_from_slice(&self.ip);
+            reply[18..24].copy_from_slice(&sender_mac);
+            reply[24..28].copy_from_slice(&sender_ip);
+            self.send_frame(sender_mac, 0x0806, &reply);
+        }
+    }
+
+    fn handle_ipv4(&mut self, pkt: &[u8]) {
+        if pkt.len() < 20 || pkt[0] >> 4 != 4 {
+            self.rx_dropped += 1;
+            return;
+        }
+        let ihl = (pkt[0] & 0x0F) as usize * 4;
+        let total = be16(pkt, 2) as usize;
+        if ihl < 20 || total < ihl || total > pkt.len() {
+            self.rx_dropped += 1;
+            return;
+        }
+        if csum(&pkt[..ihl]) != 0 {
+            self.bad_csum += 1;
+            self.rx_dropped += 1;
+            return;
+        }
+        let frag = be16(pkt, 6);
+        if frag & 0x2000 != 0 || frag & 0x1FFF != 0 {
+            self.rx_dropped += 1; // no reassembly (documented)
+            return;
+        }
+        let src: Ip = pkt[12..16].try_into().unwrap();
+        let dst: Ip = pkt[16..20].try_into().unwrap();
+        let proto = pkt[9];
+        let for_us = dst == IP_BROADCAST
+            || is_loopback(dst)
+            || (self.configured && dst == self.ip)
+            || (!self.configured && proto == 17); // DHCP replies pre-config
+        if !for_us {
+            self.rx_dropped += 1;
+            return;
+        }
+        let payload = pkt[ihl..total].to_vec();
+        match proto {
+            1 => self.handle_icmp(src, dst, &payload),
+            17 => self.handle_udp(src, dst, &payload),
+            6 => self.handle_tcp(src, dst, &payload),
+            _ => {
+                self.rx_dropped += 1;
+            }
+        }
+    }
+
+    fn handle_icmp(&mut self, src: Ip, dst: Ip, msg: &[u8]) {
+        if msg.len() < 8 || csum(msg) != 0 {
+            self.bad_csum += 1;
+            self.rx_dropped += 1;
+            return;
+        }
+        match (msg[0], msg[1]) {
+            (8, 0) => {
+                // Echo request -> reply (swap type, fix checksum).
+                if dst == IP_BROADCAST {
+                    return; // no broadcast ping replies (smurf guard)
+                }
+                let mut reply = msg.to_vec();
+                reply[0] = 0;
+                reply[2] = 0;
+                reply[3] = 0;
+                let sum = csum(&reply);
+                put_be16(&mut reply, 2, sum);
+                let reply_src = if is_loopback(dst) { IP_LOOPBACK } else { self.ip };
+                self.ip_send(reply_src, src, 1, &reply);
+            }
+            (0, 0) => {
+                let id = be16(msg, 4);
+                let seq = be16(msg, 6);
+                if let Some((wid, wseq, slot)) = &mut self.ping_wait {
+                    if *wid == id && *wseq == seq {
+                        *slot = Some(ticks());
+                    }
+                }
+            }
+            (3, _) => {
+                // Destination unreachable: surface ECONNREFUSED to a
+                // connected UDP socket matching the embedded header.
+                if msg.len() >= 8 + 20 + 8 {
+                    let inner = &msg[8..];
+                    if inner[0] >> 4 == 4 && inner[9] == 17 {
+                        let ihl = (inner[0] & 0x0F) as usize * 4;
+                        if inner.len() >= ihl + 8 {
+                            let orig_dst: Ip = inner[16..20].try_into().unwrap();
+                            let sport = be16(inner, ihl);
+                            let dport = be16(inner, ihl + 2);
+                            for slot in self.sockets.iter_mut().flatten() {
+                                if slot.kind == SockKind::Dgram
+                                    && slot.udp_connected
+                                    && slot.local_port == sport
+                                    && slot.remote_port == dport
+                                    && slot.remote_ip == orig_dst
+                                {
+                                    slot.err = ECONNREFUSED;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_udp(&mut self, src: Ip, dst: Ip, seg: &[u8]) {
+        if seg.len() < 8 {
+            self.rx_dropped += 1;
+            return;
+        }
+        let sport = be16(seg, 0);
+        let dport = be16(seg, 2);
+        let len = be16(seg, 4) as usize;
+        if len < 8 || len > seg.len() {
+            self.rx_dropped += 1;
+            return;
+        }
+        let seg = &seg[..len];
+        let wire_csum = be16(seg, 6);
+        if wire_csum != 0 && csum_pseudo(src, dst, 17, seg) != 0 {
+            self.bad_csum += 1;
+            self.rx_dropped += 1;
+            return;
+        }
+        let data = &seg[8..];
+
+        // DHCP client port.
+        if dport == 68 {
+            self.dhcp_handle(data);
+            return;
+        }
+        // Internal DNS resolver port.
+        let dns_match = match &self.dns_wait {
+            Some(w) => w.port == dport,
+            None => false,
+        };
+        if dns_match {
+            self.dns_handle(data);
+            return;
+        }
+
+        let mut delivered = false;
+        for slot in self.sockets.iter_mut().flatten() {
+            if slot.kind != SockKind::Dgram || slot.local_port != dport {
+                continue;
+            }
+            if slot.local_ip != IP_ANY && slot.local_ip != dst && !is_loopback(dst) {
+                continue;
+            }
+            if slot.udp_connected
+                && (slot.remote_ip != src || slot.remote_port != sport)
+            {
+                continue;
+            }
+            if slot.udp_rx.len() >= UDP_RX_QUEUE {
+                self.rx_dropped += 1;
+            } else {
+                slot.udp_rx.push_back(UdpDatagram {
+                    src_ip: src,
+                    src_port: sport,
+                    data: data.to_vec(),
+                });
+            }
+            delivered = true;
+            break;
+        }
+        if !delivered && dst != IP_BROADCAST && !is_loopback(dst) && self.configured {
+            // ICMP port unreachable (type 3, code 3) with the
+            // original IP header + 8 bytes, as RFC 792 requires.
+            let mut msg = alloc::vec![0u8; 8 + 20 + 8];
+            msg[0] = 3;
+            msg[1] = 3;
+            // Rebuild a minimal original header for the quote.
+            msg[8] = 0x45;
+            put_be16(&mut msg, 10, (20 + len) as u16);
+            msg[16] = 64;
+            msg[17] = 17;
+            msg[20..24].copy_from_slice(&src);
+            msg[24..28].copy_from_slice(&dst);
+            msg[28..36].copy_from_slice(&seg[..8]);
+            let sum = csum(&msg);
+            put_be16(&mut msg, 2, sum);
+            self.ip_send(self.ip, src, 1, &msg);
+        }
+    }
+
+    fn udp_send_raw(
+        &mut self,
+        src_ip: Ip,
+        src_port: u16,
+        dst_ip: Ip,
+        dst_port: u16,
+        data: &[u8],
+    ) -> bool {
+        if data.len() + 8 + 20 > MTU {
+            return false;
+        }
+        let mut seg = alloc::vec![0u8; 8 + data.len()];
+        put_be16(&mut seg, 0, src_port);
+        put_be16(&mut seg, 2, dst_port);
+        put_be16(&mut seg, 4, (8 + data.len()) as u16);
+        seg[8..].copy_from_slice(data);
+        let mut sum = csum_pseudo(src_ip, dst_ip, 17, &seg);
+        if sum == 0 {
+            sum = 0xFFFF; // 0 means "no checksum" on the wire
+        }
+        put_be16(&mut seg, 6, sum);
+        self.ip_send(src_ip, dst_ip, 17, &seg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DHCP client (DISCOVER/OFFER/REQUEST/ACK, static fallback)
+// ---------------------------------------------------------------------------
+
+impl NetState {
+    fn dhcp_send(&mut self, msg_type: u8) {
+        let mut pkt = alloc::vec![0u8; 300];
+        pkt[0] = 1; // BOOTREQUEST
+        pkt[1] = 1; // Ethernet
+        pkt[2] = 6; // hlen
+        put_be32(&mut pkt, 4, self.dhcp_xid);
+        put_be16(&mut pkt, 10, 0x8000); // broadcast flag
+        pkt[28..34].copy_from_slice(&self.mac);
+        put_be32(&mut pkt, 236, 0x6382_5363); // magic cookie
+        let mut o = 240;
+        let mut opt = |pkt: &mut [u8], code: u8, data: &[u8]| {
+            pkt[o] = code;
+            pkt[o + 1] = data.len() as u8;
+            pkt[o + 2..o + 2 + data.len()].copy_from_slice(data);
+            o += 2 + data.len();
+        };
+        opt(&mut pkt, 53, &[msg_type]);
+        if msg_type == 3 {
+            // REQUEST: ask for the offered address from that server.
+            let ip = self.dhcp_offer_ip;
+            let server = self.dhcp_server;
+            opt(&mut pkt, 50, &ip);
+            opt(&mut pkt, 54, &server);
+        }
+        opt(&mut pkt, 55, &[1, 3, 6, 15]); // mask, router, DNS, domain
+        let mut cid = [0u8; 7];
+        cid[0] = 1;
+        cid[1..7].copy_from_slice(&self.mac);
+        opt(&mut pkt, 61, &cid);
+        pkt[o] = 255;
+        self.udp_send_raw(IP_ANY, 68, IP_BROADCAST, 67, &pkt);
+    }
+
+    fn dhcp_tick(&mut self) {
+        if self.dev.is_none() || self.configured {
+            return;
+        }
+        if self.dhcp_phase == DhcpPhase::Idle {
+            return;
+        }
+        let now = ticks();
+        if now < self.dhcp_deadline {
+            return;
+        }
+        self.dhcp_tries += 1;
+        if self.dhcp_tries > 8 {
+            // Honest fallback: QEMU user-net defaults, clearly
+            // logged and shown by `net` as static, not DHCP.
+            self.ip = [10, 0, 2, 15];
+            self.mask = [255, 255, 255, 0];
+            self.gateway = [10, 0, 2, 2];
+            self.dns = [10, 0, 2, 3];
+            self.configured = true;
+            self.dhcp_bound = false;
+            self.dhcp_phase = DhcpPhase::Idle;
+            crate::klog!(
+                "[net] DHCP failed after {} tries; static fallback {}/24 gw {} dns {}",
+                self.dhcp_tries,
+                ip_str(self.ip),
+                ip_str(self.gateway),
+                ip_str(self.dns)
+            );
+            return;
+        }
+        match self.dhcp_phase {
+            DhcpPhase::Discover => {
+                crate::klog!("[net] DHCP discover (try {})", self.dhcp_tries);
+                self.dhcp_send(1);
+            }
+            DhcpPhase::Request => {
+                crate::klog!("[net] DHCP request {} (try {})", ip_str(self.dhcp_offer_ip), self.dhcp_tries);
+                self.dhcp_send(3);
+            }
+            DhcpPhase::Idle => {}
+        }
+        self.dhcp_deadline = now + 200; // 2 s
+    }
+
+    fn dhcp_handle(&mut self, pkt: &[u8]) {
+        if pkt.len() < 240 || pkt[0] != 2 {
+            return; // BOOTREPLY only
+        }
+        let xid = u32::from_be_bytes(pkt[4..8].try_into().unwrap());
+        if xid != self.dhcp_xid {
+            return;
+        }
+        if pkt[236..240] != [0x63, 0x82, 0x53, 0x63] {
+            return;
+        }
+        let yiaddr: Ip = pkt[16..20].try_into().unwrap();
+        let mut msg_type = 0u8;
+        let mut mask = [255, 255, 255, 0];
+        let mut router = IP_ANY;
+        let mut dns = IP_ANY;
+        let mut server = IP_ANY;
+        let mut o = 240;
+        while o < pkt.len() {
+            let code = pkt[o];
+            if code == 255 {
+                break;
+            }
+            if code == 0 {
+                o += 1;
+                continue;
+            }
+            if o + 1 >= pkt.len() {
+                break;
+            }
+            let len = pkt[o + 1] as usize;
+            if o + 2 + len > pkt.len() {
+                break;
+            }
+            let data = &pkt[o + 2..o + 2 + len];
+            match code {
+                53 if len >= 1 => msg_type = data[0],
+                1 if len >= 4 => mask = data[0..4].try_into().unwrap(),
+                3 if len >= 4 => router = data[0..4].try_into().unwrap(),
+                6 if len >= 4 => dns = data[0..4].try_into().unwrap(),
+                54 if len >= 4 => server = data[0..4].try_into().unwrap(),
+                _ => {}
+            }
+            o += 2 + len;
+        }
+        match msg_type {
+            2 => {
+                // OFFER -> REQUEST it.
+                self.dhcp_offer_ip = yiaddr;
+                self.dhcp_server = server;
+                self.dhcp_phase = DhcpPhase::Request;
+                self.dhcp_tries = 0;
+                self.dhcp_deadline = 0;
+                crate::klog!(
+                    "[net] DHCP offer {} from {}",
+                    ip_str(yiaddr),
+                    ip_str(server)
+                );
+                self.dhcp_tick();
+            }
+            5 => {
+                // ACK: bound.
+                self.ip = yiaddr;
+                self.mask = mask;
+                self.gateway = router;
+                self.dns = dns;
+                self.configured = true;
+                self.dhcp_bound = true;
+                self.dhcp_phase = DhcpPhase::Idle;
+                crate::klog!(
+                    "[net] DHCP bound: ip {} mask {} gw {} dns {}",
+                    ip_str(self.ip),
+                    ip_str(self.mask),
+                    ip_str(self.gateway),
+                    ip_str(self.dns)
+                );
+                // Announce ourselves so the gateway learns our MAC.
+                self.arp_request(self.gateway);
+            }
+            6 => {
+                crate::klog!("[net] DHCP NAK, restarting");
+                self.dhcp_phase = DhcpPhase::Discover;
+                self.dhcp_tries = 0;
+                self.dhcp_deadline = 0;
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNS client (A records, CNAME chase)
+// ---------------------------------------------------------------------------
+
+fn dns_encode_name(name: &str, out: &mut Vec<u8>) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    true
+}
+
+/// Skip a (possibly compressed) DNS name; returns offset past it.
+fn dns_skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
+    loop {
+        let len = *msg.get(off)? as usize;
+        if len == 0 {
+            return Some(off + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            // Compression pointer: name ends after 2 bytes.
+            if off + 1 >= msg.len() {
+                return None;
+            }
+            return Some(off + 2);
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        off += 1 + len;
+        if off > msg.len() {
+            return None;
+        }
+    }
+}
+
+/// Decode a (possibly compressed) DNS name at `off`.
+fn dns_decode_name(msg: &[u8], mut off: usize) -> Option<String> {
+    let mut name = String::new();
+    let mut jumps = 0;
+    loop {
+        let len = *msg.get(off)? as usize;
+        if len == 0 {
+            break;
+        }
+        if len & 0xC0 == 0xC0 {
+            let ptr = ((len & 0x3F) << 8) | *msg.get(off + 1)? as usize;
+            off = ptr;
+            jumps += 1;
+            if jumps > 8 {
+                return None;
+            }
+            continue;
+        }
+        if len & 0xC0 != 0 || off + 1 + len > msg.len() {
+            return None;
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        for &b in &msg[off + 1..off + 1 + len] {
+            name.push(b as char);
+        }
+        off += 1 + len;
+    }
+    Some(name)
+}
+
+impl NetState {
+    fn dns_handle(&mut self, msg: &[u8]) {
+        let (want_id, already) = match &self.dns_wait {
+            Some(w) => (w.id, w.result.is_some()),
+            None => return,
+        };
+        if already || msg.len() < 12 || be16(msg, 0) != want_id {
+            return;
+        }
+        let flags = be16(msg, 2);
+        if flags & 0x8000 == 0 {
+            return; // not a response
+        }
+        let rcode = flags & 0x000F;
+        let result: Result<Ip, &'static str> = if rcode == 3 {
+            Err("NXDOMAIN")
+        } else if rcode != 0 {
+            Err("DNS server error")
+        } else {
+            let qd = be16(msg, 4) as usize;
+            let an = be16(msg, 6) as usize;
+            let mut off = 12usize;
+            let mut parsed = Err("no A record in answer");
+            let mut ok = true;
+            for _ in 0..qd {
+                match dns_skip_name(msg, off) {
+                    Some(next) => off = next + 4,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for _ in 0..an {
+                    let name_off = off;
+                    match dns_skip_name(msg, off) {
+                        Some(next) => off = next,
+                        None => break,
+                    }
+                    if off + 10 > msg.len() {
+                        break;
+                    }
+                    let rtype = be16(msg, off);
+                    let rdlen = be16(msg, off + 8) as usize;
+                    let rdata = off + 10;
+                    if rdata + rdlen > msg.len() {
+                        break;
+                    }
+                    if rtype == 1 && rdlen == 4 {
+                        parsed = Ok(msg[rdata..rdata + 4].try_into().unwrap());
+                        break;
+                    }
+                    if rtype == 5 {
+                        if let Some(target) = dns_decode_name(msg, rdata) {
+                            if let Some(w) = &mut self.dns_wait {
+                                w.cname = Some(target);
+                            }
+                            let _ = name_off;
+                        }
+                    }
+                    off = rdata + rdlen;
+                }
+            }
+            parsed
+        };
+        if let Some(w) = &mut self.dns_wait {
+            // Only finish on success or a definitive error; a
+            // CNAME-only answer keeps waiting for the chase query
+            // that dns_resolve issues next.
+            if result.is_ok() || w.cname.is_none() {
+                w.result = Some(result);
+            }
+        }
+    }
+}
+
+/// Resolve a hostname to an IPv4 address via the DHCP-provided DNS
+/// server. Blocking; syscall/command context only.
+pub fn dns_resolve(name: &str) -> Result<Ip, &'static str> {
+    if let Some(ip) = parse_ip(name) {
+        return Ok(ip);
+    }
+    if name == "localhost" {
+        return Ok(IP_LOOPBACK);
+    }
+    if !wait_configured(5000) {
+        return Err("network not configured (no DHCP lease)");
+    }
+    let mut current = String::from(name);
+    for _chase in 0..4 {
+        let mut last_err = "DNS timeout";
+        for _attempt in 0..3 {
+            let (port, id, dns_ip, src_ip) = with_net(|s| {
+                let port = s.alloc_ephemeral();
+                let id = (ticks() as u16) ^ port ^ 0x4D55;
+                s.dns_wait = Some(DnsWait {
+                    port,
+                    id,
+                    result: None,
+                    cname: None,
+                });
+                (port, id, s.dns, if is_loopback(s.dns) { IP_LOOPBACK } else { s.ip })
+            });
+            if dns_ip == IP_ANY {
+                with_net(|s| s.dns_wait = None);
+                return Err("no DNS server from DHCP");
+            }
+            let mut query = Vec::new();
+            query.extend_from_slice(&id.to_be_bytes());
+            query.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+            query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+            query.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            if !dns_encode_name(&current, &mut query) {
+                with_net(|s| s.dns_wait = None);
+                return Err("invalid hostname");
+            }
+            query.extend_from_slice(&1u16.to_be_bytes()); // A
+            query.extend_from_slice(&1u16.to_be_bytes()); // IN
+            if !is_loopback(dns_ip) {
+                NetState::resolve_mac_blocking(dns_ip);
+            }
+            with_net(|s| {
+                s.udp_send_raw(src_ip, port, dns_ip, 53, &query);
+            });
+            let deadline = ticks() + 200; // 2 s per attempt
+            loop {
+                poll();
+                let state = with_net(|s| match &s.dns_wait {
+                    Some(w) => (w.result, w.cname.clone()),
+                    None => (None, None),
+                });
+                if let Some(result) = state.0 {
+                    with_net(|s| s.dns_wait = None);
+                    return result;
+                }
+                if let Some(target) = state.1 {
+                    // CNAME chase: re-query the target.
+                    with_net(|s| s.dns_wait = None);
+                    current = target;
+                    last_err = "CNAME chase";
+                    break;
+                }
+                if ticks() >= deadline {
+                    with_net(|s| s.dns_wait = None);
+                    break;
+                }
+                sleep_ms(10);
+            }
+            if last_err == "CNAME chase" {
+                break;
+            }
+        }
+        if last_err != "CNAME chase" {
+            return Err(last_err);
+        }
+    }
+    Err("too many CNAME hops")
+}
+
+// ---------------------------------------------------------------------------
+// TCP
+// ---------------------------------------------------------------------------
+
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_PSH: u8 = 0x08;
+const TCP_ACK: u8 = 0x10;
+
+fn seq_before(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+fn seq_after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+impl NetState {
+    fn alloc_ephemeral(&mut self) -> u16 {
+        for _ in 0..1024 {
+            let port = self.next_ephemeral;
+            self.next_ephemeral = if port >= 65535 { 49152 } else { port + 1 };
+            if !self.port_in_use(port, None) {
+                return port;
+            }
+        }
+        self.next_ephemeral
+    }
+
+    fn port_in_use(&self, port: u16, except: Option<u32>) -> bool {
+        self.sockets.iter().enumerate().any(|(i, slot)| {
+            Some(i as u32) != except
+                && slot.as_ref().map_or(false, |s| s.local_port == port)
+        }) || port == 68
+            || self.dns_wait.as_ref().map_or(false, |w| w.port == port)
+    }
+
+    fn next_isn(&mut self) -> u32 {
+        self.isn_counter = self.isn_counter.wrapping_add(1);
+        (ticks() as u32)
+            .wrapping_mul(2654435761)
+            ^ self.isn_counter.wrapping_mul(0x9E3779B9)
+            ^ ((self.mac[4] as u32) << 8)
+            ^ self.mac[5] as u32
+    }
+
+    fn sock(&mut self, id: u32) -> Option<&mut Socket> {
+        self.sockets.get_mut(id as usize).and_then(|s| s.as_mut())
+    }
+
+    /// Emit one TCP segment for socket `id` with explicit seq/ack.
+    fn tcp_segment(
+        &mut self,
+        id: u32,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        payload: &[u8],
+        with_mss: bool,
+    ) -> bool {
+        let (src_ip, src_port, dst_ip, dst_port, window) = match self.sock(id) {
+            Some(s) => (
+                s.local_ip,
+                s.local_port,
+                s.remote_ip,
+                s.remote_port,
+                (TCP_RX_CAP - s.rx_buf.len().min(TCP_RX_CAP)) as u16,
+            ),
+            None => return false,
+        };
+        self.tcp_segment_raw(
+            src_ip, src_port, dst_ip, dst_port, flags, seq, ack, window, payload, with_mss,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_segment_raw(
+        &mut self,
+        src_ip: Ip,
+        src_port: u16,
+        dst_ip: Ip,
+        dst_port: u16,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        window: u16,
+        payload: &[u8],
+        with_mss: bool,
+    ) -> bool {
+        let hdr_len = if with_mss { 24 } else { 20 };
+        if hdr_len + payload.len() + 20 > MTU {
+            return false;
+        }
+        let mut seg = alloc::vec![0u8; hdr_len + payload.len()];
+        put_be16(&mut seg, 0, src_port);
+        put_be16(&mut seg, 2, dst_port);
+        put_be32(&mut seg, 4, seq);
+        put_be32(&mut seg, 8, ack);
+        seg[12] = ((hdr_len / 4) as u8) << 4;
+        seg[13] = flags;
+        put_be16(&mut seg, 14, window);
+        if with_mss {
+            seg[20] = 2; // MSS option
+            seg[21] = 4;
+            put_be16(&mut seg, 22, (MTU - 40) as u16);
+        }
+        seg[hdr_len..].copy_from_slice(payload);
+        let sum = csum_pseudo(src_ip, dst_ip, 6, &seg);
+        put_be16(&mut seg, 16, sum);
+        self.ip_send(src_ip, dst_ip, 6, &seg)
+    }
+
+    fn tcp_send_ack(&mut self, id: u32) {
+        let (seq, ack) = match self.sock(id) {
+            Some(s) => (s.snd_nxt, s.rcv_nxt),
+            None => return,
+        };
+        self.tcp_segment(id, TCP_ACK, seq, ack, &[], false);
+    }
+
+    /// Push unsent data / FIN as window and MSS allow.
+    fn tcp_try_send(&mut self, id: u32) {
+        loop {
+            let (state, seq, ack, payload, send_fin) = {
+                let s = match self.sock(id) {
+                    Some(s) => s,
+                    None => return,
+                };
+                if !matches!(
+                    s.state,
+                    TcpState::Established
+                        | TcpState::CloseWait
+                        | TcpState::FinWait1
+                        | TcpState::FinWait2
+                        | TcpState::Closing
+                        | TcpState::LastAck
+                ) {
+                    return;
+                }
+                let data_sent = s
+                    .snd_nxt
+                    .wrapping_sub(s.tx_buf_seq)
+                    .wrapping_sub(s.fin_sent as u32) as usize;
+                let unsent = s.tx_buf.len().saturating_sub(data_sent);
+                let in_flight = s.snd_nxt.wrapping_sub(s.snd_una);
+                let usable = (s.peer_wnd as i64 - in_flight as i64).max(0) as usize;
+                let n = unsent.min(s.peer_mss).min(usable).min(MTU - 40);
+                if n > 0 {
+                    let payload = s.tx_buf[data_sent..data_sent + n].to_vec();
+                    (s.state, s.snd_nxt, s.rcv_nxt, payload, false)
+                } else if unsent == 0 && s.fin_queued && !s.fin_sent {
+                    (s.state, s.snd_nxt, s.rcv_nxt, Vec::new(), true)
+                } else {
+                    return;
+                }
+            };
+            let flags = if send_fin {
+                TCP_FIN | TCP_ACK
+            } else {
+                TCP_PSH | TCP_ACK
+            };
+            if !self.tcp_segment(id, flags, seq, ack, &payload, false) {
+                // ARP not resolved yet; retransmit timer retries.
+                if let Some(s) = self.sock(id) {
+                    if s.rto_deadline == 0 {
+                        s.rto_deadline = ticks() + 20;
+                    }
+                }
+                return;
+            }
+            let now = ticks();
+            if let Some(s) = self.sock(id) {
+                s.snd_nxt = s.snd_nxt.wrapping_add(payload.len() as u32);
+                if send_fin {
+                    s.fin_sent = true;
+                    s.snd_nxt = s.snd_nxt.wrapping_add(1);
+                    s.state = match state {
+                        TcpState::Established | TcpState::SynReceived => TcpState::FinWait1,
+                        TcpState::CloseWait => TcpState::LastAck,
+                        other => other,
+                    };
+                }
+                if s.rto_deadline == 0 {
+                    s.rto_deadline = now + s.rto_ticks;
+                }
+            }
+            if send_fin {
+                return;
+            }
+        }
+    }
+
+    fn tcp_retransmit(&mut self, id: u32) {
+        let (state, una, nxt, ack, payload, flags, with_mss) = {
+            let s = match self.sock(id) {
+                Some(s) => s,
+                None => return,
+            };
+            match s.state {
+                TcpState::SynSent => (
+                    s.state,
+                    s.snd_una,
+                    s.snd_nxt,
+                    0,
+                    Vec::new(),
+                    TCP_SYN,
+                    true,
+                ),
+                TcpState::SynReceived => (
+                    s.state,
+                    s.snd_una,
+                    s.snd_nxt,
+                    s.rcv_nxt,
+                    Vec::new(),
+                    TCP_SYN | TCP_ACK,
+                    true,
+                ),
+                _ => {
+                    if s.snd_una == s.snd_nxt {
+                        return; // nothing unacknowledged
+                    }
+                    // Oldest unacked: data from tx_buf front, or FIN.
+                    let fin_unacked = s.fin_sent
+                        && s.snd_nxt == s.snd_una.wrapping_add(1)
+                        && s.tx_buf.is_empty();
+                    if fin_unacked {
+                        (
+                            s.state,
+                            s.snd_una,
+                            s.snd_nxt,
+                            s.rcv_nxt,
+                            Vec::new(),
+                            TCP_FIN | TCP_ACK,
+                            false,
+                        )
+                    } else {
+                        let n = s.tx_buf.len().min(s.peer_mss).min(MTU - 40);
+                        (
+                            s.state,
+                            s.snd_una,
+                            s.snd_nxt,
+                            s.rcv_nxt,
+                            s.tx_buf[..n].to_vec(),
+                            TCP_PSH | TCP_ACK,
+                            false,
+                        )
+                    }
+                }
+            }
+        };
+        let _ = (state, nxt);
+        self.tcp_segment(id, flags, una, ack, &payload, with_mss);
+    }
+
+    fn tcp_timers(&mut self) {
+        let now = ticks();
+        for id in 0..MAX_SOCKETS as u32 {
+            let (state, deadline, connect_deadline, tw_deadline) = match self.sock(id) {
+                Some(s) => (
+                    s.state,
+                    s.rto_deadline,
+                    s.connect_deadline,
+                    s.timewait_deadline,
+                ),
+                None => continue,
+            };
+            if state == TcpState::TimeWait && tw_deadline != 0 && now >= tw_deadline {
+                if let Some(s) = self.sock(id) {
+                    s.state = TcpState::Closed;
+                    s.timewait_deadline = 0;
+                }
+                continue;
+            }
+            if state == TcpState::SynSent && connect_deadline != 0 && now >= connect_deadline {
+                if let Some(s) = self.sock(id) {
+                    s.state = TcpState::Closed;
+                    s.err = ETIMEDOUT;
+                    s.rto_deadline = 0;
+                }
+                crate::klog!("[net] tcp connect timeout (socket {})", id);
+                continue;
+            }
+            if deadline == 0 || now < deadline {
+                continue;
+            }
+            // RTO expiry.
+            let give_up = match self.sock(id) {
+                Some(s) => {
+                    s.retries += 1;
+                    if s.retries > TCP_MAX_RETRIES {
+                        s.state = TcpState::Closed;
+                        if s.err == 0 {
+                            s.err = ETIMEDOUT;
+                        }
+                        s.rto_deadline = 0;
+                        true
+                    } else {
+                        s.rto_ticks = (s.rto_ticks * 2).min(RTO_MAX_TICKS);
+                        s.rto_deadline = now + s.rto_ticks;
+                        false
+                    }
+                }
+                None => true,
+            };
+            if give_up {
+                crate::klog!("[net] tcp retransmit limit (socket {})", id);
+            } else {
+                self.tcp_retransmit(id);
+            }
+        }
+    }
+
+    /// Free socket slots nobody references and TCP is done with.
+    fn reap_sockets(&mut self) {
+        for id in 0..MAX_SOCKETS {
+            let free = match &self.sockets[id] {
+                Some(s) => {
+                    s.refs == 0
+                        && (s.kind == SockKind::Dgram || s.state == TcpState::Closed)
+                }
+                None => false,
+            };
+            if free {
+                self.sockets[id] = None;
+            }
+        }
+    }
+
+    fn handle_tcp(&mut self, src: Ip, dst: Ip, seg: &[u8]) {
+        if seg.len() < 20 {
+            self.rx_dropped += 1;
+            return;
+        }
+        let sport = be16(seg, 0);
+        let dport = be16(seg, 2);
+        let seq = u32::from_be_bytes(seg[4..8].try_into().unwrap());
+        let ack = u32::from_be_bytes(seg[8..12].try_into().unwrap());
+        let hdr_len = (seg[12] >> 4) as usize * 4;
+        if hdr_len < 20 || hdr_len > seg.len() {
+            self.rx_dropped += 1;
+            return;
+        }
+        if csum_pseudo(src, dst, 6, seg) != 0 {
+            self.bad_csum += 1;
+            self.rx_dropped += 1;
+            return;
+        }
+        let flags = seg[13];
+        let window = be16(seg, 14) as u32;
+        let payload = seg[hdr_len..].to_vec();
+        // MSS option (only meaningful on SYN).
+        let mut peer_mss = 536usize;
+        if flags & TCP_SYN != 0 {
+            let mut o = 20;
+            while o < hdr_len {
+                match seg[o] {
+                    0 => break,
+                    1 => o += 1,
+                    2 if o + 4 <= hdr_len && seg[o + 1] == 4 => {
+                        peer_mss = (be16(seg, o + 2) as usize).clamp(64, MTU - 40);
+                        o += 4;
+                    }
+                    _ => {
+                        if o + 1 >= hdr_len || seg[o + 1] < 2 {
+                            break;
+                        }
+                        o += seg[o + 1] as usize;
+                    }
+                }
+            }
+        }
+
+        // Find the socket: exact 4-tuple first, then listener.
+        let mut found: Option<u32> = None;
+        let mut listener: Option<u32> = None;
+        for (i, slot) in self.sockets.iter().enumerate() {
+            if let Some(s) = slot {
+                if s.kind != SockKind::Stream || s.local_port != dport {
+                    continue;
+                }
+                if s.state == TcpState::Listen {
+                    if s.local_ip == IP_ANY || s.local_ip == dst || is_loopback(dst) {
+                        listener = Some(i as u32);
+                    }
+                } else if s.remote_port == sport && s.remote_ip == src {
+                    found = Some(i as u32);
+                }
+            }
+        }
+
+        if found.is_none() {
+            if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
+                if let Some(lid) = listener {
+                    self.tcp_accept_syn(lid, src, sport, dst, seq, peer_mss, window);
+                } else {
+                    // Closed port: RST+ACK.
+                    self.tcp_segment_raw(
+                        dst, dport, src, sport,
+                        TCP_RST | TCP_ACK,
+                        0,
+                        seq.wrapping_add(1),
+                        0,
+                        &[],
+                        false,
+                    );
+                }
+            } else if flags & TCP_RST == 0 {
+                // Segment for a dead connection: RST (RFC 793).
+                let (rseq, rack) = if flags & TCP_ACK != 0 {
+                    (ack, 0)
+                } else {
+                    (0, seq.wrapping_add(payload.len() as u32))
+                };
+                let rflags = if flags & TCP_ACK != 0 {
+                    TCP_RST
+                } else {
+                    TCP_RST | TCP_ACK
+                };
+                self.tcp_segment_raw(dst, dport, src, sport, rflags, rseq, rack, 0, &[], false);
+            }
+            return;
+        }
+
+        let id = found.unwrap();
+        let state = self.sock(id).map(|s| s.state).unwrap_or(TcpState::Closed);
+
+        if flags & TCP_RST != 0 {
+            if let Some(s) = self.sock(id) {
+                match state {
+                    TcpState::SynSent => {
+                        s.err = ECONNREFUSED;
+                        s.state = TcpState::Closed;
+                    }
+                    TcpState::SynReceived => {
+                        s.state = TcpState::Closed;
+                        s.err = ECONNRESET;
+                    }
+                    TcpState::Listen => {}
+                    _ => {
+                        if s.err == 0 {
+                            s.err = ECONNRESET;
+                        }
+                        s.state = TcpState::Closed;
+                        s.rx_eof = true;
+                    }
+                }
+                s.rto_deadline = 0;
+            }
+            // Drop a reset child from its listener's accept queue.
+            for slot in self.sockets.iter_mut().flatten() {
+                slot.accept_queue.retain(|&q| q != id);
+            }
+            if state == TcpState::SynReceived {
+                if let Some(s) = self.sock(id) {
+                    s.refs = 0; // queue owned it; reap frees the slot
+                }
+            }
+            return;
+        }
+
+        match state {
+            TcpState::SynSent => {
+                if flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK) {
+                    let iss = self.sock(id).map(|s| s.iss).unwrap_or(0);
+                    if ack != iss.wrapping_add(1) {
+                        return;
+                    }
+                    if let Some(s) = self.sock(id) {
+                        s.rcv_nxt = seq.wrapping_add(1);
+                        s.snd_una = ack;
+                        s.peer_mss = peer_mss;
+                        s.peer_wnd = window;
+                        s.state = TcpState::Established;
+                        s.rto_deadline = 0;
+                        s.retries = 0;
+                        s.connect_deadline = 0;
+                    }
+                    crate::klog!(
+                        "[net] tcp established {}:{} -> {}:{}",
+                        ip_str(dst),
+                        dport,
+                        ip_str(src),
+                        sport
+                    );
+                    self.tcp_send_ack(id);
+                    self.tcp_try_send(id);
+                }
+            }
+            TcpState::SynReceived => {
+                if flags & TCP_ACK != 0 {
+                    let iss = self.sock(id).map(|s| s.iss).unwrap_or(0);
+                    if ack == iss.wrapping_add(1) {
+                        if let Some(s) = self.sock(id) {
+                            s.snd_una = ack;
+                            s.peer_wnd = window;
+                            s.state = TcpState::Established;
+                            s.rto_deadline = 0;
+                            s.retries = 0;
+                        }
+                        crate::klog!(
+                            "[net] tcp accepted {}:{} <- {}:{}",
+                            ip_str(dst),
+                            dport,
+                            ip_str(src),
+                            sport
+                        );
+                    }
+                }
+            }
+            TcpState::Listen | TcpState::Closed => {}
+            _ => {
+                self.tcp_established_input(id, seq, ack, flags, window, &payload);
+            }
+        }
+    }
+
+    fn tcp_accept_syn(
+        &mut self,
+        listener: u32,
+        src: Ip,
+        sport: u16,
+        dst: Ip,
+        seq: u32,
+        peer_mss: usize,
+        window: u32,
+    ) {
+        let (backlog, queued, local_ip, local_port) = match self.sock(listener) {
+            Some(s) => (s.backlog, s.accept_queue.len(), s.local_ip, s.local_port),
+            None => return,
+        };
+        if queued >= backlog.max(1) {
+            return; // drop; peer retransmits the SYN
+        }
+        let child = match self.sockets.iter().position(|s| s.is_none()) {
+            Some(i) => i as u32,
+            None => return,
+        };
+        let iss = self.next_isn();
+        let mut s = Socket::new(SockKind::Stream);
+        s.refs = 1; // owned by the accept queue until accept()
+        s.local_ip = if local_ip == IP_ANY {
+            if is_loopback(src) { IP_LOOPBACK } else { self.ip }
+        } else {
+            local_ip
+        };
+        let _ = dst;
+        s.local_port = local_port;
+        s.remote_ip = src;
+        s.remote_port = sport;
+        s.state = TcpState::SynReceived;
+        s.iss = iss;
+        s.snd_una = iss;
+        s.snd_nxt = iss.wrapping_add(1);
+        s.tx_buf_seq = iss.wrapping_add(1);
+        s.rcv_nxt = seq.wrapping_add(1);
+        s.peer_mss = peer_mss;
+        s.peer_wnd = window;
+        s.rto_deadline = ticks() + RTO_INIT_TICKS;
+        self.sockets[child as usize] = Some(s);
+        if let Some(l) = self.sock(listener) {
+            l.accept_queue.push(child);
+        }
+        self.tcp_segment(
+            child,
+            TCP_SYN | TCP_ACK,
+            iss,
+            seq.wrapping_add(1),
+            &[],
+            true,
+        );
+    }
+
+    fn tcp_established_input(
+        &mut self,
+        id: u32,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u32,
+        payload: &[u8],
+    ) {
+        let mut fast_retransmit = false;
+        let mut send_ack = false;
+        let mut try_send = false;
+        {
+            let s = match self.sock(id) {
+                Some(s) => s,
+                None => return,
+            };
+            s.peer_wnd = window;
+            // ACK processing.
+            if flags & TCP_ACK != 0 {
+                if seq_after(ack, s.snd_una) && !seq_after(ack, s.snd_nxt) {
+                    // Drain acknowledged data from tx_buf.
+                    if seq_after(ack, s.tx_buf_seq) {
+                        let acked = ack.wrapping_sub(s.tx_buf_seq) as usize;
+                        let drain = acked.min(s.tx_buf.len());
+                        s.tx_buf.drain(..drain);
+                        s.tx_buf_seq = s.tx_buf_seq.wrapping_add(drain as u32);
+                    }
+                    s.snd_una = ack;
+                    s.dup_acks = 0;
+                    s.retries = 0;
+                    s.rto_ticks = RTO_INIT_TICKS;
+                    if s.snd_una == s.snd_nxt {
+                        s.rto_deadline = 0;
+                    } else {
+                        s.rto_deadline = ticks() + s.rto_ticks;
+                    }
+                    // FIN acknowledged?
+                    if s.fin_sent && s.snd_una == s.snd_nxt {
+                        s.state = match s.state {
+                            TcpState::FinWait1 => TcpState::FinWait2,
+                            TcpState::Closing => TcpState::TimeWait,
+                            TcpState::LastAck => TcpState::Closed,
+                            other => other,
+                        };
+                        if s.state == TcpState::TimeWait {
+                            s.timewait_deadline = ticks() + TIME_WAIT_TICKS;
+                        }
+                    }
+                    try_send = true;
+                } else if ack == s.snd_una && payload.is_empty() && s.snd_una != s.snd_nxt {
+                    s.dup_acks += 1;
+                    if s.dup_acks >= 3 {
+                        s.dup_acks = 0;
+                        fast_retransmit = true;
+                    }
+                }
+            }
+            // Data processing (in-order only; overlap trimmed).
+            let mut data = payload;
+            let mut data_seq = seq;
+            if seq_before(data_seq, s.rcv_nxt) {
+                let overlap = s.rcv_nxt.wrapping_sub(data_seq) as usize;
+                if overlap >= data.len() {
+                    data = &[];
+                } else {
+                    data = &data[overlap..];
+                    data_seq = s.rcv_nxt;
+                }
+            }
+            if !data.is_empty() {
+                if data_seq == s.rcv_nxt && !s.shutdown_rd {
+                    let space = TCP_RX_CAP - s.rx_buf.len().min(TCP_RX_CAP);
+                    let take = data.len().min(space);
+                    s.rx_buf.extend(data[..take].iter().copied());
+                    s.rcv_nxt = s.rcv_nxt.wrapping_add(take as u32);
+                }
+                send_ack = true; // ACK data, dup-ACK gaps/overlaps
+            }
+            // FIN processing.
+            if flags & TCP_FIN != 0 {
+                let fin_seq = seq.wrapping_add(payload.len() as u32);
+                if fin_seq == s.rcv_nxt {
+                    s.rcv_nxt = s.rcv_nxt.wrapping_add(1);
+                    s.rx_eof = true;
+                    s.state = match s.state {
+                        TcpState::Established => TcpState::CloseWait,
+                        TcpState::FinWait1 => {
+                            if s.fin_sent && s.snd_una == s.snd_nxt {
+                                TcpState::TimeWait
+                            } else {
+                                TcpState::Closing
+                            }
+                        }
+                        TcpState::FinWait2 => TcpState::TimeWait,
+                        other => other,
+                    };
+                    if s.state == TcpState::TimeWait {
+                        s.timewait_deadline = ticks() + TIME_WAIT_TICKS;
+                    }
+                    send_ack = true;
+                } else {
+                    send_ack = true; // dup ACK to resync
+                }
+            }
+        }
+        if fast_retransmit {
+            self.tcp_retransmit(id);
+        }
+        if send_ack {
+            self.tcp_send_ack(id);
+        }
+        if try_send {
+            self.tcp_try_send(id);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API for the shell and the syscall layer
+// ---------------------------------------------------------------------------
+
+pub struct NetInfo {
+    pub present: bool,
+    pub mac: [u8; 6],
+    pub ip: Ip,
+    pub mask: Ip,
+    pub gateway: Ip,
+    pub dns: Ip,
+    pub configured: bool,
+    pub dhcp_bound: bool,
+    pub rx_frames: u64,
+    pub tx_frames: u64,
+    pub rx_dropped: u64,
+    pub bad_csum: u64,
+}
+
+pub fn info() -> NetInfo {
+    with_net(|s| NetInfo {
+        present: s.dev.is_some(),
+        mac: s.mac,
+        ip: s.ip,
+        mask: s.mask,
+        gateway: s.gateway,
+        dns: s.dns,
+        configured: s.configured,
+        dhcp_bound: s.dhcp_bound,
+        rx_frames: s.rx_frames,
+        tx_frames: s.tx_frames,
+        rx_dropped: s.rx_dropped,
+        bad_csum: s.bad_csum,
+    })
+}
+
+pub fn present() -> bool {
+    with_net(|s| s.dev.is_some())
+}
+
+/// Wait (sleep-polling) for DHCP/static configuration.
+pub fn wait_configured(timeout_ms: u64) -> bool {
+    let deadline = ticks() + timeout_ms / 10;
+    loop {
+        let (present, configured) = with_net(|s| (s.dev.is_some(), s.configured));
+        if configured {
+            return true;
+        }
+        if !present || ticks() >= deadline {
+            return configured;
+        }
+        sleep_ms(10);
+    }
+}
+
+/// One ICMP echo round trip. Returns RTT in ms (10 ms tick grain).
+pub fn ping(dst: Ip, timeout_ms: u64) -> Result<u64, &'static str> {
+    if is_loopback(dst) {
+        // Loopback echo through the real ICMP path.
+    } else if !wait_configured(5000) {
+        return Err("network not configured (no DHCP lease)");
+    }
+    if !is_loopback(dst) {
+        NetState::resolve_mac_blocking(dst);
+    }
+    let (id, seq, src) = with_net(|s| {
+        s.ping_seq = s.ping_seq.wrapping_add(1);
+        let seq = s.ping_seq;
+        s.ping_wait = Some((0x4D55, seq, None));
+        (0x4D55u16, seq, if is_loopback(dst) { IP_LOOPBACK } else { s.ip })
+    });
+    let mut msg = alloc::vec![0u8; 8 + 32];
+    msg[0] = 8; // echo request
+    put_be16(&mut msg, 4, id);
+    put_be16(&mut msg, 6, seq);
+    for (i, b) in msg[8..].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let sum = csum(&msg);
+    put_be16(&mut msg, 2, sum);
+    let sent_at = ticks();
+    let sent = with_net(|s| s.ip_send(src, dst, 1, &msg));
+    if !sent {
+        with_net(|s| s.ping_wait = None);
+        return Err("send failed (ARP unresolved?)");
+    }
+    let deadline = ticks() + timeout_ms / 10;
+    loop {
+        poll();
+        let reply = with_net(|s| match &s.ping_wait {
+            Some((_, _, slot)) => *slot,
+            None => None,
+        });
+        if let Some(at) = reply {
+            with_net(|s| s.ping_wait = None);
+            return Ok((at - sent_at) * 10);
+        }
+        if ticks() >= deadline {
+            with_net(|s| s.ping_wait = None);
+            return Err("timeout");
+        }
+        sleep_ms(5);
+    }
+}
+
+// --- Socket operations (single-step; blocking loops live in the
+// --- syscall layer, which owns user copies and timeouts) ---
+
+pub fn sock_create(kind: SockKind, nonblock: bool) -> Result<u32, i64> {
+    with_net(|s| {
+        if s.dev.is_none() {
+            // Loopback-only sockets still work without a NIC? No:
+            // keep it honest and simple — no device, no sockets,
+            // except that loopback would be nice for tests. The
+            // stack state exists either way, so allow creation and
+            // let non-loopback operations fail with ENETDOWN.
+        }
+        for (i, slot) in s.sockets.iter_mut().enumerate() {
+            if slot.is_none() {
+                let mut sock = Socket::new(kind);
+                sock.nonblock = nonblock;
+                *slot = Some(sock);
+                return Ok(i as u32);
+            }
+        }
+        Err(ENOBUFS)
+    })
+}
+
+pub fn sock_ref(id: u32) {
+    with_net(|s| {
+        if let Some(sock) = s.sock(id) {
+            sock.refs += 1;
+        }
+    });
+}
+
+/// An fd referencing this socket was destroyed.
+pub fn sock_unref(id: u32) {
+    with_net(|s| {
+        let mut rst_children: Vec<u32> = Vec::new();
+        if let Some(sock) = s.sock(id) {
+            sock.refs = sock.refs.saturating_sub(1);
+            if sock.refs == 0 {
+                match sock.kind {
+                    SockKind::Dgram => {}
+                    SockKind::Stream => match sock.state {
+                        TcpState::Listen => {
+                            rst_children = core::mem::take(&mut sock.accept_queue);
+                            sock.state = TcpState::Closed;
+                        }
+                        TcpState::Established
+                        | TcpState::CloseWait
+                        | TcpState::SynReceived => {
+                            // Orphaned connection: finish the FIN
+                            // handshake in the background.
+                            sock.fin_queued = true;
+                        }
+                        TcpState::SynSent => {
+                            sock.state = TcpState::Closed;
+                            sock.err = ECONNABORTED;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+        for child in rst_children {
+            let (seq, ack) = match s.sock(child) {
+                Some(c) => (c.snd_nxt, c.rcv_nxt),
+                None => continue,
+            };
+            s.tcp_segment(child, TCP_RST | TCP_ACK, seq, ack, &[], false);
+            if let Some(c) = s.sock(child) {
+                c.state = TcpState::Closed;
+                c.refs = 0;
+            }
+        }
+        // Push FIN for a just-orphaned connection.
+        let needs_fin = match s.sock(id) {
+            Some(sock) => sock.refs == 0 && sock.fin_queued && !sock.fin_sent,
+            None => false,
+        };
+        if needs_fin {
+            s.tcp_try_send(id);
+        }
+        s.reap_sockets();
+    });
+}
+
+pub fn sock_bind(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
+    with_net(|s| {
+        let (kind, state, cur_port) = match s.sock(id) {
+            Some(sock) => (sock.kind, sock.state, sock.local_port),
+            None => return Err(ENOTSOCK),
+        };
+        if kind == SockKind::Stream && state != TcpState::Closed {
+            return Err(EINVAL);
+        }
+        if cur_port != 0 && port != 0 {
+            return Err(EINVAL);
+        }
+        if ip != IP_ANY && ip != s.ip && !is_loopback(ip) {
+            return Err(EADDRNOTAVAIL);
+        }
+        let port = if port == 0 { s.alloc_ephemeral() } else { port };
+        if s.port_in_use(port, Some(id)) {
+            let reuse = s.sock(id).map(|x| x.reuseaddr).unwrap_or(false);
+            if !reuse {
+                return Err(EADDRINUSE);
+            }
+        }
+        if let Some(sock) = s.sock(id) {
+            sock.local_ip = ip;
+            sock.local_port = port;
+        }
+        Ok(())
+    })
+}
+
+pub fn sock_listen(id: u32, backlog: i64) -> Result<(), i64> {
+    with_net(|s| {
+        let sock = s.sock(id).ok_or(ENOTSOCK)?;
+        if sock.kind != SockKind::Stream {
+            return Err(EINVAL);
+        }
+        if sock.local_port == 0 {
+            return Err(EINVAL);
+        }
+        if sock.state != TcpState::Closed && sock.state != TcpState::Listen {
+            return Err(EINVAL);
+        }
+        sock.state = TcpState::Listen;
+        sock.backlog = backlog.clamp(1, 16) as usize;
+        crate::klog!("[net] tcp listening on port {}", sock.local_port);
+        Ok(())
+    })
+}
+
+/// Start a TCP connect (SYN) or set the UDP peer. Completion is
+/// observed via sock_connect_status.
+pub fn sock_connect_start(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
+    if !is_loopback(ip) {
+        if !present() {
+            return Err(ENETDOWN);
+        }
+        if !wait_configured(5000) {
+            return Err(ENETDOWN);
+        }
+    }
+    with_net(|s| {
+        let kind = s.sock(id).map(|x| x.kind).ok_or(ENOTSOCK)?;
+        match kind {
+            SockKind::Dgram => {
+                if s.sock(id).map(|x| x.local_port).unwrap_or(0) == 0 {
+                    let p = s.alloc_ephemeral();
+                    if let Some(sock) = s.sock(id) {
+                        sock.local_port = p;
+                    }
+                }
+                let our_ip = s.ip;
+                if let Some(sock) = s.sock(id) {
+                    sock.remote_ip = ip;
+                    sock.remote_port = port;
+                    sock.udp_connected = true;
+                    sock.err = 0;
+                    if sock.local_ip == IP_ANY {
+                        sock.local_ip = if is_loopback(ip) { IP_LOOPBACK } else { our_ip };
+                    }
+                }
+                Ok(())
+            }
+            SockKind::Stream => {
+                let state = s.sock(id).map(|x| x.state).unwrap_or(TcpState::Closed);
+                match state {
+                    TcpState::SynSent => return Err(EALREADY),
+                    TcpState::Established
+                    | TcpState::CloseWait
+                    | TcpState::FinWait1
+                    | TcpState::FinWait2 => return Err(EISCONN),
+                    TcpState::Closed => {}
+                    _ => return Err(EINVAL),
+                }
+                if s.sock(id).map(|x| x.local_port).unwrap_or(0) == 0 {
+                    let p = s.alloc_ephemeral();
+                    if let Some(sock) = s.sock(id) {
+                        sock.local_port = p;
+                    }
+                }
+                let iss = s.next_isn();
+                let local_ip = if is_loopback(ip) { IP_LOOPBACK } else { s.ip };
+                if let Some(sock) = s.sock(id) {
+                    if sock.local_ip == IP_ANY {
+                        sock.local_ip = local_ip;
+                    }
+                    sock.remote_ip = ip;
+                    sock.remote_port = port;
+                    sock.state = TcpState::SynSent;
+                    sock.iss = iss;
+                    sock.snd_una = iss;
+                    sock.snd_nxt = iss.wrapping_add(1);
+                    sock.tx_buf_seq = iss.wrapping_add(1);
+                    sock.err = 0;
+                    sock.retries = 0;
+                    sock.rto_ticks = RTO_INIT_TICKS;
+                    sock.rto_deadline = ticks() + RTO_INIT_TICKS;
+                    sock.connect_deadline = ticks() + 1000; // 10 s
+                }
+                crate::klog!("[net] tcp connect -> {}:{}", ip_str(ip), port);
+                // SYN may fail to leave if ARP is unresolved; the
+                // retransmit timer (and an early retry below via
+                // poll) resends it.
+                if !is_loopback(ip) {
+                    let hop = s.next_hop(ip);
+                    if s.arp_lookup(hop).is_none() {
+                        s.arp_request(hop);
+                        if let Some(sock) = s.sock(id) {
+                            sock.rto_deadline = ticks() + 20; // retry soon
+                        }
+                    }
+                }
+                s.tcp_segment(id, TCP_SYN, iss, 0, &[], true);
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Connect progress: Ok(true) established, Ok(false) in progress.
+pub fn sock_connect_status(id: u32) -> Result<bool, i64> {
+    poll();
+    with_net(|s| match s.sock(id) {
+        Some(sock) => {
+            if sock.kind == SockKind::Dgram {
+                return Ok(true);
+            }
+            match sock.state {
+                TcpState::Established
+                | TcpState::CloseWait
+                | TcpState::FinWait1
+                | TcpState::FinWait2
+                | TcpState::Closing
+                | TcpState::LastAck
+                | TcpState::TimeWait => Ok(true),
+                TcpState::SynSent | TcpState::SynReceived => Ok(false),
+                _ => Err(if sock.err != 0 { sock.err } else { ECONNREFUSED }),
+            }
+        }
+        None => Err(ENOTSOCK),
+    })
+}
+
+/// Accept one queued connection. Err(EAGAIN) when none is ready.
+pub fn sock_accept(id: u32) -> Result<u32, i64> {
+    poll();
+    with_net(|s| {
+        let state = s.sock(id).map(|x| x.state).ok_or(ENOTSOCK)?;
+        if state != TcpState::Listen {
+            return Err(EINVAL);
+        }
+        // Only hand out established children; SYN-RECEIVED ones
+        // stay queued until their handshake completes.
+        let queue = s.sock(id).map(|x| x.accept_queue.clone()).unwrap_or_default();
+        for child in queue {
+            let ready = s
+                .sock(child)
+                .map(|c| c.state == TcpState::Established || c.state == TcpState::CloseWait)
+                .unwrap_or(false);
+            if ready {
+                if let Some(l) = s.sock(id) {
+                    l.accept_queue.retain(|&q| q != child);
+                }
+                // Reference transfers from queue to the new fd.
+                return Ok(child);
+            }
+        }
+        Err(EAGAIN)
+    })
+}
+
+/// Send data. TCP: copies into the tx buffer (short count when
+/// full, EAGAIN when no space). UDP: one datagram to `dst` or the
+/// connected peer.
+pub fn sock_send(id: u32, data: &[u8], dst: Option<(Ip, u16)>) -> Result<usize, i64> {
+    poll();
+    // UDP to a new destination may need ARP first (blocking,
+    // outside the lock).
+    let udp_dst = with_net(|s| match s.sock(id) {
+        Some(sock) if sock.kind == SockKind::Dgram => {
+            Some(dst.unwrap_or((sock.remote_ip, sock.remote_port)))
+        }
+        _ => None,
+    });
+    if let Some((ip, _)) = udp_dst {
+        if ip != IP_ANY && ip != IP_BROADCAST && !is_loopback(ip) {
+            if !present() {
+                return Err(ENETDOWN);
+            }
+            if !wait_configured(5000) {
+                return Err(ENETDOWN);
+            }
+            NetState::resolve_mac_blocking(ip);
+        }
+    }
+    with_net(|s| {
+        let kind = s.sock(id).map(|x| x.kind).ok_or(ENOTSOCK)?;
+        match kind {
+            SockKind::Dgram => {
+                let (dst_ip, dst_port) = match dst {
+                    Some(d) => d,
+                    None => {
+                        let sock = s.sock(id).unwrap();
+                        if !sock.udp_connected {
+                            return Err(EDESTADDRREQ);
+                        }
+                        (sock.remote_ip, sock.remote_port)
+                    }
+                };
+                if data.len() + 28 > MTU {
+                    return Err(EMSGSIZE);
+                }
+                if s.sock(id).map(|x| x.local_port).unwrap_or(0) == 0 {
+                    let p = s.alloc_ephemeral();
+                    if let Some(sock) = s.sock(id) {
+                        sock.local_port = p;
+                    }
+                }
+                let our_ip = s.ip;
+                let (src_ip, src_port) = {
+                    let sock = s.sock(id).unwrap();
+                    let src = if sock.local_ip != IP_ANY {
+                        sock.local_ip
+                    } else if is_loopback(dst_ip) {
+                        IP_LOOPBACK
+                    } else {
+                        our_ip
+                    };
+                    (src, sock.local_port)
+                };
+                if s.udp_send_raw(src_ip, src_port, dst_ip, dst_port, data) {
+                    Ok(data.len())
+                } else {
+                    Err(ENETUNREACH)
+                }
+            }
+            SockKind::Stream => {
+                let (state, err, fin_queued, tx_len) = {
+                    let sock = s.sock(id).unwrap();
+                    (sock.state, sock.err, sock.fin_queued, sock.tx_buf.len())
+                };
+                if fin_queued {
+                    return Err(EPIPE);
+                }
+                match state {
+                    TcpState::Established | TcpState::CloseWait => {}
+                    TcpState::SynSent | TcpState::SynReceived => return Err(EAGAIN),
+                    TcpState::Closed => {
+                        return Err(if err == ECONNRESET || err == 0 {
+                            EPIPE
+                        } else {
+                            err
+                        })
+                    }
+                    _ => return Err(EPIPE),
+                }
+                let space = TCP_TX_CAP - tx_len.min(TCP_TX_CAP);
+                if space == 0 {
+                    return Err(EAGAIN);
+                }
+                let n = data.len().min(space);
+                if let Some(sock) = s.sock(id) {
+                    sock.tx_buf.extend_from_slice(&data[..n]);
+                }
+                s.tcp_try_send(id);
+                Ok(n)
+            }
+        }
+    })
+}
+
+/// Receive data. Ok((0, _)) is TCP EOF. Err(EAGAIN) = would block.
+pub fn sock_recv(
+    id: u32,
+    buf: &mut [u8],
+    peek: bool,
+) -> Result<(usize, Option<(Ip, u16)>), i64> {
+    poll();
+    with_net(|s| {
+        let kind = s.sock(id).map(|x| x.kind).ok_or(ENOTSOCK)?;
+        match kind {
+            SockKind::Dgram => {
+                let sock = s.sock(id).unwrap();
+                if let Some(dgram) = sock.udp_rx.front() {
+                    let n = dgram.data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&dgram.data[..n]);
+                    let from = (dgram.src_ip, dgram.src_port);
+                    if !peek {
+                        sock.udp_rx.pop_front();
+                    }
+                    return Ok((n, Some(from)));
+                }
+                if sock.err != 0 {
+                    let err = sock.err;
+                    sock.err = 0;
+                    return Err(err);
+                }
+                Err(EAGAIN)
+            }
+            SockKind::Stream => {
+                let sock = s.sock(id).unwrap();
+                if !sock.rx_buf.is_empty() && !sock.shutdown_rd {
+                    let n = sock.rx_buf.len().min(buf.len());
+                    for (i, b) in sock.rx_buf.iter().take(n).enumerate() {
+                        buf[i] = *b;
+                    }
+                    if !peek {
+                        sock.rx_buf.drain(..n);
+                    }
+                    let from = (sock.remote_ip, sock.remote_port);
+                    // Window reopened: tell the peer.
+                    if !peek {
+                        s.tcp_send_ack(id);
+                    }
+                    return Ok((n, Some(from)));
+                }
+                if sock.rx_eof || sock.shutdown_rd {
+                    return Ok((0, None));
+                }
+                if sock.err != 0 {
+                    let err = sock.err;
+                    sock.err = 0;
+                    return Err(err);
+                }
+                match sock.state {
+                    TcpState::Closed => Ok((0, None)),
+                    TcpState::Listen => Err(EINVAL),
+                    _ => Err(EAGAIN),
+                }
+            }
+        }
+    })
+}
+
+pub struct SockPoll {
+    pub readable: bool,
+    pub writable: bool,
+    pub err: bool,
+    pub hup: bool,
+}
+
+pub fn sock_poll(id: u32) -> SockPoll {
+    poll();
+    with_net(|s| {
+        // Snapshot the socket fields first: checking the accept
+        // queue needs a second borrow of the table.
+        let snap = s.sock(id).map(|sock| {
+            (
+                sock.kind,
+                sock.state,
+                sock.udp_rx.is_empty(),
+                sock.rx_buf.is_empty(),
+                sock.rx_eof,
+                sock.err,
+                sock.tx_buf.len(),
+                sock.accept_queue.clone(),
+            )
+        });
+        match snap {
+            Some((kind, state, udp_empty, rx_empty, rx_eof, err, tx_len, queue)) => match kind {
+                SockKind::Dgram => SockPoll {
+                    readable: !udp_empty || err != 0,
+                    writable: true,
+                    err: err != 0,
+                    hup: false,
+                },
+                SockKind::Stream => {
+                    let accept_ready = state == TcpState::Listen
+                        && queue.iter().any(|&c| {
+                            s.sock(c)
+                                .map(|x| {
+                                    x.state == TcpState::Established
+                                        || x.state == TcpState::CloseWait
+                                })
+                                .unwrap_or(false)
+                        });
+                    let connect_done = matches!(
+                        state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
+                    ) || (state == TcpState::Closed && err != 0);
+                    SockPoll {
+                        readable: accept_ready || !rx_empty || rx_eof || err != 0,
+                        writable: connect_done
+                            && (state != TcpState::Established || tx_len < TCP_TX_CAP),
+                        err: err != 0,
+                        hup: rx_eof && rx_empty,
+                    }
+                }
+            },
+            None => SockPoll {
+                readable: false,
+                writable: false,
+                err: true,
+                hup: true,
+            },
+        }
+    })
+}
+
+pub fn sock_shutdown(id: u32, how: u64) -> Result<(), i64> {
+    with_net(|s| {
+        let kind = s.sock(id).map(|x| x.kind).ok_or(ENOTSOCK)?;
+        if kind == SockKind::Dgram {
+            return Ok(());
+        }
+        let mut send_fin = false;
+        if let Some(sock) = s.sock(id) {
+            if how == 0 || how == 2 {
+                sock.shutdown_rd = true;
+                sock.rx_buf.clear();
+            }
+            if how == 1 || how == 2 {
+                if matches!(
+                    sock.state,
+                    TcpState::Established | TcpState::CloseWait | TcpState::SynReceived
+                ) {
+                    sock.fin_queued = true;
+                    send_fin = true;
+                }
+            }
+        }
+        if send_fin {
+            s.tcp_try_send(id);
+        }
+        Ok(())
+    })
+}
+
+pub fn sock_addrs(id: u32) -> Option<((Ip, u16), (Ip, u16))> {
+    with_net(|s| {
+        s.sock(id).map(|sock| {
+            (
+                (sock.local_ip, sock.local_port),
+                (sock.remote_ip, sock.remote_port),
+            )
+        })
+    })
+}
+
+pub fn sock_nonblock(id: u32) -> bool {
+    with_net(|s| s.sock(id).map(|x| x.nonblock).unwrap_or(false))
+}
+
+pub fn sock_set_nonblock(id: u32, nonblock: bool) {
+    with_net(|s| {
+        if let Some(sock) = s.sock(id) {
+            sock.nonblock = nonblock;
+        }
+    });
+}
+
+pub fn sock_timeouts(id: u32) -> (u64, u64) {
+    with_net(|s| {
+        s.sock(id)
+            .map(|x| (x.rcvtimeo_ms, x.sndtimeo_ms))
+            .unwrap_or((0, 0))
+    })
+}
+
+pub fn sock_set_timeout(id: u32, recv: bool, ms: u64) {
+    with_net(|s| {
+        if let Some(sock) = s.sock(id) {
+            if recv {
+                sock.rcvtimeo_ms = ms;
+            } else {
+                sock.sndtimeo_ms = ms;
+            }
+        }
+    });
+}
+
+pub fn sock_take_error(id: u32) -> i64 {
+    with_net(|s| match s.sock(id) {
+        Some(sock) => {
+            let err = sock.err;
+            sock.err = 0;
+            err
+        }
+        None => ENOTSOCK,
+    })
+}
+
+pub fn sock_set_reuseaddr(id: u32) {
+    with_net(|s| {
+        if let Some(sock) = s.sock(id) {
+            sock.reuseaddr = true;
+        }
+    });
+}
+
+pub fn sock_kind(id: u32) -> Option<SockKind> {
+    with_net(|s| s.sock(id).map(|x| x.kind))
+}
+
+/// Snapshot rows for `netstat`.
+pub fn socket_table() -> Vec<(u32, &'static str, &'static str, (Ip, u16), (Ip, u16))> {
+    with_net(|s| {
+        let mut rows = Vec::new();
+        for (i, slot) in s.sockets.iter().enumerate() {
+            if let Some(sock) = slot {
+                rows.push((
+                    i as u32,
+                    match sock.kind {
+                        SockKind::Stream => "tcp",
+                        SockKind::Dgram => "udp",
+                    },
+                    match sock.kind {
+                        SockKind::Stream => sock.state.name(),
+                        SockKind::Dgram => {
+                            if sock.udp_connected {
+                                "CONNECTED"
+                            } else {
+                                "UNCONN"
+                            }
+                        }
+                    },
+                    (sock.local_ip, sock.local_port),
+                    (sock.remote_ip, sock.remote_port),
+                ));
+            }
+        }
+        rows
+    })
+}
+
+/// HTTP GET helper for the kernel shell `httpget` command: connect,
+/// send the request, read to EOF (bounded), return the status line,
+/// total bytes and a printable preview.
+pub fn http_get(
+    ip: Ip,
+    port: u16,
+    host: &str,
+    path: &str,
+) -> Result<(String, usize, String), &'static str> {
+    let id = sock_create(SockKind::Stream, false).map_err(|_| "socket failed")?;
+    let result = (|| {
+        sock_connect_start(id, ip, port).map_err(|_| "connect failed")?;
+        let deadline = ticks() + 1000;
+        loop {
+            match sock_connect_status(id) {
+                Ok(true) => break,
+                Ok(false) => {
+                    if ticks() >= deadline {
+                        return Err("connect timeout");
+                    }
+                    sleep_ms(10);
+                }
+                Err(ECONNREFUSED) => return Err("connection refused"),
+                Err(_) => return Err("connect error"),
+            }
+        }
+        let mut req = String::from("GET ");
+        req.push_str(path);
+        req.push_str(" HTTP/1.0\r\nHost: ");
+        req.push_str(host);
+        req.push_str("\r\nUser-Agent: MuseOS/0.12\r\nConnection: close\r\n\r\n");
+        let mut sent = 0;
+        while sent < req.len() {
+            match sock_send(id, &req.as_bytes()[sent..], None) {
+                Ok(n) => sent += n,
+                Err(EAGAIN) => sleep_ms(10),
+                Err(_) => return Err("send failed"),
+            }
+        }
+        let mut total = 0usize;
+        let mut preview = String::new();
+        let deadline = ticks() + 1500; // 15 s overall
+        loop {
+            let mut buf = [0u8; 2048];
+            match sock_recv(id, &mut buf, false) {
+                Ok((0, _)) => break,
+                Ok((n, _)) => {
+                    total += n;
+                    if preview.len() < 1024 {
+                        for &b in &buf[..n] {
+                            if preview.len() >= 1024 {
+                                break;
+                            }
+                            preview.push(match b {
+                                b'\n' | b'\r' | b'\t' | 0x20..=0x7E => b as char,
+                                _ => '.',
+                            });
+                        }
+                    }
+                    if total > 1024 * 1024 {
+                        break;
+                    }
+                }
+                Err(EAGAIN) => {
+                    if ticks() >= deadline {
+                        return Err("read timeout");
+                    }
+                    sleep_ms(10);
+                }
+                Err(_) => break,
+            }
+        }
+        let first_line = preview
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .chars()
+            .take(80)
+            .collect::<String>();
+        Ok((first_line, total, preview))
+    })();
+    sock_unref(id);
+    result
+}
+
+/// Internal self-tests for `nettest`: checksum known-answer plus
+/// synthetic bad-checksum frames that must be dropped silently.
+pub fn nettest() -> Vec<String> {
+    let mut out = Vec::new();
+    // RFC 1071 worked example.
+    let kat = csum(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]);
+    out.push(alloc::format!(
+        "checksum KAT (RFC1071): {:#06x} {}",
+        kat,
+        if kat == 0x220d { "ok" } else { "FAIL" }
+    ));
+    with_net(|s| {
+        let our_ip = if s.configured { s.ip } else { [10, 0, 2, 15] };
+        let src_ip = [10, 0, 2, 99];
+        let src_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x63];
+        let our_mac = s.mac;
+        let build_frame = |proto: u8, payload: &[u8], corrupt_ip: bool| -> Vec<u8> {
+            let mut pkt = alloc::vec![0u8; 20 + payload.len()];
+            pkt[0] = 0x45;
+            put_be16(&mut pkt, 2, (20 + payload.len()) as u16);
+            pkt[8] = 64;
+            pkt[9] = proto;
+            pkt[12..16].copy_from_slice(&src_ip);
+            pkt[16..20].copy_from_slice(&our_ip);
+            let sum = csum(&pkt[..20]);
+            put_be16(&mut pkt, 10, if corrupt_ip { sum ^ 0xFFFF } else { sum });
+            pkt[20..].copy_from_slice(payload);
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&our_mac);
+            frame.extend_from_slice(&src_mac);
+            frame.extend_from_slice(&0x0800u16.to_be_bytes());
+            frame.extend_from_slice(&pkt);
+            frame
+        };
+
+        // 1. ICMP echo with a bad IP checksum: dropped, no reply.
+        let mut icmp = alloc::vec![0u8; 8];
+        icmp[0] = 8;
+        let sum = csum(&icmp);
+        put_be16(&mut icmp, 2, sum);
+        let (tx0, bad0) = (s.tx_frames, s.bad_csum);
+        let frame = build_frame(1, &icmp, true);
+        s.process_frame(&frame);
+        out.push(alloc::format!(
+            "bad IP checksum dropped: {} (bad_csum {}->{}, tx unchanged: {})",
+            if s.bad_csum == bad0 + 1 && s.tx_frames == tx0 { "ok" } else { "FAIL" },
+            bad0,
+            s.bad_csum,
+            s.tx_frames == tx0
+        ));
+
+        // 2. TCP SYN to a closed port with a bad TCP checksum:
+        // dropped, no RST.
+        let mut seg = alloc::vec![0u8; 20];
+        put_be16(&mut seg, 0, 40000);
+        put_be16(&mut seg, 2, 59998);
+        put_be32(&mut seg, 4, 12345);
+        seg[12] = 5 << 4;
+        seg[13] = TCP_SYN;
+        put_be16(&mut seg, 14, 8192);
+        let good = csum_pseudo(src_ip, our_ip, 6, &seg);
+        put_be16(&mut seg, 16, good ^ 0xFFFF);
+        let (tx0, bad0) = (s.tx_frames, s.bad_csum);
+        let frame = build_frame(6, &seg, false);
+        s.process_frame(&frame);
+        out.push(alloc::format!(
+            "bad TCP checksum dropped: {} (bad_csum {}->{}, tx unchanged: {})",
+            if s.bad_csum == bad0 + 1 && s.tx_frames == tx0 { "ok" } else { "FAIL" },
+            bad0,
+            s.bad_csum,
+            s.tx_frames == tx0
+        ));
+
+        // 3. Same SYN with a good checksum: RST must be emitted
+        // (only observable as a TX when a NIC is present).
+        put_be16(&mut seg, 16, good);
+        let tx0 = s.tx_frames;
+        let frame = build_frame(6, &seg, false);
+        s.process_frame(&frame);
+        if s.dev.is_some() && s.configured {
+            out.push(alloc::format!(
+                "closed-port SYN -> RST sent: {} (tx {}->{})",
+                if s.tx_frames == tx0 + 1 { "ok" } else { "FAIL" },
+                tx0,
+                s.tx_frames
+            ));
+        } else {
+            out.push(String::from(
+                "closed-port SYN -> RST: skipped (no NIC or unconfigured)",
+            ));
+        }
+    });
+    out
+}
