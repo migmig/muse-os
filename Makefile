@@ -15,6 +15,7 @@
 #   MEM                     게스트 메모리 (기본 256M)
 #   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
 #   NET                     user(기본, slirp 네트워크) / none(NIC 없이 부팅)
+#   SMP                     게스트 CPU 수 (기본 4, SMP=1 단일 코어)
 
 TARGET  := x86_64-unknown-uefi
 USER_TARGET := x86_64-unknown-none
@@ -41,6 +42,9 @@ MEM     ?= 256M
 # (then the built-in -netdev below must be replaced; simpler:
 #  NET=none make run QEMU_ARGS="-netdev user,id=net0,hostfwd=tcp::18080-:8080 -device virtio-net-pci,netdev=net0,disable-modern=on")
 NET     ?= user
+# Guest CPUs: the kernel enumerates them from the ACPI MADT and
+# boots APs via INIT-SIPI-SIPI. SMP=1 keeps the single-CPU path.
+SMP     ?= 4
 PYTHON  ?= python3
 
 UNAME_S := $(shell uname -s)
@@ -194,9 +198,9 @@ run: $(IMG) $(DISK)
 		fi; \
 		drives="$$drives -drive if=pflash,format=raw,file=$(VARS)"; \
 	fi; \
-	echo "QEMU: accel=$$accel firmware=$$code"; \
+	echo "QEMU: accel=$$accel smp=$(SMP) firmware=$$code"; \
 	exec qemu-system-x86_64 \
-		-machine q35 -m $(MEM) -accel $$accel $$cpu \
+		-machine q35 -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
 		$$drives \
 		-drive format=raw,file=$(IMG) \
 		-drive if=none,format=raw,file=$(DISK),id=musedisk \
@@ -225,6 +229,7 @@ help:
 	@echo "  make disk     disk.img (FAT16 데이터 디스크) 생성"
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 + virtio-net user 네트워크)"
 	@echo "                NET=none make run  # NIC 없이 부팅"
+	@echo "                SMP=1 make run     # 단일 코어 부팅 (기본 SMP=4)"
 	@echo "  make clean    빌드 산출물 삭제"
 	@echo ""
 	@echo "준비물:"
@@ -232,5 +237,5 @@ help:
 	@echo "  QEMU:  macOS 'brew install qemu' / Linux 'sudo apt install qemu-system-x86 ovmf'"
 	@echo "  Python 3 (ESP 이미지 생성, 표준 라이브러리만 사용)"
 	@echo ""
-	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, QEMU_ARGS"
+	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, SMP, NET, QEMU_ARGS"
 	@echo "  예) make run QEMU_ARGS=\"-serial stdio\"   # 시리얼 커널 로그"

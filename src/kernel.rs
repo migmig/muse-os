@@ -2,9 +2,12 @@
 //!
 //! Once firmware boot services are gone we own the machine:
 //!   * our own GDT (+ TSS with an IST stack for double faults)
-//!   * our own IDT: CPU exceptions, timer IRQ0, PS/2 keyboard IRQ1,
-//!     PS/2 mouse IRQ12
-//!   * 8259 PIC remapped to vectors 32/40, PIT at 100 Hz
+//!   * our own IDT: CPU exceptions, PS/2 keyboard/mouse IRQs,
+//!     Local APIC timer + reschedule/TLB IPIs
+//!   * ACPI MADT enumeration, Local APIC + IOAPIC (PIC/PIT kept as
+//!     the single-CPU fallback when no MADT/LAPIC is present)
+//!   * SMP: APs booted via INIT-SIPI-SIPI, one global run queue
+//!     under a spinlock, per-CPU GDT/TSS/idle task/timer
 //!   * PS/2 keyboard scancode translation into a lock-free ring buffer
 //!   * COM1 serial logging (the kernel's debug console)
 //!   * a physical frame allocator (bitmap over the UEFI memory map)
@@ -22,7 +25,10 @@ use core::fmt::Write as _;
 use core::arch::global_asm;
 
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 
 // ---------------------------------------------------------------------------
 // Port I/O
@@ -85,6 +91,187 @@ pub fn irq_save() -> u64 {
 pub fn irq_restore(rflags: u64) {
     if rflags & (1 << 9) != 0 {
         sti();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spinlocks + per-CPU state (SMP, 0.13.0)
+//
+// Locking rules for the whole kernel:
+//   * Every spinlock is taken with interrupts disabled on the local
+//     CPU (irq_save), so an IRQ handler on the same CPU can never
+//     deadlock against a task-context holder. IRQ handlers may take
+//     the scheduler lock; holders must therefore never wait (sleep,
+//     IPI-ack, device poll) while holding it.
+//   * Lock order (never invert): SCHED -> PIPE; SCHED -> HEAP/FRAME
+//     (reap collects under SCHED, frees after dropping it where the
+//     code can); CONSOLE/HEAP/FRAME/SERIAL/DISK/NET are leaf locks
+//     taken without SCHED held, except that klog (SERIAL) may be
+//     called with almost anything held, so SERIAL is innermost and
+//     its spin is bounded.
+//   * A task runs on at most one CPU at a time (state Running is
+//     only left via the scheduler's prev-task finalisation, after
+//     the context switch away has completed), which is what makes
+//     per-task fields (fds, brk, page tables) safe to touch from
+//     the owning task without the scheduler lock.
+// ---------------------------------------------------------------------------
+
+pub struct SpinLock(AtomicBool);
+
+impl SpinLock {
+    pub const fn new() -> Self {
+        SpinLock(AtomicBool::new(false))
+    }
+    /// Take the lock with local interrupts off; returns saved rflags.
+    pub fn lock(&self) -> u64 {
+        let flags = irq_save();
+        while self
+            .0
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        flags
+    }
+    pub fn unlock(&self, flags: u64) {
+        self.0.store(false, Ordering::Release);
+        irq_restore(flags);
+    }
+}
+
+/// Maximum CPUs we bring up (MADT may list more; extras stay parked
+/// in firmware state and are reported in the boot log).
+pub const MAX_CPUS: usize = 16;
+
+// Interrupt vectors above the legacy IRQ range (32..47).
+pub const VEC_APIC_TIMER: u64 = 48;
+pub const VEC_RESCHED_IPI: u64 = 49;
+pub const VEC_TLB_IPI: u64 = 50;
+pub const VEC_HALT_IPI: u64 = 253;
+pub const VEC_APIC_ERROR: u64 = 254;
+pub const VEC_APIC_SPURIOUS: u64 = 255;
+
+/// Per-CPU state. The first two fields are an ABI with the syscall
+/// entry stubs: each CPU's LSTAR points at its own stub clone, which
+/// stores the user RSP into `syscall_user_rsp` and loads the current
+/// task's kernel stack from `syscall_kstack` (maintained by the
+/// scheduler on every switch on that CPU). The struct is padded to
+/// exactly 256 bytes so stub N can address slot N as
+/// MUSE_PERCPU + N*256.
+#[repr(C)]
+pub struct PerCpu {
+    pub syscall_kstack: UnsafeCell<u64>,   // offset 0 (asm ABI)
+    pub syscall_user_rsp: UnsafeCell<u64>, // offset 8 (asm ABI)
+    pub apic_id: AtomicU32,
+    pub online: AtomicBool,
+    pub current: AtomicUsize, // task id running on this CPU
+    pub idle_task: AtomicUsize,
+    pub ticks: AtomicU64, // APIC/PIT timer interrupts on this CPU
+    pub switches: AtomicU64,
+    pub resched_ipis: AtomicU64,
+    pub tlb_ipis: AtomicU64,
+    /// Scheduler quantum left (owner CPU only).
+    pub quantum_left: UnsafeCell<u64>,
+    /// Task this CPU just switched away from, and the state it must
+    /// be finalised into by the incoming task (owner CPU only).
+    /// usize::MAX = none.
+    pub prev_task: UnsafeCell<usize>,
+    pub prev_state: UnsafeCell<u8>, // TaskState discriminant
+    /// TLB shootdown mailbox: address to invlpg (u64::MAX = reload CR3).
+    pub tlb_addr: AtomicU64,
+    _pad: [u8; 152], // fields end at offset 104 (with alignment)
+}
+
+// SAFETY: fields are atomics, except the UnsafeCells which are only
+// touched by the owning CPU (syscall stub, scheduler) or, for
+// syscall_kstack, written by the scheduler on the owning CPU before
+// the task that will syscall runs there.
+unsafe impl Sync for PerCpu {}
+
+impl PerCpu {
+    const fn new() -> Self {
+        PerCpu {
+            syscall_kstack: UnsafeCell::new(0),
+            syscall_user_rsp: UnsafeCell::new(0),
+            apic_id: AtomicU32::new(u32::MAX),
+            online: AtomicBool::new(false),
+            current: AtomicUsize::new(0),
+            idle_task: AtomicUsize::new(usize::MAX),
+            ticks: AtomicU64::new(0),
+            switches: AtomicU64::new(0),
+            resched_ipis: AtomicU64::new(0),
+            tlb_ipis: AtomicU64::new(0),
+            quantum_left: UnsafeCell::new(5),
+            prev_task: UnsafeCell::new(usize::MAX),
+            prev_state: UnsafeCell::new(0),
+            tlb_addr: AtomicU64::new(0),
+            _pad: [0; 152],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<PerCpu>() == 256);
+
+#[no_mangle]
+static MUSE_PERCPU: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
+
+pub fn percpu(cpu: usize) -> &'static PerCpu {
+    &MUSE_PERCPU[cpu.min(MAX_CPUS - 1)]
+}
+
+/// xAPIC id -> CPU index (-1 = unknown). Filled from the MADT before
+/// any AP starts; read by cpu_id() on every CPU.
+static APIC_ID_TO_CPU: [AtomicU32; 256] = [const { AtomicU32::new(u32::MAX) }; 256];
+
+/// True once the Local APIC timer/IPIs are the interrupt source
+/// (false = legacy PIC+PIT single-CPU fallback).
+static APIC_MODE: AtomicBool = AtomicBool::new(false);
+/// True once keyboard/mouse are routed through the IOAPIC (EOI via
+/// LAPIC instead of PIC for vectors 33/44).
+static IOAPIC_MODE: AtomicBool = AtomicBool::new(false);
+/// Local APIC MMIO base (identity mapped), 0 when absent.
+static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
+/// CPUs listed in the MADT (capped at MAX_CPUS for bring-up).
+static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
+
+pub fn ioapic_mode() -> bool {
+    IOAPIC_MODE.load(Ordering::Relaxed)
+}
+
+pub fn apic_mode() -> bool {
+    APIC_MODE.load(Ordering::Relaxed)
+}
+
+pub fn cpu_count() -> usize {
+    CPU_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn online_cpus() -> usize {
+    MUSE_PERCPU
+        .iter()
+        .filter(|c| c.online.load(Ordering::Relaxed))
+        .count()
+}
+
+/// Index of the CPU executing this code. Before APIC bring-up (and
+/// in PIC fallback mode) this is always the BSP, index 0. Afterwards
+/// it is derived from the Local APIC ID register, so it is correct
+/// in IRQ, syscall and task context alike without needing GS.
+pub fn cpu_id() -> usize {
+    if !APIC_MODE.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let base = LAPIC_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    let id = unsafe { ptr::read_volatile((base + 0x20) as *const u32) } >> 24;
+    let cpu = APIC_ID_TO_CPU[(id & 0xFF) as usize].load(Ordering::Relaxed);
+    if cpu == u32::MAX {
+        0
+    } else {
+        (cpu as usize).min(MAX_CPUS - 1)
     }
 }
 
@@ -641,11 +828,15 @@ static ALLOCATOR: KernelAllocator = KernelAllocator;
 #[repr(align(16))]
 #[allow(dead_code)]
 struct Stack([u8; 16384]);
-static mut DF_STACK: Stack = Stack([0; 16384]);
+/// Per-CPU double-fault IST stacks and GDT/TSS. A TSS cannot be
+/// shared between CPUs (busy bit, per-CPU RSP0/IST1), so each CPU
+/// loads its own copy; the descriptor layout is identical, so
+/// selectors (and the syscall STAR setup) are the same everywhere.
+static mut DF_STACKS: [Stack; MAX_CPUS] = [const { Stack([0; 16384]) }; MAX_CPUS];
 static mut KERNEL_STACK: Stack = Stack([0; 16384]);
 
-static mut GDT: [u64; 7] = [0; 7];
-static mut TSS: [u8; 104] = [0; 104];
+static mut GDTS: [[u64; 7]; MAX_CPUS] = [[0; 7]; MAX_CPUS];
+static mut TSSS: [[u8; 104]; MAX_CPUS] = [[0; 104]; MAX_CPUS];
 
 #[repr(C, packed)]
 struct DescriptorTablePointer {
@@ -696,19 +887,21 @@ fn gdt_entry(base: u32, limit: u32, access: u8, flags: u8) -> u64 {
     e
 }
 
-fn init_gdt() {
+fn init_gdt(cpu: usize) {
     unsafe {
-        // TSS: rsp0 at offset 4, IST1 at offset 36.
-        let tss = ptr::addr_of_mut!(TSS);
+        // TSS: rsp0 at offset 4, IST1 at offset 36. RSP0 starts as
+        // the boot stack on the BSP / the idle stack on APs; the
+        // scheduler rewrites it on every switch on this CPU.
+        let tss = ptr::addr_of_mut!(TSSS[cpu]);
         let rsp0 = ptr::addr_of!(KERNEL_STACK) as u64 + 16384;
-        let ist1 = ptr::addr_of!(DF_STACK) as u64 + 16384;
+        let ist1 = ptr::addr_of!(DF_STACKS[cpu]) as u64 + 16384;
         ptr::write_unaligned((*tss).as_mut_ptr().add(4) as *mut u64, rsp0);
         ptr::write_unaligned((*tss).as_mut_ptr().add(36) as *mut u64, ist1);
 
         // Layout is dictated by syscall/sysret (STAR MSR): syscall loads
         // CS=0x08, SS=0x10; sysret loads SS=0x18|3, CS=0x20|3. So the
         // user data descriptor must sit right before user code.
-        let gdt = &mut *ptr::addr_of_mut!(GDT);
+        let gdt = &mut *ptr::addr_of_mut!(GDTS[cpu]);
         gdt[0] = 0; // null
         gdt[1] = gdt_entry(0, 0xFFFFF, 0x9A, 0xA); // 0x08 kernel code, 64-bit
         gdt[2] = gdt_entry(0, 0xFFFFF, 0x92, 0xC); // 0x10 kernel data
@@ -721,8 +914,8 @@ fn init_gdt() {
         gdt[6] = tss_base >> 32;
 
         let ptr_desc = DescriptorTablePointer {
-            limit: (core::mem::size_of_val(&*ptr::addr_of!(GDT)) - 1) as u16,
-            base: ptr::addr_of!(GDT) as u64,
+            limit: (core::mem::size_of_val(&*ptr::addr_of!(GDTS[cpu])) - 1) as u16,
+            base: ptr::addr_of!(GDTS[cpu]) as u64,
         };
         muse_load_gdt(&ptr_desc);
     }
@@ -731,9 +924,9 @@ fn init_gdt() {
 /// Point TSS.RSP0 at the incoming task's kernel stack. The CPU loads
 /// RSP0 on any ring 3 -> ring 0 transition (interrupt, exception), so
 /// it must follow the current task on every context switch.
-fn set_tss_rsp0(top: u64) {
+fn set_tss_rsp0(cpu: usize, top: u64) {
     unsafe {
-        let tss = ptr::addr_of_mut!(TSS);
+        let tss = ptr::addr_of_mut!(TSSS[cpu]);
         ptr::write_unaligned((*tss).as_mut_ptr().add(4) as *mut u64, top);
     }
 }
@@ -819,7 +1012,8 @@ stub_addrs!(
     muse_isr14, muse_isr16, muse_isr17, muse_isr18, muse_isr19, muse_isr20,
     muse_isr21, muse_isr32, muse_isr33, muse_isr34, muse_isr35, muse_isr36,
     muse_isr37, muse_isr38, muse_isr39, muse_isr40, muse_isr41, muse_isr42,
-    muse_isr43, muse_isr44, muse_isr45, muse_isr46, muse_isr47
+    muse_isr43, muse_isr44, muse_isr45, muse_isr46, muse_isr47,
+    muse_isr48, muse_isr49, muse_isr50, muse_isr253, muse_isr254, muse_isr255
 );
 
 // Stubs normalise the stack to [vector, error_code] (pushing a dummy 0
@@ -878,6 +1072,12 @@ global_asm!(
     ISR_NOERR 45
     ISR_NOERR 46
     ISR_NOERR 47
+    ISR_NOERR 48
+    ISR_NOERR 49
+    ISR_NOERR 50
+    ISR_NOERR 253
+    ISR_NOERR 254
+    ISR_NOERR 255
 
     muse_isr_common:
         push rax
@@ -990,6 +1190,22 @@ fn init_idt() {
         for (i, f) in irqs.iter().enumerate() {
             set(idt, 32 + i, *f, 0);
         }
+        // Local APIC timer + IPIs (SMP). The IDT itself is shared by
+        // all CPUs; only GDT/TSS are per-CPU.
+        set(idt, VEC_APIC_TIMER as usize, muse_isr48, 0);
+        set(idt, VEC_RESCHED_IPI as usize, muse_isr49, 0);
+        set(idt, VEC_TLB_IPI as usize, muse_isr50, 0);
+        set(idt, VEC_HALT_IPI as usize, muse_isr253, 0);
+        set(idt, VEC_APIC_ERROR as usize, muse_isr254, 0);
+        set(idt, VEC_APIC_SPURIOUS as usize, muse_isr255, 0);
+    }
+    load_idt();
+}
+
+/// Load the shared IDT on this CPU (BSP builds it in init_idt, APs
+/// just load it).
+fn load_idt() {
+    unsafe {
         let ptr_desc = DescriptorTablePointer {
             limit: (core::mem::size_of_val(&*ptr::addr_of!(IDT)) - 1) as u16,
             base: ptr::addr_of!(IDT) as u64,
@@ -1061,6 +1277,883 @@ fn pit_init(hz: u32) {
         outb(0x40, (divisor >> 8) as u8);
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// ACPI MADT + Local APIC / IOAPIC + SMP bring-up (0.13.0)
+//
+// Boot path: RSDP (from the UEFI config table) -> XSDT/RSDT -> MADT
+// ("APIC") gives the CPU list (xAPIC ids), the Local APIC MMIO base,
+// IOAPIC(s) and interrupt source overrides. Nothing is hard-coded:
+// with no MADT or no LAPIC the kernel stays on the legacy PIC+PIT
+// single-CPU path above.
+//
+// Interrupt model in APIC mode:
+//   * Local APIC timer (periodic, calibrated against the PIT) at
+//     VEC_APIC_TIMER on every CPU drives accounting/preemption;
+//     only the BSP advances the global tick / wakes sleepers.
+//   * Keyboard (IRQ1) and mouse (IRQ12) are routed through the
+//     IOAPIC to the BSP at the same vectors as before (33/44);
+//     the 8259 PICs are masked off completely.
+//   * Reschedule IPI: sent to idle CPUs when work becomes ready.
+//   * TLB shootdown IPI: invlpg (or CR3 reload) + ack counter.
+//   * Halt IPI: panic/fatal path parks the other CPUs.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct MadtCpu {
+    apic_id: u32,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MadtIoApic {
+    addr: u64,
+    gsi_base: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MadtOverride {
+    irq: u8,
+    gsi: u32,
+    flags: u16, // polarity bits 0-1, trigger bits 2-3
+}
+
+struct MadtInfo {
+    lapic_base: u64,
+    cpus: [MadtCpu; MAX_CPUS],
+    cpu_total: usize, // listed in MADT (may exceed MAX_CPUS)
+    ioapics: [MadtIoApic; 4],
+    ioapic_count: usize,
+    overrides: [MadtOverride; 16],
+    override_count: usize,
+}
+
+static mut MADT: Option<MadtInfo> = None;
+
+fn madt() -> Option<&'static MadtInfo> {
+    unsafe { (*ptr::addr_of!(MADT)).as_ref() }
+}
+
+/// Bounded byte read from an ACPI table (identity mapped). Tables
+/// live in firmware ACPI memory below 4 GiB on every platform we
+/// target; anything outside the mapped range is rejected.
+fn acpi_read(addr: u64, len: usize) -> Option<&'static [u8]> {
+    let end = addr.checked_add(len as u64)?;
+    if addr == 0 || end > 4 * GIB {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+}
+
+fn acpi_checksum_ok(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0
+}
+
+fn rd_u32le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+fn rd_u64le(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+/// Parse RSDP -> XSDT/RSDT -> MADT. Returns false (and logs why) if
+/// anything is missing or malformed; the caller then stays on the
+/// PIC+PIT fallback. All lengths are bounded before use.
+fn acpi_parse_madt(rsdp_addr: u64) -> bool {
+    let rsdp = match acpi_read(rsdp_addr, 36) {
+        Some(r) => r,
+        None => {
+            crate::klog!("[acpi] no RSDP; staying on PIC+PIT single CPU");
+            return false;
+        }
+    };
+    if &rsdp[0..8] != b"RSD PTR " {
+        crate::klog!("[acpi] RSDP signature mismatch; staying on PIC+PIT");
+        return false;
+    }
+    let revision = rsdp[15];
+    if !acpi_checksum_ok(&rsdp[0..20]) {
+        crate::klog!("[acpi] RSDP checksum bad; staying on PIC+PIT");
+        return false;
+    }
+    // Prefer XSDT (ACPI 2.0+, 64-bit entries), fall back to RSDT.
+    let (sdt_addr, entry_size) = if revision >= 2 {
+        let len = rd_u32le(rsdp, 20) as usize;
+        if len < 36 || !acpi_read(rsdp_addr, len).map_or(false, acpi_checksum_ok) {
+            crate::klog!("[acpi] RSDP extended checksum bad; staying on PIC+PIT");
+            return false;
+        }
+        (rd_u64le(rsdp, 24), 8usize)
+    } else {
+        (rd_u32le(rsdp, 16) as u64, 4usize)
+    };
+    let sdt_head = match acpi_read(sdt_addr, 36) {
+        Some(h) => h,
+        None => return false,
+    };
+    let sig_ok = if entry_size == 8 {
+        &sdt_head[0..4] == b"XSDT"
+    } else {
+        &sdt_head[0..4] == b"RSDT"
+    };
+    let sdt_len = rd_u32le(sdt_head, 4) as usize;
+    if !sig_ok || sdt_len < 36 || sdt_len > 64 * 1024 {
+        crate::klog!("[acpi] SDT header invalid; staying on PIC+PIT");
+        return false;
+    }
+    let sdt = match acpi_read(sdt_addr, sdt_len) {
+        Some(s) if acpi_checksum_ok(s) => s,
+        _ => {
+            crate::klog!("[acpi] SDT checksum bad; staying on PIC+PIT");
+            return false;
+        }
+    };
+    let entries = (sdt_len - 36) / entry_size;
+    let mut madt_addr = 0u64;
+    for i in 0..entries {
+        let at = if entry_size == 8 {
+            rd_u64le(sdt, 36 + i * 8)
+        } else {
+            rd_u32le(sdt, 36 + i * 4) as u64
+        };
+        if let Some(h) = acpi_read(at, 36) {
+            if &h[0..4] == b"APIC" {
+                madt_addr = at;
+                break;
+            }
+        }
+    }
+    if madt_addr == 0 {
+        crate::klog!("[acpi] no MADT (APIC table); staying on PIC+PIT");
+        return false;
+    }
+    let head = acpi_read(madt_addr, 44).unwrap();
+    let madt_len = rd_u32le(head, 4) as usize;
+    if madt_len < 44 || madt_len > 256 * 1024 {
+        crate::klog!("[acpi] MADT length invalid; staying on PIC+PIT");
+        return false;
+    }
+    let table = match acpi_read(madt_addr, madt_len) {
+        Some(t) if acpi_checksum_ok(t) => t,
+        _ => {
+            crate::klog!("[acpi] MADT checksum bad; staying on PIC+PIT");
+            return false;
+        }
+    };
+    let mut info = MadtInfo {
+        lapic_base: rd_u32le(table, 36) as u64,
+        cpus: [MadtCpu { apic_id: u32::MAX, enabled: false }; MAX_CPUS],
+        cpu_total: 0,
+        ioapics: [MadtIoApic { addr: 0, gsi_base: 0 }; 4],
+        ioapic_count: 0,
+        overrides: [MadtOverride { irq: 0, gsi: 0, flags: 0 }; 16],
+        override_count: 0,
+    };
+    let mut off = 44usize;
+    while off + 2 <= madt_len {
+        let ty = table[off];
+        let len = table[off + 1] as usize;
+        if len < 2 || off + len > madt_len {
+            break; // malformed entry: stop, keep what we have
+        }
+        let e = &table[off..off + len];
+        match ty {
+            0 if len >= 8 => {
+                // Processor Local APIC: uid, apic_id, flags.
+                let flags = rd_u32le(e, 4);
+                let enabled = flags & 1 != 0 || flags & 2 != 0; // enabled or online-capable
+                if info.cpu_total < MAX_CPUS {
+                    info.cpus[info.cpu_total] = MadtCpu {
+                        apic_id: e[3] as u32,
+                        enabled,
+                    };
+                }
+                info.cpu_total += 1;
+            }
+            1 if len >= 12 => {
+                // IOAPIC: id, reserved, address, GSI base.
+                if info.ioapic_count < info.ioapics.len() {
+                    let n = info.ioapic_count;
+                    info.ioapics[n] = MadtIoApic {
+                        addr: rd_u32le(e, 4) as u64,
+                        gsi_base: rd_u32le(e, 8),
+                    };
+                    info.ioapic_count += 1;
+                }
+            }
+            2 if len >= 10 => {
+                // Interrupt Source Override: bus, irq, gsi, flags.
+                if info.override_count < info.overrides.len() {
+                    let n = info.override_count;
+                    info.overrides[n] = MadtOverride {
+                        irq: e[3],
+                        gsi: rd_u32le(e, 4),
+                        flags: u16::from_le_bytes(e[8..10].try_into().unwrap()),
+                    };
+                    info.override_count += 1;
+                }
+            }
+            5 if len >= 12 => {
+                // Local APIC Address Override (64-bit).
+                info.lapic_base = rd_u64le(e, 4);
+            }
+            9 => {
+                // Processor Local x2APIC: we drive xAPIC MMIO only.
+                // Count it so the log is honest; QEMU q35 lists
+                // type-0 entries unless x2APIC is forced.
+                info.cpu_total += 1;
+                crate::klog!("[acpi] x2APIC CPU entry ignored (xAPIC MMIO only)");
+            }
+            _ => {}
+        }
+        off += len;
+    }
+    let usable = info
+        .cpus
+        .iter()
+        .take(info.cpu_total.min(MAX_CPUS))
+        .filter(|c| c.enabled && c.apic_id != u32::MAX)
+        .count();
+    crate::klog!(
+        "[acpi] MADT: {} CPUs listed ({} usable, cap {}), LAPIC {:#x}, {} IOAPIC(s), {} overrides",
+        info.cpu_total,
+        usable,
+        MAX_CPUS,
+        info.lapic_base,
+        info.ioapic_count,
+        info.override_count
+    );
+    if usable == 0 || info.lapic_base == 0 {
+        return false;
+    }
+    // Assign CPU indices: BSP (the CPU running this code, identified
+    // by its LAPIC id once MMIO is readable) becomes index 0, the
+    // rest follow MADT order. The LAPIC base is identity mapped.
+    LAPIC_BASE.store(info.lapic_base, Ordering::Relaxed);
+    let bsp_id = lapic_id_raw();
+    let mut order: [usize; MAX_CPUS] = [usize::MAX; MAX_CPUS];
+    let mut n = 0usize;
+    for pass in 0..2 {
+        for i in 0..info.cpu_total.min(MAX_CPUS) {
+            let c = info.cpus[i];
+            if !c.enabled || c.apic_id == u32::MAX {
+                continue;
+            }
+            if (pass == 0) != (c.apic_id == bsp_id) {
+                continue;
+            }
+            if order[..n].contains(&i) {
+                continue;
+            }
+            order[n] = i;
+            n += 1;
+        }
+    }
+    // Rewrite the CPU list in index order.
+    let mut sorted = [MadtCpu { apic_id: u32::MAX, enabled: false }; MAX_CPUS];
+    for (idx, &src) in order[..n].iter().enumerate() {
+        sorted[idx] = info.cpus[src];
+        percpu(idx).apic_id.store(sorted[idx].apic_id, Ordering::Relaxed);
+        if sorted[idx].apic_id < 256 {
+            APIC_ID_TO_CPU[sorted[idx].apic_id as usize]
+                .store(idx as u32, Ordering::Relaxed);
+        }
+    }
+    info.cpus = sorted;
+    CPU_COUNT.store(n.max(1), Ordering::Relaxed);
+    percpu(0).online.store(true, Ordering::Relaxed);
+    unsafe {
+        *ptr::addr_of_mut!(MADT) = Some(info);
+    }
+    true
+}
+
+// --- Local APIC ------------------------------------------------------------
+
+fn lapic_read(off: u64) -> u32 {
+    let base = LAPIC_BASE.load(Ordering::Relaxed);
+    unsafe { ptr::read_volatile((base + off) as *const u32) }
+}
+
+fn lapic_write(off: u64, val: u32) {
+    let base = LAPIC_BASE.load(Ordering::Relaxed);
+    unsafe { ptr::write_volatile((base + off) as *mut u32, val) }
+}
+
+fn lapic_id_raw() -> u32 {
+    lapic_read(0x20) >> 24
+}
+
+fn lapic_eoi() {
+    lapic_write(0xB0, 0);
+}
+
+/// Enable this CPU's Local APIC: MSR enable bit, spurious vector,
+/// task priority 0, LVT entries masked except timer (set later).
+fn lapic_enable() {
+    let base = LAPIC_BASE.load(Ordering::Relaxed);
+    let msr = rdmsr(0x1B); // IA32_APIC_BASE
+    // Keep the BSP bit, set base + global enable (bit 11). x2APIC
+    // mode (bit 10) is left off: we use MMIO.
+    wrmsr(0x1B, (msr & (1 << 8)) | (base & !0xFFF) | (1 << 11));
+    lapic_write(0xF0, 0x100 | VEC_APIC_SPURIOUS as u32); // SVR: enable + spurious vec
+    lapic_write(0x80, 0); // TPR: accept all priorities
+    lapic_write(0x320, 1 << 16); // LVT timer: masked for now
+    // LINT0: on the BSP keep ExtINT (virtual wire) so legacy PIC
+    // IRQs still arrive during calibration and in the no-IOAPIC
+    // fallback; once the IOAPIC owns IRQ1/12 the PICs are masked
+    // and ExtINT simply never fires. APs mask it.
+    if cpu_id() == 0 {
+        lapic_write(0x350, 0x700); // LVT LINT0: ExtINT, unmasked
+    } else {
+        lapic_write(0x350, 1 << 16); // LVT LINT0: masked
+    }
+    lapic_write(0x360, 1 << 16); // LVT LINT1: masked
+    lapic_write(0x370, (1 << 16) | VEC_APIC_ERROR as u32); // LVT error: masked
+    lapic_write(0x280, 0); // ESR: clear (write first, then read)
+    let _ = lapic_read(0x280);
+}
+
+/// APIC timer initial count for a 100 Hz periodic tick, calibrated
+/// on the BSP against the PIT before the PIC is masked off. APs use
+/// the same value (uniform timer frequency on QEMU/real SMP parts
+/// of one machine; documented assumption).
+static APIC_TIMER_INIT: AtomicU32 = AtomicU32::new(0);
+
+/// Calibrate the APIC timer against PIT ticks. Called on the BSP
+/// with the PIC/PIT still delivering IRQ0; enables interrupts for
+/// ~100 ms. The scheduler is not started yet, so the tick handler
+/// only counts.
+fn lapic_timer_calibrate() {
+    lapic_enable();
+    lapic_write(0x3E0, 0b1011); // divide config: divide by 16
+    lapic_write(0x320, 1 << 16); // LVT timer masked, one-shot
+    lapic_write(0x380, 0xFFFF_FFFF); // initial count
+    let start = ticks();
+    sti();
+    let mut spins = 0u64;
+    while ticks() < start + 10 {
+        spins += 1;
+        if spins > 2_000_000_000 {
+            break; // PIT not delivering; fall through with estimate
+        }
+        core::hint::spin_loop();
+    }
+    cli();
+    if ticks() < start + 10 {
+        crate::klog!("[apic] WARNING: PIT ticks stalled during calibration");
+    }
+    let elapsed = 0xFFFF_FFFFu32.wrapping_sub(lapic_read(0x390));
+    // 10 PIT ticks = 100 ms; one 100 Hz period is a tenth of that.
+    let init = (elapsed / 10).max(1);
+    APIC_TIMER_INIT.store(init, Ordering::Relaxed);
+    crate::klog!(
+        "[apic] timer calibrated: {} counts/10ms (divide 16, vs PIT)",
+        init
+    );
+}
+
+/// Start the periodic 100 Hz APIC timer on this CPU.
+fn lapic_timer_start() {
+    let init = APIC_TIMER_INIT.load(Ordering::Relaxed);
+    lapic_write(0x3E0, 0b1011); // divide by 16
+    lapic_write(0x320, (1 << 17) | VEC_APIC_TIMER as u32); // periodic + vector
+    lapic_write(0x380, init);
+}
+
+/// Send an IPI. `dest_apic_id` None = all but self (shorthand).
+fn lapic_send_ipi(dest_apic_id: Option<u32>, vector: u64, delivery: u32) {
+    // Wait for any previous IPI to finish (delivery status bit).
+    let mut spins = 0u32;
+    while lapic_read(0x300) & (1 << 12) != 0 {
+        spins += 1;
+        if spins > 1_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let (dest, shorthand) = match dest_apic_id {
+        Some(id) => (id << 24, 0u32),
+        None => (0, 0b11 << 18), // all excluding self
+    };
+    lapic_write(0x310, dest);
+    // vector | delivery mode | physical dest | assert | edge.
+    lapic_write(0x300, shorthand | (1 << 14) | (delivery << 8) | vector as u32);
+}
+
+/// Wake idle CPUs so newly-ready work runs without waiting for
+/// their next timer tick. Called after spawn / sleeper wake.
+pub fn kick_idle_cpus() {
+    if !apic_mode() {
+        return;
+    }
+    let me = cpu_id();
+    for cpu in 0..cpu_count() {
+        if cpu == me {
+            continue;
+        }
+        let pc = percpu(cpu);
+        if !pc.online.load(Ordering::Relaxed) {
+            continue;
+        }
+        if pc.current.load(Ordering::Relaxed) == pc.idle_task.load(Ordering::Relaxed) {
+            lapic_send_ipi(
+                Some(pc.apic_id.load(Ordering::Relaxed)),
+                VEC_RESCHED_IPI,
+                0,
+            );
+        }
+    }
+}
+
+/// TLB shootdown: ask every other online CPU to invlpg `addr`
+/// (u64::MAX = reload CR3) and wait (bounded) for acks. Must not be
+/// called with the scheduler lock held: a target spinning on that
+/// lock with IF=0 could not take the IPI. In practice our CR3
+/// reload on every migration already flushes stale user entries;
+/// this keeps the kernel-half mappings (trampoline page) and
+/// mprotect honest on all cores.
+static TLB_ACKS: AtomicU64 = AtomicU64::new(0);
+
+pub fn tlb_shootdown(addr: u64) {
+    // Local invalidation first.
+    unsafe {
+        if addr == u64::MAX {
+            let cr3: u64;
+            core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+            core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+        } else {
+            core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack));
+        }
+    }
+    if !apic_mode() {
+        return;
+    }
+    let me = cpu_id();
+    let mut targets = 0u64;
+    for cpu in 0..cpu_count() {
+        if cpu == me || !percpu(cpu).online.load(Ordering::Relaxed) {
+            continue;
+        }
+        percpu(cpu).tlb_addr.store(addr, Ordering::SeqCst);
+        targets += 1;
+    }
+    if targets == 0 {
+        return;
+    }
+    TLB_ACKS.store(0, Ordering::SeqCst);
+    lapic_send_ipi(None, VEC_TLB_IPI, 0);
+    // Bounded wait: a wedged CPU must not hang the caller forever.
+    let mut spins = 0u64;
+    while TLB_ACKS.load(Ordering::SeqCst) < targets {
+        spins += 1;
+        if spins > 50_000_000 {
+            crate::klog!(
+                "[smp] WARNING: TLB shootdown ack timeout ({}/{})",
+                TLB_ACKS.load(Ordering::SeqCst),
+                targets
+            );
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Park every other CPU (panic / fatal exception path).
+pub fn halt_other_cpus() {
+    if apic_mode() && online_cpus() > 1 {
+        lapic_send_ipi(None, VEC_HALT_IPI, 0);
+    }
+}
+
+// --- IOAPIC ----------------------------------------------------------------
+
+fn ioapic_read(addr: u64, reg: u32) -> u32 {
+    unsafe {
+        ptr::write_volatile(addr as *mut u32, reg);
+        ptr::read_volatile((addr + 0x10) as *const u32)
+    }
+}
+
+fn ioapic_write(addr: u64, reg: u32, val: u32) {
+    unsafe {
+        ptr::write_volatile(addr as *mut u32, reg);
+        ptr::write_volatile((addr + 0x10) as *mut u32, val);
+    }
+}
+
+/// Route one legacy IRQ through the IOAPIC to the BSP. Applies the
+/// MADT source override (GSI + polarity/trigger) when present.
+fn ioapic_route(info: &MadtInfo, irq: u8, vector: u64) -> bool {
+    let (mut gsi, mut flags) = (irq as u32, 0u16);
+    for o in &info.overrides[..info.override_count] {
+        if o.irq == irq {
+            gsi = o.gsi;
+            flags = o.flags;
+            break;
+        }
+    }
+    for io in &info.ioapics[..info.ioapic_count] {
+        let max_redir = ((ioapic_read(io.addr, 1) >> 16) & 0xFF) as u32;
+        if gsi < io.gsi_base || gsi > io.gsi_base + max_redir {
+            continue;
+        }
+        let pin = gsi - io.gsi_base;
+        let polarity_low = (flags & 0b11) == 0b11;
+        let level = ((flags >> 2) & 0b11) == 0b11;
+        let mut low = vector as u32; // fixed delivery, physical dest
+        if polarity_low {
+            low |= 1 << 13;
+        }
+        if level {
+            low |= 1 << 15;
+        }
+        let dest = percpu(0).apic_id.load(Ordering::Relaxed) << 24;
+        // Mask while programming, then unmask.
+        ioapic_write(io.addr, 0x10 + pin * 2, low | (1 << 16));
+        ioapic_write(io.addr, 0x10 + pin * 2 + 1, dest);
+        ioapic_write(io.addr, 0x10 + pin * 2, low);
+        crate::klog!(
+            "[ioapic] IRQ{} -> GSI{} pin{} vector{} dest apic{} ({}{})",
+            irq,
+            gsi,
+            pin,
+            vector,
+            percpu(0).apic_id.load(Ordering::Relaxed),
+            if polarity_low { "low" } else { "high" },
+            if level { "/level" } else { "/edge" }
+        );
+        return true;
+    }
+    false
+}
+
+/// Mask every IOAPIC pin, route keyboard+mouse to the BSP, then
+/// mask the legacy PICs off. Returns false when no IOAPIC exists
+/// (keyboard/mouse then stay on the PIC; APIC timer/IPIs still run).
+fn ioapic_init(info: &MadtInfo) -> bool {
+    if info.ioapic_count == 0 {
+        crate::klog!("[ioapic] none in MADT; keyboard/mouse stay on PIC");
+        return false;
+    }
+    for io in &info.ioapics[..info.ioapic_count] {
+        let max_redir = ((ioapic_read(io.addr, 1) >> 16) & 0xFF) as u32;
+        for pin in 0..=max_redir {
+            ioapic_write(io.addr, 0x10 + pin * 2, 1 << 16); // masked
+        }
+    }
+    let kbd = ioapic_route(info, 1, 33);
+    let mouse = ioapic_route(info, 12, 44);
+    if kbd && mouse {
+        // Legacy PICs fully masked: IOAPIC is the only IRQ source.
+        unsafe {
+            outb(PIC1_DATA, 0xFF);
+            outb(PIC2_DATA, 0xFF);
+        }
+        IOAPIC_MODE.store(true, Ordering::Relaxed);
+        crate::klog!("[ioapic] keyboard/mouse routed; PIC masked off");
+        true
+    } else {
+        crate::klog!("[ioapic] routing failed (kbd={} mouse={}); PIC kept", kbd, mouse);
+        false
+    }
+}
+
+// --- AP trampoline + bring-up ----------------------------------------------
+//
+// SIPI starts an AP in real mode at a 4 KiB page below 1 MiB. We use
+// 0x8000 for code (made RX for the duration of bring-up, unmapped
+// afterwards) and 0x9000 for the data block the BSP fills per AP:
+//   +0x00 cr3        +0x08 stack_top   +0x10 entry (ap_entry)
+//   +0x18 cpu index  +0x20 cr4 (u32)   +0x24 cr0 (u32)
+//   +0x28 efer lo    +0x2C efer hi
+// The trampoline is position-dependent by design. LLVM's
+// integrated assembler rejects label-difference expressions, so
+// the absolute addresses inside it are placeholders that the BSP
+// patches after copying it to 0x8000 (patch sites are labelled).
+
+extern "C" {
+    static muse_ap_trampoline_start: u8;
+    static muse_ap_trampoline_end: u8;
+    static muse_ap_patch_lgdt16: u8;
+    static muse_ap_patch_far16: u8;
+    static muse_ap_patch_lgdt32: u8;
+    static muse_ap_patch_far32: u8;
+    static muse_ap_pmode: u8;
+    static muse_ap_lmode: u8;
+    static muse_ap_gdt: u8;
+    static muse_ap_gdt_ptr: u8;
+}
+
+global_asm!(
+    r#"
+    .section .text
+    .global muse_ap_trampoline_start
+    .global muse_ap_trampoline_end
+    .global muse_ap_patch_lgdt16
+    .global muse_ap_patch_far16
+    .global muse_ap_patch_lgdt32
+    .global muse_ap_patch_far32
+    .global muse_ap_pmode
+    .global muse_ap_lmode
+    .global muse_ap_gdt
+    .global muse_ap_gdt_ptr
+    muse_ap_trampoline_start:
+        .code16
+        cli
+        xor ax, ax
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov sp, 0x7C00
+    muse_ap_patch_lgdt16:
+        mov bx, 0x1111
+        lgdt [bx]
+        mov eax, cr0
+        or al, 1
+        mov cr0, eax
+    muse_ap_patch_far16:
+        .byte 0xEA
+        .word 0x2222
+        .word 0x08
+    muse_ap_pmode:
+        .code32
+        mov ax, 0x10
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov fs, ax
+        mov gs, ax
+        mov eax, [0x9020]
+        mov cr4, eax
+        mov eax, [0x9000]
+        mov cr3, eax
+        mov ecx, 0xC0000080
+        mov eax, [0x9028]
+        mov edx, [0x902C]
+        wrmsr
+        mov eax, [0x9024]
+        mov cr0, eax
+    muse_ap_patch_lgdt32:
+        mov ebx, 0x33333333
+        lgdt [ebx]
+    muse_ap_patch_far32:
+        .byte 0xEA
+        .long 0x44444444
+        .word 0x18
+    muse_ap_lmode:
+        .code64
+        mov ax, 0x20
+        mov ds, ax
+        mov es, ax
+        mov ss, ax
+        mov fs, ax
+        mov gs, ax
+        mov rax, 0x9000
+        mov rsp, [rax + 8]
+        mov rcx, [rax + 0x18]
+        mov rax, [rax + 0x10]
+        xor ebp, ebp
+        call rax
+        cli
+    muse_ap_dead:
+        hlt
+        jmp muse_ap_dead
+    muse_ap_gdt:
+        // Accessed bits pre-set: the trampoline page is RX during
+        // bring-up, so the CPU must not need to write descriptors.
+        .quad 0x0000000000000000
+        .quad 0x00CF9B000000FFFF
+        .quad 0x00CF93000000FFFF
+        .quad 0x00AF9B000000FFFF
+        .quad 0x00CF93000000FFFF
+    muse_ap_gdt_ptr:
+        .word 39
+        .long 0x55555555
+    muse_ap_trampoline_end:
+        .code64
+    "#
+);
+
+const TRAMPOLINE_ADDR: u64 = 0x8000;
+const TRAMPOLINE_DATA: u64 = 0x9000;
+
+fn rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// Busy-wait roughly `cycles` TSC cycles (AP bring-up delays; the
+/// exact duration does not matter, QEMU/real APs tolerate generous
+/// INIT/SIPI spacing).
+fn delay_cycles(cycles: u64) {
+    let start = rdtsc();
+    while rdtsc().wrapping_sub(start) < cycles {
+        core::hint::spin_loop();
+    }
+}
+
+/// Start every AP in the MADT list. Called on the BSP after the
+/// scheduler (with per-CPU idle tasks) exists, interrupts off.
+/// Each AP runs ap_entry() and parks in its idle task.
+fn start_aps() {
+    let info = match madt() {
+        Some(i) => i,
+        None => return,
+    };
+    if cpu_count() <= 1 {
+        crate::klog!("[smp] single CPU (MADT lists 1 usable); no APs to start");
+        return;
+    }
+    if kernel_cr3() == 0 {
+        crate::klog!("[smp] WARNING: no own page tables; APs not started");
+        return;
+    }
+    // Copy the trampoline to low memory and make its page RX for
+    // bring-up (the data page stays RW+NX). Restored afterwards.
+    let (start, end) = (
+        ptr::addr_of!(muse_ap_trampoline_start) as u64,
+        ptr::addr_of!(muse_ap_trampoline_end) as u64,
+    );
+    let len = (end - start) as usize;
+    if len > 4096 {
+        crate::klog!("[smp] WARNING: trampoline {} bytes > page; APs not started", len);
+        return;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(start as *const u8, TRAMPOLINE_ADDR as *mut u8, len);
+        // Patch the placeholder absolute addresses (see above).
+        let off = |sym: *const u8| (sym as u64) - start;
+        let base = TRAMPOLINE_ADDR;
+        let gdt_ptr = (base + off(ptr::addr_of!(muse_ap_gdt_ptr))) as u32;
+        let pmode = (base + off(ptr::addr_of!(muse_ap_pmode))) as u16;
+        let lmode = (base + off(ptr::addr_of!(muse_ap_lmode))) as u32;
+        let gdt = (base + off(ptr::addr_of!(muse_ap_gdt))) as u32;
+        // mov bx, imm16 / far16 target word
+        *((base + off(ptr::addr_of!(muse_ap_patch_lgdt16)) + 1) as *mut u16) =
+            gdt_ptr as u16;
+        *((base + off(ptr::addr_of!(muse_ap_patch_far16)) + 1) as *mut u16) = pmode;
+        // mov ebx, imm32 / far32 target dword / GDT base in ptr
+        *((base + off(ptr::addr_of!(muse_ap_patch_lgdt32)) + 1) as *mut u32) = gdt_ptr;
+        *((base + off(ptr::addr_of!(muse_ap_patch_far32)) + 1) as *mut u32) = lmode;
+        *((base + off(ptr::addr_of!(muse_ap_gdt_ptr)) + 2) as *mut u32) = gdt;
+        // Zero the data page.
+        ptr::write_bytes(TRAMPOLINE_DATA as *mut u8, 0, 4096);
+    }
+    let pml4 = kernel_cr3() as *mut u64;
+    unsafe {
+        let _ = set_4k(pml4, TRAMPOLINE_ADDR, Some(PTE_P)); // RX (no W, no NX)
+        core::arch::asm!("invlpg [{}]", in(reg) TRAMPOLINE_ADDR, options(nostack));
+    }
+    // BSP control-register state the APs must match (PAE/SMEP/SMAP,
+    // WP, NXE/SCE in EFER).
+    let (cr0, cr4): (u64, u64);
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+    }
+    let efer = rdmsr(0xC000_0080);
+    for cpu in 1..cpu_count() {
+        let apic_id = info.cpus[cpu].apic_id;
+        let idle = percpu(cpu).idle_task.load(Ordering::Relaxed);
+        if idle == usize::MAX {
+            crate::klog!("[smp] cpu{} has no idle task; skipped", cpu);
+            continue;
+        }
+        let stack_top = task_kstack_top(idle);
+        unsafe {
+            let d = TRAMPOLINE_DATA as *mut u64;
+            *d.add(0) = kernel_cr3();
+            *d.add(1) = stack_top;
+            *d.add(2) = ap_entry as *const () as usize as u64;
+            *d.add(3) = cpu as u64;
+            *(TRAMPOLINE_DATA as *mut u32).add(8) = cr4 as u32;
+            *(TRAMPOLINE_DATA as *mut u32).add(9) = cr0 as u32;
+            *(TRAMPOLINE_DATA as *mut u32).add(10) = efer as u32;
+            *(TRAMPOLINE_DATA as *mut u32).add(11) = (efer >> 32) as u32;
+        }
+        // INIT, then up to two SIPIs, waiting for the online flag.
+        lapic_send_ipi(Some(apic_id), 0, 0b101); // INIT
+        delay_cycles(30_000_000);
+        for attempt in 0..2 {
+            if percpu(cpu).online.load(Ordering::Relaxed) {
+                break;
+            }
+            lapic_send_ipi(Some(apic_id), TRAMPOLINE_ADDR >> 12, 0b110); // SIPI
+            let _ = attempt;
+            delay_cycles(3_000_000);
+        }
+        let mut spins = 0u64;
+        while !percpu(cpu).online.load(Ordering::Relaxed) {
+            spins += 1;
+            if spins > 300_000_000 {
+                crate::klog!(
+                    "[smp] WARNING: cpu{} (apic {}) did not come online",
+                    cpu,
+                    apic_id
+                );
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    // Bring-up done: unmap the trampoline page everywhere.
+    unsafe {
+        let _ = set_4k(pml4, TRAMPOLINE_ADDR, None);
+    }
+    tlb_shootdown(TRAMPOLINE_ADDR);
+    crate::klog!(
+        "[smp] {} of {} CPUs online",
+        online_cpus(),
+        cpu_count()
+    );
+}
+
+/// AP entry point (called from the trampoline, interrupts off,
+/// kernel CR3 loaded, running on this CPU's idle-task stack).
+extern "C" fn ap_entry(cpu: u64) -> ! {
+    let cpu = cpu as usize;
+    init_gdt(cpu);
+    load_idt();
+    lapic_enable();
+    lapic_timer_start();
+    init_syscall_cpu(cpu);
+    wrmsr(0xC000_0100, 0); // FS base: no TLS until a task sets it
+    wrmsr(0xC000_0101, 0); // GS base
+    wrmsr(0xC000_0102, 0); // KERNEL_GS_BASE (unused; see syscall stubs)
+    // Adopt this CPU's idle task as current.
+    let idle = percpu(cpu).idle_task.load(Ordering::Relaxed);
+    {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[idle] {
+                t.state = TaskState::Running;
+                t.cpu = cpu as i32;
+            }
+        }
+        percpu(cpu).current.store(idle, Ordering::Relaxed);
+        let kstack = task_kstack_top_locked(idle);
+        set_tss_rsp0(cpu, kstack);
+        unsafe {
+            *percpu(cpu).syscall_kstack.get() = kstack;
+        }
+        SCHED_LOCK.unlock(flags);
+    }
+    percpu(cpu).online.store(true, Ordering::SeqCst);
+    crate::klog!(
+        "[smp] cpu{} online (apic {}, idle task {})",
+        cpu,
+        percpu(cpu).apic_id.load(Ordering::Relaxed),
+        idle
+    );
+    sti();
+    idle_loop()
+}
+
 
 // ---------------------------------------------------------------------------
 // PS/2 keyboard (IRQ1, scancode set 1)
@@ -1480,18 +2573,93 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
     let f = unsafe { &*frame };
     match f.vector {
         32 => {
+            // PIT IRQ0: the tick in PIC fallback mode; in APIC mode
+            // it only runs during APIC timer calibration (scheduler
+            // not started yet) and is masked afterwards.
             TICKS.fetch_add(1, Ordering::Relaxed);
             pic_eoi(0);
-            sched_tick(); // account + wake + preempt (IF=0 in IRQ)
+            sched_tick(true);
+        }
+        48 => {
+            // Local APIC timer (100 Hz, every CPU). EOI first so a
+            // preemption below cannot delay it.
+            lapic_eoi();
+            let cpu = cpu_id();
+            percpu(cpu).ticks.fetch_add(1, Ordering::Relaxed);
+            if cpu == 0 {
+                TICKS.fetch_add(1, Ordering::Relaxed);
+            }
+            sched_tick(cpu == 0);
+        }
+        49 => {
+            // Reschedule IPI: work appeared; switch if something
+            // better than the current (usually idle) task is ready.
+            lapic_eoi();
+            let cpu = cpu_id();
+            percpu(cpu).resched_ipis.fetch_add(1, Ordering::Relaxed);
+            if SCHED_STARTED.load(Ordering::Relaxed) {
+                let cur = percpu(cpu).current.load(Ordering::Relaxed);
+                let flags = SCHED_LOCK.lock();
+                let better = pick_next(cur, cpu).map_or(false, |n| n != cur);
+                SCHED_LOCK.unlock(flags);
+                if better {
+                    schedule_locked();
+                }
+            }
+        }
+        50 => {
+            // TLB shootdown IPI: invalidate the mailbox address
+            // (u64::MAX = full CR3 reload), then ack.
+            let cpu = cpu_id();
+            let addr = percpu(cpu).tlb_addr.load(Ordering::SeqCst);
+            if addr == u64::MAX {
+                let cr3: u64;
+                unsafe {
+                    core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+                    core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+                }
+            } else {
+                unsafe {
+                    core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack));
+                }
+            }
+            percpu(cpu).tlb_ipis.fetch_add(1, Ordering::Relaxed);
+            TLB_ACKS.fetch_add(1, Ordering::SeqCst);
+            lapic_eoi();
+        }
+        253 => {
+            // Halt IPI (panic/fatal/reboot on another CPU).
+            cli();
+            loop {
+                hlt();
+            }
+        }
+        254 => {
+            // Local APIC error.
+            let esr = lapic_read(0x280);
+            lapic_write(0x280, 0);
+            crate::klog!("[apic] cpu{} error ESR={:#x}", cpu_id(), esr);
+            lapic_eoi();
+        }
+        255 => {
+            // APIC spurious interrupt: no EOI, by definition.
         }
         33 => {
             handle_keyboard_irq();
-            pic_eoi(1);
+            if ioapic_mode() {
+                lapic_eoi();
+            } else {
+                pic_eoi(1);
+            }
         }
         44 => {
             // IRQ12: PS/2 mouse.
             handle_mouse_irq();
-            pic_eoi(12);
+            if ioapic_mode() {
+                lapic_eoi();
+            } else {
+                pic_eoi(12);
+            }
         }
         39 => {
             // IRQ7: ignore spurious interrupt (do not send EOI).
@@ -1530,11 +2698,17 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
                     hlt();
                 }
             }
+            halt_other_cpus();
             let cr2: u64;
             unsafe {
                 core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
             }
-            crate::klog!("[kernel] FATAL exception {} ({})", v, exception_name(v));
+            crate::klog!(
+                "[kernel] FATAL exception {} ({}) on cpu{}",
+                v,
+                exception_name(v),
+                cpu_id()
+            );
             crate::klog!(
                 "[kernel] error={:#x} rip={:#x} cs={:#x} rflags={:#x}",
                 f.error_code, f.rip, f.cs, f.rflags
@@ -2004,6 +3178,7 @@ pub fn rtc_time() -> (u32, u32, u32, u32, u32, u32) {
 
 pub fn reboot() -> ! {
     cli();
+    halt_other_cpus();
     crate::klog!("[kernel] reboot via keyboard controller");
     unsafe {
         // Pulse CPU reset line through the PS/2 controller.
@@ -2020,6 +3195,7 @@ pub fn reboot() -> ! {
 
 pub fn shutdown() -> ! {
     cli();
+    halt_other_cpus();
     crate::klog!("[kernel] shutdown via ACPI/QEMU power port");
     unsafe {
         // QEMU (q35/i440fx ACPI PM) and Bochs shutdown ports.
@@ -2033,28 +3209,32 @@ pub fn shutdown() -> ! {
 }
 
 // ---------------------------------------------------------------------------
-// Preemptive kernel-thread scheduler (single CPU, round-robin)
+// Preemptive scheduler (SMP, global round-robin run queue)
 //
-// The boot/shell context becomes task 0, an idle task hlt's when nothing
-// else is ready, and spawned tasks each get their own 32 KiB kernel stack
-// from the frame allocator. The PIT timer IRQ (100 Hz) accounts ticks to
-// the running task, wakes sleepers, and preempts after a 5-tick quantum:
-// a busy-loop task that never yields still loses the CPU.
+// The boot/shell context becomes task 0; every CPU has a pinned idle
+// task that hlt's when nothing else is ready; spawned tasks each get
+// their own 32 KiB kernel stack. Each CPU's APIC timer (100 Hz; PIT
+// on the BSP in fallback mode) accounts ticks to its running task
+// and preempts after a 5-tick quantum: a busy-loop task that never
+// yields still loses the CPU. Only the BSP advances the global tick
+// and wakes sleepers, then kicks idle CPUs with a reschedule IPI.
 //
-// Context switch saves only callee-saved registers + rflags + rsp; the
-// caller-saved set is the compiler's problem, exactly like a function
-// call. A task preempted inside the timer IRQ resumes inside that IRQ
-// handler and iretq's back to where it was interrupted, so the saved
-// rflags (IF=0 in IRQ context, restored by popfq) keep interrupt state
-// consistent without any special casing.
+// One global run queue under SCHED_LOCK was chosen over per-CPU
+// queues: with <=16 CPUs and <=32 tasks the lock is never the
+// bottleneck, migration/load balancing come for free, and there is
+// exactly one place where task state transitions happen. The cost
+// is cache-line contention on the task table, irrelevant here.
 //
-// All scheduler state is touched only with interrupts disabled (cli, or
-// IRQ context), which is the lock on a single CPU. Serial/framebuffer
-// output from tasks is serialised by the console locks in main.rs / the
-// klog lock below, both held with IF=0 so the holder cannot be preempted.
+// Context switch saves only callee-saved registers + rflags + rsp.
+// The scheduler lock is NOT held across the switch: the outgoing
+// task stays Running (unpickable) until the incoming task, running
+// with IF=0 on the same CPU, finalises it into its next state
+// (Ready/Sleeping/Finished). That closes the window where another
+// CPU could resume a task whose stack is still being switched away
+// from. First-run tasks finalise via the trampoline before sti.
 // ---------------------------------------------------------------------------
 
-pub const MAX_TASKS: usize = 16;
+pub const MAX_TASKS: usize = 32; // shell + per-CPU idles + netd + user tasks
 const TASK_STACK_FRAMES: usize = 8; // 32 KiB per task
 const QUANTUM_TICKS: u64 = 5; // 50 ms at 100 Hz
 const STACK_MAGIC: u64 = 0x4D55_5345_5354_414B; // "MUSESTAK"
@@ -2068,6 +3248,22 @@ pub enum TaskState {
 }
 
 impl TaskState {
+    fn to_u8(self) -> u8 {
+        match self {
+            TaskState::Ready => 0,
+            TaskState::Running => 1,
+            TaskState::Sleeping => 2,
+            TaskState::Finished => 3,
+        }
+    }
+    fn from_u8(v: u8) -> TaskState {
+        match v {
+            1 => TaskState::Running,
+            2 => TaskState::Sleeping,
+            3 => TaskState::Finished,
+            _ => TaskState::Ready,
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             TaskState::Ready => "ready",
@@ -2178,8 +3374,8 @@ fn stdio_fds() -> [Option<OpenFd>; MAX_FDS] {
 // refcounts of open PipeRead/PipeWrite fd slots across all tasks:
 // read blocks while empty and writers > 0, returns 0 (EOF) when the
 // last writer closes; write blocks while full and readers > 0, and
-// fails with EPIPE when the last reader closes. All table access is
-// under cli (single CPU), like the scheduler state.
+// fails with EPIPE when the last reader closes. All table access
+// is under PIPE_LOCK (lock order SCHED -> PIPE).
 // ---------------------------------------------------------------------------
 
 const MAX_PIPES: usize = 16;
@@ -2194,9 +3390,11 @@ struct Pipe {
 }
 
 static mut PIPES: [Option<Pipe>; MAX_PIPES] = [const { None }; MAX_PIPES];
+static PIPE_LOCK: SpinLock = SpinLock::new();
 
-/// Allocate a pipe with one reader and one writer. Caller holds cli.
-fn pipe_alloc_locked() -> Option<u32> {
+/// Allocate a pipe with one reader and one writer.
+fn pipe_alloc() -> Option<u32> {
+    let flags = PIPE_LOCK.lock();
     let pipes = unsafe { &mut *ptr::addr_of_mut!(PIPES) };
     for (i, slot) in pipes.iter_mut().enumerate() {
         if slot.is_none() {
@@ -2207,9 +3405,11 @@ fn pipe_alloc_locked() -> Option<u32> {
                 readers: 1,
                 writers: 1,
             });
+            PIPE_LOCK.unlock(flags);
             return Some(i as u32);
         }
     }
+    PIPE_LOCK.unlock(flags);
     None
 }
 
@@ -2225,7 +3425,7 @@ fn pipe_ref(fd: &OpenFd) {
         OpenFd::PipeWrite(id) => (*id, false),
         _ => return,
     };
-    let flags = irq_save();
+    let flags = PIPE_LOCK.lock();
     unsafe {
         if let Some(p) = &mut (*ptr::addr_of_mut!(PIPES))[id as usize] {
             if is_read {
@@ -2235,7 +3435,7 @@ fn pipe_ref(fd: &OpenFd) {
             }
         }
     }
-    irq_restore(flags);
+    PIPE_LOCK.unlock(flags);
 }
 
 /// An fd slot referencing this pipe end was destroyed. The pipe is
@@ -2250,7 +3450,7 @@ fn pipe_unref(fd: &OpenFd) {
         OpenFd::PipeWrite(id) => (*id, false),
         _ => return,
     };
-    let flags = irq_save();
+    let flags = PIPE_LOCK.lock();
     unsafe {
         let pipes = &mut *ptr::addr_of_mut!(PIPES);
         let mut dead = false;
@@ -2266,7 +3466,7 @@ fn pipe_unref(fd: &OpenFd) {
             pipes[id as usize] = None;
         }
     }
-    irq_restore(flags);
+    PIPE_LOCK.unlock(flags);
 }
 
 /// Close every fd in a table being torn down (exit/reap).
@@ -2321,6 +3521,11 @@ struct Task {
     fs_base: u64,
     /// Syscall ABI selector: Linux numbers for musl static PIEs.
     linux_abi: bool,
+    /// CPU this task is running on / last ran on (-1 = never).
+    cpu: i32,
+    /// Pinned CPU for idle tasks (-1 = may run anywhere / migrate).
+    pinned_cpu: i32,
+    is_idle: bool,
 }
 
 impl Task {
@@ -2330,7 +3535,7 @@ impl Task {
 }
 
 
-/// Snapshot row for the `ps` command (copied out under cli).
+/// Snapshot row for the `ps` command (copied out under SCHED_LOCK).
 #[derive(Clone, Copy)]
 pub struct TaskInfo {
     pub id: usize,
@@ -2343,23 +3548,15 @@ pub struct TaskInfo {
     pub user: bool,
     pub exit_code: i64,
     pub parent: usize,
+    pub cpu: i32,
 }
 
 static mut TASKS: [Option<Task>; MAX_TASKS] = [const { None }; MAX_TASKS];
-static mut CURRENT: usize = 0;
-static mut SCHED_STARTED: bool = false;
-static mut QUANTUM_LEFT: u64 = QUANTUM_TICKS;
+/// Guards TASKS. Taken with local interrupts off; never held across
+/// a context switch or while waiting (see scheduler header).
+static SCHED_LOCK: SpinLock = SpinLock::new();
+static SCHED_STARTED: AtomicBool = AtomicBool::new(false);
 static TOTAL_SWITCHES: AtomicU64 = AtomicU64::new(0);
-
-/// Kernel stack top for the syscall entry stub (single CPU; updated on
-/// every context switch to the incoming task's kernel stack). The stub
-/// also needs a scratch slot for the user RSP before it can push
-/// anything; SFMASK clears IF on syscall entry, so no interrupt can
-/// interleave between the scratch store and the push.
-#[no_mangle]
-static mut MUSE_SYSCALL_KSTACK: u64 = 0;
-#[no_mangle]
-static mut MUSE_SYSCALL_USER_RSP: u64 = 0;
 
 pub fn total_switches() -> u64 {
     TOTAL_SWITCHES.load(Ordering::Relaxed)
@@ -2422,10 +3619,12 @@ global_asm!(
         ret
 
     // First run of a spawned task: rbx = entry fn, rbp = arg (planted in
-    // the initial stack frame by spawn()). IF comes from the planted
-    // rflags, so the task starts with interrupts on.
+    // the initial stack frame by spawn()). The planted rflags has
+    // IF=0: muse_task_first_run finalises the previous task on this
+    // CPU (SMP switch protocol) and only then enables interrupts.
     .global muse_task_trampoline
     muse_task_trampoline:
+        call muse_task_first_run
         mov rcx, rbp
         call rbx
         call muse_task_exit
@@ -2436,42 +3635,59 @@ global_asm!(
     "#
 );
 
+/// First thing a spawned task does (IF=0 from the planted frame):
+/// finalise the task this CPU switched away from, then sti.
+#[no_mangle]
+pub extern "C" fn muse_task_first_run() {
+    finalize_prev();
+    sti();
+}
+
 /// Called (via the trampoline) when a task entry function returns.
 #[no_mangle]
 pub extern "C" fn muse_task_exit() -> ! {
     cli();
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
-    let name = unsafe {
-        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            Some(t) => {
-                t.state = TaskState::Finished;
-                t.name
+    let cur = current_task_id();
+    let name = {
+        let flags = SCHED_LOCK.lock();
+        let name = unsafe {
+            match &(*ptr::addr_of!(TASKS))[cur] {
+                Some(t) => t.name,
+                None => "?",
             }
-            None => "?",
-        }
+        };
+        SCHED_LOCK.unlock(flags);
+        name
     };
     crate::klog!("[sched] task {} ({}) finished", cur, name);
-    // Switch away and never come back; the stack is reaped by another task.
-    schedule_locked();
+    // Switch away and never come back; the incoming task finalises
+    // us as Finished, another task reaps the stack.
+    schedule_to(TaskState::Finished);
     loop {
         hlt();
     }
 }
 
-fn idle_entry(_arg: u64) {
+/// Per-CPU idle loop (BSP idle task and every AP after bring-up).
+fn idle_loop() -> ! {
     loop {
         reap_finished();
-        // Sleep until the next interrupt (timer tick wakes sleepers,
-        // keyboard IRQ makes the shell runnable in spirit; the timer
-        // will preempt us within one quantum regardless).
+        // Sleep until the next interrupt on this CPU (APIC timer
+        // tick, reschedule IPI, or keyboard/mouse on the BSP).
         sti();
         hlt();
         yield_now();
     }
 }
 
-/// Register the current (boot/shell) context as task 0 and spawn idle.
-/// Called once from kernel::init, interrupts still off.
+fn idle_entry(_arg: u64) {
+    idle_loop()
+}
+
+/// Register the current (boot/shell) context as task 0 and create
+/// one pinned idle task per CPU. Called once from kernel::init on
+/// the BSP, interrupts still off; APs adopt their idle task in
+/// ap_entry when they come online.
 fn init_scheduler() {
     unsafe {
         let tasks = &mut *ptr::addr_of_mut!(TASKS);
@@ -2504,25 +3720,37 @@ fn init_scheduler() {
             fork_regs: None,
             fs_base: 0,
             linux_abi: false,
+            cpu: 0,
+            pinned_cpu: -1,
+            is_idle: false,
         });
-        *ptr::addr_of_mut!(CURRENT) = 0;
     }
-    match spawn("idle", idle_entry, 0) {
-        Some(id) => crate::klog!(
-            "[sched] scheduler ready: round-robin, quantum {} ticks, shell=task0 idle=task{}",
-            QUANTUM_TICKS, id
-        ),
-        None => crate::klog!("[sched] WARNING: idle task spawn failed"),
-    }
+    percpu(0).current.store(0, Ordering::Relaxed);
     unsafe {
-        *ptr::addr_of_mut!(SCHED_STARTED) = true;
+        *percpu(0).syscall_kstack.get() =
+            ptr::addr_of!(KERNEL_STACK) as u64 + 16384;
     }
+    for cpu in 0..cpu_count() {
+        match spawn_inner("idle", idle_entry, cpu as u64, None, cpu as i32, true) {
+            Some(id) => {
+                percpu(cpu).idle_task.store(id, Ordering::Relaxed);
+                crate::klog!("[sched] cpu{} idle task {}", cpu, id);
+            }
+            None => crate::klog!("[sched] WARNING: idle spawn failed for cpu{}", cpu),
+        }
+    }
+    SCHED_STARTED.store(true, Ordering::SeqCst);
+    crate::klog!(
+        "[sched] scheduler ready: global round-robin, quantum {} ticks, {} CPU(s)",
+        QUANTUM_TICKS,
+        cpu_count()
+    );
 }
 
 /// Spawn a kernel thread. Returns its task id, or None if the table is
 /// full / stack allocation failed. Safe to call from task context.
 pub fn spawn(name: &'static str, entry: fn(u64), arg: u64) -> Option<usize> {
-    spawn_inner(name, entry, arg, None)
+    spawn_inner(name, entry, arg, None, -1, false)
 }
 
 /// Free every frame a user address space owns.
@@ -2541,6 +3769,8 @@ fn spawn_inner(
     entry: fn(u64),
     arg: u64,
     mut user: Option<UserSpace>,
+    pinned_cpu: i32,
+    is_idle: bool,
 ) -> Option<usize> {
     reap_finished();
     let stack_base = match alloc_frames(TASK_STACK_FRAMES) {
@@ -2569,12 +3799,12 @@ fn spawn_inner(
         *frame.add(25) = 0; // rdi
         *frame.add(26) = arg; // rbp
         *frame.add(27) = entry as usize as u64; // rbx
-        *frame.add(28) = 0x202; // rflags: IF=1, reserved bit 1
+        *frame.add(28) = 0x002; // rflags: IF=0 (trampoline sti's), reserved bit 1
         *frame.add(29) = muse_task_trampoline as *const () as usize as u64;
         // Stack canary at the very bottom, checked on reap/ps.
         *(stack_base as *mut u64) = STACK_MAGIC;
     }
-    let flags = irq_save();
+    let flags = SCHED_LOCK.lock();
     let mut slot = None;
     unsafe {
         let tasks = &mut *ptr::addr_of_mut!(TASKS);
@@ -2667,16 +3897,22 @@ fn spawn_inner(
                     fork_regs,
                     fs_base,
                     linux_abi,
+                    cpu: -1,
+                    pinned_cpu,
+                    is_idle,
                 });
                 slot = Some(i);
                 break;
             }
         }
     }
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
     match slot {
         Some(id) => {
             crate::klog!("[sched] spawned task {} ({}) stack {:#x}", id, name, stack_base);
+            if !is_idle {
+                kick_idle_cpus();
+            }
             Some(id)
         }
         None => {
@@ -2689,84 +3925,152 @@ fn spawn_inner(
     }
 }
 
-/// Pick the next Ready task round-robin after `cur`. Caller holds cli.
-/// Idle (task 1) is chosen only when nothing else is ready.
-fn pick_next(cur: usize) -> Option<usize> {
+/// Pick the next Ready task round-robin after `cur` for `cpu`.
+/// Caller holds SCHED_LOCK. This CPU's idle task is chosen only
+/// when nothing else is ready; other CPUs' idles are pinned away.
+fn pick_next(cur: usize, cpu: usize) -> Option<usize> {
     let tasks = unsafe { &*ptr::addr_of!(TASKS) };
     let mut idle = None;
     for step in 1..=MAX_TASKS {
         let i = (cur + step) % MAX_TASKS;
         if let Some(t) = &tasks[i] {
-            if t.state == TaskState::Ready {
-                if i == 1 {
-                    idle = Some(i);
-                } else {
-                    return Some(i);
-                }
+            if t.state != TaskState::Ready {
+                continue;
+            }
+            if t.pinned_cpu >= 0 && t.pinned_cpu as usize != cpu {
+                continue;
+            }
+            if t.is_idle {
+                idle = Some(i);
+            } else {
+                return Some(i);
             }
         }
     }
     idle
 }
 
-/// Core switch. Caller must have interrupts disabled. Returns (in the
-/// resumed task) with interrupts still disabled; callers that entered
-/// from task context re-enable with sti, the IRQ path must not.
-fn schedule_locked() {
+/// Finalise the task this CPU switched away from (see the switch
+/// protocol in the scheduler header). Runs on the incoming task
+/// with IF=0, before it enables interrupts or returns to user mode.
+/// Also the place where a Finished task's fds are closed if the
+/// exit path did not already (kernel threads have none; user tasks
+/// close theirs in user_task_terminate so peers see EOF promptly).
+fn finalize_prev() {
+    let cpu = cpu_id();
+    let pc = percpu(cpu);
+    let prev = unsafe { *pc.prev_task.get() };
+    if prev == usize::MAX {
+        return;
+    }
     unsafe {
-        if !*ptr::addr_of!(SCHED_STARTED) {
-            return;
-        }
-        let cur = *ptr::addr_of!(CURRENT);
-        let next = match pick_next(cur) {
-            Some(n) if n != cur => n,
-            _ => return, // nobody else ready: keep running
-        };
-        let tasks = &mut *ptr::addr_of_mut!(TASKS);
-        if let Some(t) = &mut tasks[cur] {
+        *pc.prev_task.get() = usize::MAX;
+    }
+    let state = TaskState::from_u8(unsafe { *pc.prev_state.get() });
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[prev] {
+            // Only finalise if it is still marked Running on this
+            // CPU (it must be: nothing else may pick it meanwhile).
             if t.state == TaskState::Running {
-                t.state = TaskState::Ready;
+                t.state = state;
             }
         }
-        let (new_rsp, next_kstack, next_cr3, next_fs) = match &mut tasks[next] {
+    }
+    SCHED_LOCK.unlock(flags);
+    if state == TaskState::Ready {
+        // Work just became runnable; an idle CPU may take it now
+        // instead of at its next tick. (No-op on single CPU.)
+        kick_idle_cpus();
+    }
+}
+
+/// Core switch: move this CPU from its current task to the next
+/// Ready one, finalising the current task into `next_state`.
+/// Caller must have interrupts disabled; returns (in the resumed
+/// task) with interrupts still disabled. If nobody else is ready
+/// the current task simply keeps running (its state is untouched),
+/// which callers that asked to sleep/exit must tolerate: sleepers
+/// re-check the clock, and exit always has an idle task to go to.
+fn schedule_to(next_state: TaskState) {
+    if !SCHED_STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let cpu = cpu_id();
+    let pc = percpu(cpu);
+    let cur = pc.current.load(Ordering::Relaxed);
+    let flags = SCHED_LOCK.lock();
+    let next = match pick_next(cur, cpu) {
+        Some(n) if n != cur => n,
+        _ => {
+            SCHED_LOCK.unlock(flags);
+            return;
+        }
+    };
+    let (new_rsp, next_kstack, next_cr3, next_fs) = unsafe {
+        let tasks = &mut *ptr::addr_of_mut!(TASKS);
+        match &mut tasks[next] {
             Some(t) => {
                 t.state = TaskState::Running;
+                t.cpu = cpu as i32;
                 t.switches += 1;
                 (t.rsp, t.kstack_top, t.cr3, t.fs_base)
             }
-            None => return,
-        };
-        // TLS: each task has its own FS base (musl sets it with
-        // arch_prctl; kernel tasks run with 0). Loading it here,
-        // with cli held, keeps user TLS from leaking across tasks.
-        wrmsr(0xC000_0100, next_fs); // IA32_FS_BASE
-        *ptr::addr_of_mut!(CURRENT) = next;
-        // Ring 3 -> ring 0 transitions must land on the incoming
-        // task's kernel stack, via TSS.RSP0 (interrupts/exceptions)
-        // and the syscall stub's stack slot.
-        set_tss_rsp0(next_kstack);
-        *ptr::addr_of_mut!(MUSE_SYSCALL_KSTACK) = next_kstack;
-        // Address space: user tasks get their own PML4 (kernel mappings
-        // cloned supervisor-only, so kernel code/stack stay reachable
-        // while handling their syscalls and interrupts).
-        let want_cr3 = if next_cr3 != 0 { next_cr3 } else { kernel_cr3() };
-        if want_cr3 != 0 {
-            let cur_cr3: u64;
+            None => {
+                SCHED_LOCK.unlock(flags);
+                return;
+            }
+        }
+    };
+    // Record the outgoing task for finalisation by the incoming
+    // one. It stays Running (unpickable) until then.
+    unsafe {
+        *pc.prev_task.get() = cur;
+        *pc.prev_state.get() = next_state.to_u8();
+        *pc.quantum_left.get() = QUANTUM_TICKS;
+    }
+    pc.current.store(next, Ordering::Relaxed);
+    pc.switches.fetch_add(1, Ordering::Relaxed);
+    TOTAL_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    let old_rsp_ptr = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            Some(t) => &mut t.rsp as *mut u64,
+            None => {
+                SCHED_LOCK.unlock(flags);
+                return;
+            }
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    // Per-CPU machine state for the incoming task, still IF=0:
+    // TLS base, TSS.RSP0 + syscall stack slot, address space.
+    wrmsr(0xC000_0100, next_fs); // IA32_FS_BASE
+    set_tss_rsp0(cpu, next_kstack);
+    unsafe {
+        *pc.syscall_kstack.get() = next_kstack;
+    }
+    let want_cr3 = if next_cr3 != 0 { next_cr3 } else { kernel_cr3() };
+    if want_cr3 != 0 {
+        let cur_cr3: u64;
+        unsafe {
             core::arch::asm!("mov {}, cr3", out(reg) cur_cr3, options(nomem, nostack));
             if cur_cr3 != want_cr3 {
                 core::arch::asm!("mov cr3, {}", in(reg) want_cr3, options(nostack));
             }
         }
-        *ptr::addr_of_mut!(QUANTUM_LEFT) = QUANTUM_TICKS;
-        TOTAL_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        let old_rsp_ptr = match &mut tasks[cur] {
-            Some(t) => &mut t.rsp as *mut u64,
-            None => return,
-        };
-        muse_context_switch(old_rsp_ptr, new_rsp);
-        // Resumed here when this task is scheduled again. CURRENT and
-        // task states have moved on; nothing cached above may be used.
     }
+    unsafe {
+        muse_context_switch(old_rsp_ptr, new_rsp);
+    }
+    // Resumed here when this task is scheduled again (possibly on
+    // a different CPU). Finalise whoever that CPU switched away
+    // from; nothing cached above may be used.
+    finalize_prev();
+}
+
+/// Voluntary/quantum switch: current task stays runnable.
+fn schedule_locked() {
+    schedule_to(TaskState::Ready);
 }
 
 /// Voluntarily give up the CPU.
@@ -2776,21 +4080,36 @@ pub fn yield_now() {
     sti();
 }
 
-/// Sleep for at least `n` timer ticks (10 ms each).
+/// Sleep for at least `n` timer ticks (10 ms each). If no other
+/// task is ready the sleep degrades to a yield and the caller
+/// re-checks (all sleep users loop on a deadline or condition).
 pub fn sleep_ticks(n: u64) {
     if n == 0 {
         yield_now();
         return;
     }
+    let deadline = ticks() + n;
     cli();
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
-    unsafe {
-        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            t.state = TaskState::Sleeping;
-            t.wake_tick = ticks() + n;
+    let cur = current_task_id();
+    {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                t.wake_tick = deadline;
+            }
         }
+        SCHED_LOCK.unlock(flags);
     }
-    schedule_locked();
+    schedule_to(TaskState::Sleeping);
+    // Normally we slept until the BSP woke us at/after the
+    // deadline. If schedule_to could not switch (nobody else
+    // ready), wait out the remainder with hlt so sleep_ms keeps
+    // its meaning instead of returning early.
+    while ticks() < deadline {
+        sti();
+        hlt();
+        cli();
+    }
     sti();
 }
 
@@ -2798,26 +4117,27 @@ pub fn sleep_ms(ms: u64) {
     sleep_ticks((ms + 9) / 10);
 }
 
-/// Kill a Ready/Sleeping task. Shell and idle cannot be killed, and a
-/// task cannot kill itself this way (return from entry instead).
+/// Kill a Ready/Sleeping task. Shell and idle tasks cannot be
+/// killed, and a Running task (on any CPU) cannot be killed this
+/// way. Returns true if the task was marked Finished.
 pub fn kill(id: usize) -> bool {
-    if id <= 1 || id >= MAX_TASKS {
+    if id == 0 || id >= MAX_TASKS {
         return false;
     }
-    let flags = irq_save();
+    let flags = SCHED_LOCK.lock();
     let mut name = None;
     unsafe {
-        if *ptr::addr_of!(CURRENT) != id {
-            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[id] {
-                if t.state == TaskState::Ready || t.state == TaskState::Sleeping {
-                    t.state = TaskState::Finished;
-                    t.exit_code = -9; // killed
-                    name = Some(t.name);
-                }
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[id] {
+            if !t.is_idle
+                && (t.state == TaskState::Ready || t.state == TaskState::Sleeping)
+            {
+                t.state = TaskState::Finished;
+                t.exit_code = -9; // killed
+                name = Some(t.name);
             }
         }
     }
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
     match name {
         Some(n) => {
             crate::klog!("[sched] killed task {} ({})", id, n);
@@ -2828,20 +4148,18 @@ pub fn kill(id: usize) -> bool {
     }
 }
 
-/// Free stacks of finished tasks (never the current one: we may be
-/// standing on it). The slot stays visible in `ps` until reused.
+/// Free stacks/address spaces of finished tasks. A Finished task
+/// is by construction not running on any CPU (finalisation happens
+/// after the switch away), so freeing here cannot pull a stack out
+/// from under a core. The slot stays visible in `ps` until reused.
 pub fn reap_finished() {
-    let flags = irq_save();
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let flags = SCHED_LOCK.lock();
     // (kernel stack base, owned user frames)
     let mut to_free: alloc::vec::Vec<(u64, alloc::vec::Vec<u64>)> =
         alloc::vec::Vec::new();
     unsafe {
         let tasks = &mut *ptr::addr_of_mut!(TASKS);
         for i in 0..MAX_TASKS {
-            if i == cur {
-                continue;
-            }
             if let Some(t) = &mut tasks[i] {
                 if t.state == TaskState::Finished
                     && (t.stack_base != 0 || !t.user_frames.is_empty())
@@ -2856,12 +4174,9 @@ pub fn reap_finished() {
                             );
                         }
                     }
-                    // The finished task is not running, so its CR3 is
-                    // not loaded anywhere: freeing its page tables and
-                    // user pages here cannot pull the rug out.
-                    // Close any open fds (file writes are
-                    // write-through; pipe ends drop their refcount,
-                    // which is what delivers EOF/EPIPE to peers).
+                    // Close any open fds (pipe ends drop their
+                    // refcount, delivering EOF/EPIPE to peers).
+                    // Lock order SCHED -> PIPE, as everywhere.
                     release_fds(&mut t.fds);
                     to_free.push((
                         t.stack_base,
@@ -2874,7 +4189,7 @@ pub fn reap_finished() {
             }
         }
     }
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
     for (base, frames) in to_free.iter() {
         if *base != 0 {
             let _ = free_frames_at(*base, TASK_STACK_FRAMES);
@@ -2887,27 +4202,63 @@ pub fn reap_finished() {
     }
 }
 
-#[allow(dead_code)]
 pub fn current_task_id() -> usize {
-    unsafe { *ptr::addr_of!(CURRENT) }
+    percpu(cpu_id()).current.load(Ordering::Relaxed)
+}
+
+/// Read a field of the current task under SCHED_LOCK.
+fn current_task_field<T>(f: impl FnOnce(&Task) -> T) -> Option<T> {
+    let cur = current_task_id();
+    let flags = SCHED_LOCK.lock();
+    let out = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) => Some(f(t)),
+            None => None,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    out
+}
+
+/// Kernel stack top of a task (0 if the slot is empty).
+fn task_kstack_top(id: usize) -> u64 {
+    let flags = SCHED_LOCK.lock();
+    let top = task_kstack_top_locked(id);
+    SCHED_LOCK.unlock(flags);
+    top
+}
+
+/// Caller holds SCHED_LOCK.
+fn task_kstack_top_locked(id: usize) -> u64 {
+    unsafe {
+        match &(*ptr::addr_of!(TASKS))[id] {
+            Some(t) => t.kstack_top,
+            None => 0,
+        }
+    }
 }
 
 /// Bump the running task's progress counter (demo tasks).
-pub fn task_progress_inc() {
-    let flags = irq_save();
-    unsafe {
-        let cur = *ptr::addr_of!(CURRENT);
-        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            t.progress = t.progress.wrapping_add(1);
+pub fn task_progress_inc() -> u64 {
+    let cur = current_task_id();
+    let flags = SCHED_LOCK.lock();
+    let out = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            Some(t) => {
+                t.progress = t.progress.wrapping_add(1);
+                t.progress
+            }
+            None => 0,
         }
-    }
-    irq_restore(flags);
+    };
+    SCHED_LOCK.unlock(flags);
+    out
 }
 
 /// Copy the task table out for `ps`.
 pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
     reap_finished();
-    let flags = irq_save();
+    let flags = SCHED_LOCK.lock();
     let mut count = 0;
     unsafe {
         let tasks = &*ptr::addr_of!(TASKS);
@@ -2927,13 +4278,14 @@ pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
                 user: t.is_user(),
                 exit_code: t.exit_code,
                 parent: t.parent,
+                cpu: t.cpu,
             });
             if out[i].is_some() {
                 count += 1;
             }
         }
     }
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
     count
 }
 
@@ -2944,7 +4296,7 @@ pub fn task_exit_code(id: usize) -> Option<i64> {
     if id >= MAX_TASKS {
         return Some(0);
     }
-    let flags = irq_save();
+    let flags = SCHED_LOCK.lock();
     let out = unsafe {
         match &(*ptr::addr_of!(TASKS))[id] {
             Some(t) if t.state == TaskState::Finished => Some(t.exit_code),
@@ -2952,39 +4304,100 @@ pub fn task_exit_code(id: usize) -> Option<i64> {
             None => Some(0),
         }
     };
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
     out
 }
 
-/// Timer IRQ hook: account, wake sleepers, preempt on quantum expiry.
-/// Called from the IRQ dispatcher with IF=0, after EOI.
-fn sched_tick() {
-    unsafe {
-        if !*ptr::addr_of!(SCHED_STARTED) {
-            return;
+/// Snapshot row for the `cpu` command.
+#[derive(Clone, Copy)]
+pub struct CpuInfo {
+    pub cpu: usize,
+    pub apic_id: u32,
+    pub online: bool,
+    pub current: usize,
+    pub current_name: &'static str,
+    pub ticks: u64,
+    pub switches: u64,
+    pub resched_ipis: u64,
+    pub tlb_ipis: u64,
+}
+
+pub fn cpu_snapshot(out: &mut [Option<CpuInfo>; MAX_CPUS]) -> usize {
+    let flags = SCHED_LOCK.lock();
+    let n = cpu_count();
+    for cpu in 0..MAX_CPUS {
+        if cpu >= n {
+            out[cpu] = None;
+            continue;
         }
+        let pc = percpu(cpu);
+        let cur = pc.current.load(Ordering::Relaxed);
+        let name = unsafe {
+            match &(*ptr::addr_of!(TASKS))[cur.min(MAX_TASKS - 1)] {
+                Some(t) => t.name,
+                None => "?",
+            }
+        };
+        out[cpu] = Some(CpuInfo {
+            cpu,
+            apic_id: pc.apic_id.load(Ordering::Relaxed),
+            online: pc.online.load(Ordering::Relaxed),
+            current: cur,
+            current_name: name,
+            ticks: pc.ticks.load(Ordering::Relaxed),
+            switches: pc.switches.load(Ordering::Relaxed),
+            resched_ipis: pc.resched_ipis.load(Ordering::Relaxed),
+            tlb_ipis: pc.tlb_ipis.load(Ordering::Relaxed),
+        });
+    }
+    SCHED_LOCK.unlock(flags);
+    n
+}
+
+/// Timer IRQ hook for this CPU. Called from the IRQ dispatcher
+/// with IF=0, after EOI. `advance_global` is true only on the BSP:
+/// it advances the global tick, wakes sleepers and kicks idle CPUs
+/// when work appeared. Every CPU accounts its current task and
+/// preempts on quantum expiry.
+fn sched_tick(advance_global: bool) {
+    if !SCHED_STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let cpu = cpu_id();
+    let pc = percpu(cpu);
+    let cur = pc.current.load(Ordering::Relaxed);
+    let mut woke = false;
+    let mut preempt = false;
+    {
+        let flags = SCHED_LOCK.lock();
         let now = ticks();
-        let cur = *ptr::addr_of!(CURRENT);
-        {
+        unsafe {
             let tasks = &mut *ptr::addr_of_mut!(TASKS);
             if let Some(t) = &mut tasks[cur] {
                 t.ticks_run += 1;
             }
-            for t in tasks.iter_mut().flatten() {
-                if t.state == TaskState::Sleeping && now >= t.wake_tick {
-                    t.state = TaskState::Ready;
+            if advance_global {
+                for t in tasks.iter_mut().flatten() {
+                    if t.state == TaskState::Sleeping && now >= t.wake_tick {
+                        t.state = TaskState::Ready;
+                        woke = true;
+                    }
                 }
             }
         }
-        let q = ptr::addr_of_mut!(QUANTUM_LEFT);
-        *q = (*q).saturating_sub(1);
+        let q = unsafe { &mut *pc.quantum_left.get() };
+        *q = q.saturating_sub(1);
         if *q == 0 {
             *q = QUANTUM_TICKS;
-            // Preempt only if somebody else can actually run.
-            if pick_next(cur).map_or(false, |n| n != cur) {
-                schedule_locked();
-            }
+            preempt = pick_next(cur, cpu).map_or(false, |n| n != cur);
         }
+        SCHED_LOCK.unlock(flags);
+    }
+    if woke {
+        kick_idle_cpus();
+    }
+    if preempt {
+        schedule_locked();
     }
 }
 
@@ -3130,7 +4543,22 @@ const ERR_ENAMETOOLONG: i64 = -36;
 static SYSCALL_READY: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
-    fn muse_syscall_entry();
+    fn muse_syscall_entry_0();
+    fn muse_syscall_entry_1();
+    fn muse_syscall_entry_2();
+    fn muse_syscall_entry_3();
+    fn muse_syscall_entry_4();
+    fn muse_syscall_entry_5();
+    fn muse_syscall_entry_6();
+    fn muse_syscall_entry_7();
+    fn muse_syscall_entry_8();
+    fn muse_syscall_entry_9();
+    fn muse_syscall_entry_10();
+    fn muse_syscall_entry_11();
+    fn muse_syscall_entry_12();
+    fn muse_syscall_entry_13();
+    fn muse_syscall_entry_14();
+    fn muse_syscall_entry_15();
     fn muse_enter_user(rip: u64, rsp: u64);
     fn muse_enter_user_regs(regs: *const UserRegs);
     static muse_user_hello_start: u8;
@@ -3141,17 +4569,40 @@ extern "C" {
     static muse_user_busy_end: u8;
 }
 
-// Syscall entry stub. On entry CPL=0 but RSP is still the *user* stack
-// and IF is clear (SFMASK). We must not push anything until RSP points
-// at the current task's kernel stack (MUSE_SYSCALL_KSTACK, maintained
-// by the scheduler). The user RSP goes through a scratch slot first.
+// Syscall entry stubs. On entry CPL=0 but RSP is still the *user*
+// stack and IF is clear (SFMASK). We must not push anything until
+// RSP points at the current task's kernel stack. Each CPU's LSTAR
+// points at its own clone, which addresses that CPU's PerCpu slot
+// (MUSE_PERCPU + cpu*256: +0 syscall_kstack, +8 user_rsp scratch,
+// maintained by the scheduler) RIP-relative — no GS/swapgs needed
+// and migration cannot confuse it, because LSTAR is per-CPU.
 global_asm!(
     r#"
-    .global muse_syscall_entry
-    muse_syscall_entry:
-        mov [rip + MUSE_SYSCALL_USER_RSP], rsp
-        mov rsp, [rip + MUSE_SYSCALL_KSTACK]
-        push qword ptr [rip + MUSE_SYSCALL_USER_RSP]
+    .macro SYSCALL_ENTRY cpu
+    .global muse_syscall_entry_\cpu
+    muse_syscall_entry_\cpu:
+        mov [rip + MUSE_PERCPU + \cpu * 256 + 8], rsp
+        mov rsp, [rip + MUSE_PERCPU + \cpu * 256]
+        push qword ptr [rip + MUSE_PERCPU + \cpu * 256 + 8]
+        jmp muse_syscall_common
+    .endm
+    SYSCALL_ENTRY 0
+    SYSCALL_ENTRY 1
+    SYSCALL_ENTRY 2
+    SYSCALL_ENTRY 3
+    SYSCALL_ENTRY 4
+    SYSCALL_ENTRY 5
+    SYSCALL_ENTRY 6
+    SYSCALL_ENTRY 7
+    SYSCALL_ENTRY 8
+    SYSCALL_ENTRY 9
+    SYSCALL_ENTRY 10
+    SYSCALL_ENTRY 11
+    SYSCALL_ENTRY 12
+    SYSCALL_ENTRY 13
+    SYSCALL_ENTRY 14
+    SYSCALL_ENTRY 15
+    muse_syscall_common:
         push r11
         push rcx
         push rax
@@ -3286,8 +4737,31 @@ fn wrmsr(msr: u32, val: u64) {
     }
 }
 
-/// Program STAR/LSTAR/SFMASK and enable EFER.SCE. Called from init().
-fn init_syscall() {
+fn syscall_entry(cpu: usize) -> u64 {
+    let f: unsafe extern "C" fn() = match cpu {
+        0 => muse_syscall_entry_0,
+        1 => muse_syscall_entry_1,
+        2 => muse_syscall_entry_2,
+        3 => muse_syscall_entry_3,
+        4 => muse_syscall_entry_4,
+        5 => muse_syscall_entry_5,
+        6 => muse_syscall_entry_6,
+        7 => muse_syscall_entry_7,
+        8 => muse_syscall_entry_8,
+        9 => muse_syscall_entry_9,
+        10 => muse_syscall_entry_10,
+        11 => muse_syscall_entry_11,
+        12 => muse_syscall_entry_12,
+        13 => muse_syscall_entry_13,
+        14 => muse_syscall_entry_14,
+        _ => muse_syscall_entry_15,
+    };
+    f as *const () as usize as u64
+}
+
+/// Program STAR/LSTAR/SFMASK and enable EFER.SCE on this CPU.
+/// LSTAR points at this CPU's entry clone (see above).
+fn init_syscall_cpu(cpu: usize) {
     let supported = cpuid(0x8000_0000, 0).0 >= 0x8000_0001
         && cpuid(0x8000_0001, 0).3 & (1 << 11) != 0; // EDX.SCE
     if !supported {
@@ -3297,15 +4771,17 @@ fn init_syscall() {
     // STAR: [47:32]=kernel CS (SS = +8), [63:48]=sysret base
     // (SS = base+8 = 0x18 user data, CS = base+16 = 0x20 user code).
     wrmsr(0xC000_0081, (0x10u64 << 48) | (0x08u64 << 32));
-    wrmsr(0xC000_0082, muse_syscall_entry as *const () as usize as u64); // LSTAR
+    wrmsr(0xC000_0082, syscall_entry(cpu)); // LSTAR (per-CPU clone)
     wrmsr(0xC000_0084, 0x700); // SFMASK: clear TF|IF|DF on entry
     let efer = rdmsr(0xC000_0080);
     wrmsr(0xC000_0080, efer | 1); // EFER.SCE (keep NXE etc.)
-    SYSCALL_READY.store(true, Ordering::SeqCst);
-    crate::klog!(
-        "[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR={:#x}",
-        muse_syscall_entry as *const () as usize as u64
-    );
+    if cpu == 0 {
+        SYSCALL_READY.store(true, Ordering::SeqCst);
+        crate::klog!(
+            "[kernel] syscall/sysret ready: STAR kCS=0x08 uCS=0x23 uSS=0x1b, LSTAR={:#x} (per-CPU clones)",
+            syscall_entry(0)
+        );
+    }
 }
 
 pub fn user_mode_ready() -> bool {
@@ -3320,12 +4796,9 @@ fn translate_user(va: u64) -> Option<u64> {
 }
 
 fn translate_user_perm(va: u64, need_write: bool) -> Option<u64> {
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
-    let cr3 = unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) if t.cr3 != 0 => t.cr3,
-            _ => return None,
-        }
+    let cr3 = match current_task_field(|t| t.cr3) {
+        Some(c) if c != 0 => c,
+        _ => return None,
     };
     let mut table = cr3;
     for level in 0..4 {
@@ -3465,30 +4938,38 @@ fn copy_path_from_user(user_ptr: u64) -> Result<alloc::string::String, i64> {
 /// its stack and address space are reaped by another task.
 fn user_task_terminate(code: i64, why: &str) -> ! {
     cli();
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
-    let name = unsafe {
-        let tasks = &mut *ptr::addr_of_mut!(TASKS);
-        // Orphaned children are reparented to the kernel: nobody
-        // will waitpid them, so their slots become reusable.
-        for t in tasks.iter_mut().flatten() {
-            if t.parent == cur && t.id != cur {
-                t.parent = 0;
+    let cur = current_task_id();
+    let name = {
+        let flags = SCHED_LOCK.lock();
+        let name = unsafe {
+            let tasks = &mut *ptr::addr_of_mut!(TASKS);
+            // Orphaned children are reparented to the kernel: nobody
+            // will waitpid them, so their slots become reusable.
+            for t in tasks.iter_mut().flatten() {
+                if t.parent == cur && t.id != cur {
+                    t.parent = 0;
+                }
             }
-        }
-        match &mut tasks[cur] {
-            Some(t) => {
-                t.state = TaskState::Finished;
-                t.exit_code = code;
-                // Close fds now, not at reap: pipe peers must see
-                // EOF/EPIPE as soon as this process exits.
-                release_fds(&mut t.fds);
-                t.name
+            match &mut tasks[cur] {
+                Some(t) => {
+                    // State stays Running until the incoming task
+                    // finalises us as Finished after the switch;
+                    // marking Finished here would let another CPU
+                    // reap our stack while we still stand on it.
+                    t.exit_code = code;
+                    // Close fds now, not at reap: pipe peers must
+                    // see EOF/EPIPE as soon as this process exits.
+                    release_fds(&mut t.fds);
+                    t.name
+                }
+                None => "?",
             }
-            None => "?",
-        }
+        };
+        SCHED_LOCK.unlock(flags);
+        name
     };
     crate::klog!("[user] task {} ({}) {} code={}", cur, name, why, code);
-    schedule_locked();
+    schedule_to(TaskState::Finished);
     loop {
         hlt();
     }
@@ -3496,25 +4977,26 @@ fn user_task_terminate(code: i64, why: &str) -> ! {
 
 
 // ---------------------------------------------------------------------------
-// File syscalls. The current task's fd table is only ever touched by
-// that task (single CPU; kill/reap clear it from outside only once
-// the task is finished), so handles are cloned out, the disk op runs
-// under the storage lock, and offset/handle are written back.
+// File syscalls. The current task's fd table is only ever touched
+// by that task (it runs on one CPU at a time; kill/reap clear it
+// from outside only once the task is finished), so handles are
+// cloned out under SCHED_LOCK, the disk op runs under the storage
+// lock, and offset/handle are written back.
 // ---------------------------------------------------------------------------
 
 fn current_fd(fd: u64) -> Option<OpenFd> {
     if fd as usize >= MAX_FDS {
         return None;
     }
-    let flags = irq_save();
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let flags = SCHED_LOCK.lock();
+    let cur = current_task_id();
     let out = unsafe {
         match &(*ptr::addr_of!(TASKS))[cur] {
             Some(t) => t.fds[fd as usize].clone(),
             None => None,
         }
     };
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
     out
 }
 
@@ -3522,14 +5004,14 @@ fn store_fd(fd: u64, value: Option<OpenFd>) {
     if fd as usize >= MAX_FDS {
         return;
     }
-    let flags = irq_save();
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let flags = SCHED_LOCK.lock();
+    let cur = current_task_id();
     unsafe {
         if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
             t.fds[fd as usize] = value;
         }
     }
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
 }
 
 /// Remove and return the fd slot's contents (close/dup2). The caller
@@ -3538,15 +5020,15 @@ fn take_fd(fd: u64) -> Option<OpenFd> {
     if fd as usize >= MAX_FDS {
         return None;
     }
-    let flags = irq_save();
-    let cur = unsafe { *ptr::addr_of!(CURRENT) };
+    let flags = SCHED_LOCK.lock();
+    let cur = current_task_id();
     let out = unsafe {
         match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
             Some(t) => t.fds[fd as usize].take(),
             None => None,
         }
     };
-    irq_restore(flags);
+    SCHED_LOCK.unlock(flags);
     out
 }
 
@@ -3611,13 +5093,13 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 return ERR_EFAULT;
             }
             // Blocking: sleep-poll until data arrives or the last
-            // writer closes (EOF). Single CPU, so polling at timer
-            // granularity is the wait queue.
+            // writer closes (EOF). Polling at timer granularity is
+            // the wait queue (no wait queues yet).
             loop {
                 let mut chunk = [0u8; 1024];
                 let mut n = 0usize;
                 let eof: bool;
-                let flags = irq_save();
+                let flags = PIPE_LOCK.lock();
                 unsafe {
                     match &mut (*ptr::addr_of_mut!(PIPES))[id as usize] {
                         Some(p) => {
@@ -3632,7 +5114,7 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                         None => eof = true, // pipe already freed
                     }
                 }
-                irq_restore(flags);
+                PIPE_LOCK.unlock(flags);
                 if n > 0 {
                     return if copy_to_user(buf_ptr, &chunk[..n]) {
                         n as i64
@@ -3777,7 +5259,7 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 while off < want {
                     let mut wrote = 0usize;
                     let mut broken = false;
-                    let flags = irq_save();
+                    let flags = PIPE_LOCK.lock();
                     unsafe {
                         match &mut (*ptr::addr_of_mut!(PIPES))[id as usize] {
                             Some(p) => {
@@ -3795,7 +5277,7 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                             None => broken = true,
                         }
                     }
-                    irq_restore(flags);
+                    PIPE_LOCK.unlock(flags);
                     if broken {
                         return if done + off > 0 {
                             (done + off) as i64
@@ -3900,9 +5382,7 @@ fn sys_pipe(fds_ptr: u64) -> i64 {
             return ERR_EMFILE;
         }
     };
-    let flags = irq_save();
-    let id = pipe_alloc_locked();
-    irq_restore(flags);
+    let id = pipe_alloc();
     let id = match id {
         Some(i) => i,
         None => {
@@ -4125,7 +5605,7 @@ fn copy_user_subtree(
 fn sys_fork(frame: &SyscallFrame) -> i64 {
     let cur = current_task_id();
     let (name, parent_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, fs_base, linux_abi) = {
-        let flags = irq_save();
+        let flags = SCHED_LOCK.lock();
         let snap = unsafe {
             match &(*ptr::addr_of!(TASKS))[cur] {
                 Some(t) if t.cr3 != 0 => Some((
@@ -4142,7 +5622,7 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
                 _ => None,
             }
         };
-        irq_restore(flags);
+        SCHED_LOCK.unlock(flags);
         match snap {
             Some(s) => s,
             None => return ERR_EINVAL,
@@ -4223,7 +5703,7 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
         fs_base,
         linux_abi,
     };
-    match spawn_inner(name, user_task_entry, 0, Some(space)) {
+    match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
         Some(id) => {
             crate::klog!(
                 "[proc] fork: task {} -> child {} ({} user pages copied)",
@@ -4314,7 +5794,7 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         .collect();
     let name: &'static str = alloc::boxed::Box::leak(short.into_boxed_str());
     let (entry, rsp, old_frames) = {
-        let flags = irq_save();
+        let flags = SCHED_LOCK.lock();
         let out = unsafe {
             match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                 Some(t) => {
@@ -4339,7 +5819,7 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         unsafe {
             core::arch::asm!("mov cr3, {}", in(reg) space.cr3, options(nostack));
         }
-        irq_restore(flags);
+        SCHED_LOCK.unlock(flags);
         out
     };
     free_user_frames(&old_frames);
@@ -4369,7 +5849,7 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
     loop {
         let mut found_child = false;
         let mut reaped: Option<(usize, i64)> = None;
-        let flags = irq_save();
+        let flags = SCHED_LOCK.lock();
         unsafe {
             let tasks = &mut *ptr::addr_of_mut!(TASKS);
             for t in tasks.iter_mut().flatten() {
@@ -4388,7 +5868,7 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
                 }
             }
         }
-        irq_restore(flags);
+        SCHED_LOCK.unlock(flags);
         if let Some((id, code)) = reaped {
             if status_ptr != 0 {
                 let buf = (code as i32).to_le_bytes();
@@ -4427,14 +5907,9 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
 // ---------------------------------------------------------------------------
 
 fn linux_abi_current() -> bool {
-    let cur = current_task_id();
-    unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) => t.linux_abi,
-            None => false,
-        }
-    }
+    current_task_field(|t| t.linux_abi).unwrap_or(false)
 }
+
 
 /// Chunked read: sys_read caps at 64 KiB; stop on a short read so
 /// pipes/keyboard keep their blocking semantics.
@@ -4697,13 +6172,7 @@ fn linux_clock(clock: u64, ts_ptr: u64) -> i64 {
         }
         2 | 3 => {
             // PROCESS/THREAD_CPUTIME: task ticks run.
-            let cur = current_task_id();
-            let run = unsafe {
-                match &(*ptr::addr_of!(TASKS))[cur] {
-                    Some(t) => t.ticks_run,
-                    None => 0,
-                }
-            };
+            let run = current_task_field(|t| t.ticks_run).unwrap_or(0);
             ((run / 100) as i64, ((run % 100) * 10_000_000) as i64)
         }
         _ => return ERR_EINVAL,
@@ -5226,25 +6695,25 @@ fn fd_readiness(fd: u64) -> Option<(bool, bool, bool, bool)> {
             Some((p.readable, p.writable, p.err, p.hup))
         }
         OpenFd::PipeRead(id) => {
-            let flags = irq_save();
+            let flags = PIPE_LOCK.lock();
             let (len, writers) = unsafe {
                 match &(*ptr::addr_of!(PIPES))[id as usize] {
                     Some(p) => (p.len, p.writers),
                     None => (0, 0),
                 }
             };
-            irq_restore(flags);
+            PIPE_LOCK.unlock(flags);
             Some((len > 0, false, false, writers == 0))
         }
         OpenFd::PipeWrite(id) => {
-            let flags = irq_save();
+            let flags = PIPE_LOCK.lock();
             let readers = unsafe {
                 match &(*ptr::addr_of!(PIPES))[id as usize] {
                     Some(p) => p.readers,
                     None => 0,
                 }
             };
-            irq_restore(flags);
+            PIPE_LOCK.unlock(flags);
             Some((false, readers > 0, readers == 0, false))
         }
         OpenFd::Stdin => Some((true, false, false, false)),
@@ -5297,14 +6766,14 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                         match current_fd(fd as u64) {
                             None => revents = 0x20, // POLLNVAL
                             Some(OpenFd::PipeRead(id)) => {
-                                let flags = irq_save();
+                                let flags = PIPE_LOCK.lock();
                                 let (len, writers) = unsafe {
                                     match &(*ptr::addr_of!(PIPES))[id as usize] {
                                         Some(p) => (p.len, p.writers),
                                         None => (0, 0),
                                     }
                                 };
-                                irq_restore(flags);
+                                PIPE_LOCK.unlock(flags);
                                 if events & 1 != 0 && len > 0 {
                                     revents |= 1; // POLLIN
                                 }
@@ -5313,14 +6782,14 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                                 }
                             }
                             Some(OpenFd::PipeWrite(id)) => {
-                                let flags = irq_save();
+                                let flags = PIPE_LOCK.lock();
                                 let readers = unsafe {
                                     match &(*ptr::addr_of!(PIPES))[id as usize] {
                                         Some(p) => p.readers,
                                         None => 0,
                                     }
                                 };
-                                irq_restore(flags);
+                                PIPE_LOCK.unlock(flags);
                                 if readers == 0 {
                                     revents |= 0x8; // POLLERR
                                 } else if events & 4 != 0 {
@@ -5673,7 +7142,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             loop {
                 let mut found_child = false;
                 let mut reaped: Option<(usize, i64)> = None;
-                let flags = irq_save();
+                let flags = SCHED_LOCK.lock();
                 unsafe {
                     let tasks = &mut *ptr::addr_of_mut!(TASKS);
                     for t in tasks.iter_mut().flatten() {
@@ -5691,7 +7160,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                         }
                     }
                 }
-                irq_restore(flags);
+                SCHED_LOCK.unlock(flags);
                 if let Some((id, code)) = reaped {
                     if b != 0 {
                         let status = (((code & 0xFF) as i32) << 8).to_le_bytes();
@@ -5716,8 +7185,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.12.0",
-                "MuseOS 0.12.0 musl+net",
+                "0.13.0",
+                "MuseOS 0.13.0 musl+net+smp",
                 "x86_64",
                 "(none)",
             ];
@@ -5824,15 +7293,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             }
         }
         102 | 104 | 107 | 108 => 0, // getuid/getgid/geteuid/getegid
-        110 => {
-            let cur = current_task_id();
-            unsafe {
-                match &(*ptr::addr_of!(TASKS))[cur] {
-                    Some(t) => t.parent as i64,
-                    None => 0,
-                }
-            }
-        } // getppid
+        110 => current_task_field(|t| t.parent as i64).unwrap_or(0), // getppid
         131 => 0, // sigaltstack: accepted, unused (no signals)
         157 => 0, // prctl: name etc. accepted and ignored
         158 => {
@@ -5845,24 +7306,18 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                         return ERR_EINVAL;
                     }
                     let cur = current_task_id();
-                    let flags = irq_save();
+                    let flags = SCHED_LOCK.lock();
                     unsafe {
                         if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                             t.fs_base = b;
                         }
                     }
-                    irq_restore(flags);
+                    SCHED_LOCK.unlock(flags);
                     wrmsr(0xC000_0100, b);
                     0
                 }
                 ARCH_GET_FS => {
-                    let cur = current_task_id();
-                    let fs = unsafe {
-                        match &(*ptr::addr_of!(TASKS))[cur] {
-                            Some(t) => t.fs_base,
-                            None => 0,
-                        }
-                    };
+                    let fs = current_task_field(|t| t.fs_base).unwrap_or(0);
                     if copy_to_user(b, &fs.to_le_bytes()) {
                         0
                     } else {
@@ -6099,16 +7554,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         }
         SYS_EXIT => user_task_terminate(f.rdi as i64, "exit"),
         SYS_UPTIME => ticks() as i64,
-        SYS_PROGRESS => {
-            task_progress_inc();
-            let cur = current_task_id();
-            unsafe {
-                match &(*ptr::addr_of!(TASKS))[cur] {
-                    Some(t) => t.progress as i64,
-                    None => 0,
-                }
-            }
-        }
+        SYS_PROGRESS => task_progress_inc() as i64,
         SYS_BRK => sys_brk(f.rdi),
         SYS_MMAP => sys_mmap(f.rdi, f.rsi),
         SYS_MUNMAP => sys_munmap(f.rdi, f.rsi),
@@ -6118,15 +7564,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_PIPE => sys_pipe(f.rdi),
         SYS_DUP => sys_dup(f.rdi),
         SYS_DUP2 => sys_dup2(f.rdi, f.rsi),
-        SYS_GETPPID => {
-            let cur = current_task_id();
-            unsafe {
-                match &(*ptr::addr_of!(TASKS))[cur] {
-                    Some(t) => t.parent as i64,
-                    None => 0,
-                }
-            }
-        }
+        SYS_GETPPID => current_task_field(|t| t.parent as i64).unwrap_or(0),
         SYS_SOCKET => sys_socket(f.rdi, f.rsi, f.rdx),
         SYS_CONNECT => sock_connect(f.rdi, f.rsi, f.rdx),
         SYS_BIND => match sock_id_of(f.rdi) {
@@ -6398,7 +7836,7 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         // canary), AT_HWCAP, AT_ENTRY, uid/gid (all zero).
         let linux = img.is_dyn && img.has_dynamic;
         let env: &[&str] = if linux {
-            &["HOME=/", "PATH=/", "MUSEOS=0.12"]
+            &["HOME=/", "PATH=/", "MUSEOS=0.13"]
         } else {
             &[]
         };
@@ -6529,12 +7967,11 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
 /// failure. New pages are zeroed RW+NX; shrinking unmaps and frees.
 fn sys_brk(new_brk: u64) -> i64 {
     let cur = current_task_id();
-    let (cr3, base, cur_brk, max) = unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) => (t.cr3, t.brk_base, t.brk_cur, t.brk_max),
+    let (cr3, base, cur_brk, max) =
+        match current_task_field(|t| (t.cr3, t.brk_base, t.brk_cur, t.brk_max)) {
+            Some(v) => v,
             None => return ERR_EINVAL,
-        }
-    };
+        };
     if base == 0 || cr3 == 0 {
         return ERR_EINVAL; // embedded blob: no heap region
     }
@@ -6582,16 +8019,16 @@ fn sys_brk(new_brk: u64) -> i64 {
                 va += FRAME_SIZE;
             }
             free_user_frames(&leaf_frames);
-            let flags = irq_save();
+            let flags = SCHED_LOCK.lock();
             unsafe {
                 if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                     t.user_frames.extend_from_slice(&table_frames);
                 }
             }
-            irq_restore(flags);
+            SCHED_LOCK.unlock(flags);
             return cur_brk as i64;
         }
-        let flags = irq_save();
+        let flags = SCHED_LOCK.lock();
         unsafe {
             if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                 t.user_frames.extend_from_slice(&leaf_frames);
@@ -6599,7 +8036,7 @@ fn sys_brk(new_brk: u64) -> i64 {
                 t.brk_cur = new_brk;
             }
         }
-        irq_restore(flags);
+        SCHED_LOCK.unlock(flags);
         crate::klog!(
             "[user] brk grow {:#x} -> {:#x} ({} pages)",
             cur_brk,
@@ -6615,14 +8052,14 @@ fn sys_brk(new_brk: u64) -> i64 {
             }
             va += FRAME_SIZE;
         }
-        let flags = irq_save();
+        let flags = SCHED_LOCK.lock();
         unsafe {
             if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                 t.user_frames.retain(|f| !freed.contains(f));
                 t.brk_cur = new_brk;
             }
         }
-        irq_restore(flags);
+        SCHED_LOCK.unlock(flags);
         free_user_frames(&freed);
         crate::klog!(
             "[user] brk shrink {:#x} -> {:#x} ({} pages freed)",
@@ -6631,13 +8068,13 @@ fn sys_brk(new_brk: u64) -> i64 {
             freed.len()
         );
     } else {
-        let flags = irq_save();
+        let flags = SCHED_LOCK.lock();
         unsafe {
             if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                 t.brk_cur = new_brk;
             }
         }
-        irq_restore(flags);
+        SCHED_LOCK.unlock(flags);
     }
     new_brk as i64
 }
@@ -6662,11 +8099,9 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
         return ERR_EINVAL; // W+X
     }
     let cur = current_task_id();
-    let (cr3, bump) = unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) if t.cr3 != 0 => (t.cr3, t.mmap_next),
-            _ => return ERR_EINVAL,
-        }
+    let (cr3, bump) = match current_task_field(|t| (t.cr3, t.mmap_next)) {
+        Some((c, b)) if c != 0 => (c, b),
+        _ => return ERR_EINVAL,
     };
     let next = if fixed {
         if addr % FRAME_SIZE != 0 || addr < USER_MMAP_BASE {
@@ -6715,16 +8150,16 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
         }
         free_user_frames(&leaf_frames);
         // Intermediate tables stay linked; keep them owned.
-        let irq = irq_save();
+        let irq = SCHED_LOCK.lock();
         unsafe {
             if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                 t.user_frames.extend_from_slice(&table_frames);
             }
         }
-        irq_restore(irq);
+        SCHED_LOCK.unlock(irq);
         return ERR_ENOMEM;
     }
-    let irq = irq_save();
+    let irq = SCHED_LOCK.lock();
     unsafe {
         if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
             t.user_frames.extend_from_slice(&leaf_frames);
@@ -6734,7 +8169,7 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
             }
         }
     }
-    irq_restore(irq);
+    SCHED_LOCK.unlock(irq);
     crate::klog!(
         "[user] mmap {:#x} len={} prot={} ({} pages)",
         next, len, prot, pages
@@ -6755,11 +8190,9 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
         return ERR_EINVAL;
     }
     let cur = current_task_id();
-    let cr3 = unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) if t.cr3 != 0 => t.cr3,
-            _ => return ERR_EINVAL,
-        }
+    let cr3 = match current_task_field(|t| t.cr3) {
+        Some(c) if c != 0 => c,
+        _ => return ERR_EINVAL,
     };
     let mut freed = alloc::vec::Vec::new();
     let mut va = addr;
@@ -6772,14 +8205,17 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
     if freed.is_empty() {
         return ERR_EINVAL;
     }
-    let irq = irq_save();
+    let irq = SCHED_LOCK.lock();
     unsafe {
         if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
             t.user_frames.retain(|f| !freed.contains(f));
         }
     }
-    irq_restore(irq);
+    SCHED_LOCK.unlock(irq);
     free_user_frames(&freed);
+    // No other CPU runs this task today, but keep the shootdown
+    // honest for when threads share an address space.
+    tlb_shootdown(u64::MAX);
     crate::klog!("[user] munmap {:#x} len={} ({} pages freed)", addr, len, freed.len());
     0
 }
@@ -6805,12 +8241,9 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if start < USER_BASE || end > USER_LIMIT {
         return ERR_EINVAL;
     }
-    let cur = current_task_id();
-    let cr3 = unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) if t.cr3 != 0 => t.cr3,
-            _ => return ERR_EINVAL,
-        }
+    let cr3 = match current_task_field(|t| t.cr3) {
+        Some(c) if c != 0 => c,
+        _ => return ERR_EINVAL,
     };
     // Validate the whole range first so a bad page changes nothing.
     let mut va = start;
@@ -6842,6 +8275,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         }
         va += FRAME_SIZE;
     }
+    tlb_shootdown(u64::MAX);
     0
 }
 
@@ -6849,11 +8283,16 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
 /// (CR3 already switched by the scheduler). Drop to ring 3.
 fn user_task_entry(_arg: u64) {
     let cur = current_task_id();
-    let (entry, rsp, fork_regs) = unsafe {
-        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            Some(t) => (t.entry, t.user_rsp, t.fork_regs.take()),
-            None => (USER_CODE_VA, USER_STACK_TOP - 8, None),
-        }
+    let (entry, rsp, fork_regs) = {
+        let flags = SCHED_LOCK.lock();
+        let out = unsafe {
+            match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                Some(t) => (t.entry, t.user_rsp, t.fork_regs.take()),
+                None => (USER_CODE_VA, USER_STACK_TOP - 8, None),
+            }
+        };
+        SCHED_LOCK.unlock(flags);
+        out
     };
     if let Some(regs) = fork_regs {
         crate::klog!(
@@ -6879,7 +8318,7 @@ fn user_task_entry(_arg: u64) {
 
 fn spawn_user_space(name: &'static str, space: UserSpace) -> Option<usize> {
     let cr3 = space.cr3;
-    match spawn_inner(name, user_task_entry, 0, Some(space)) {
+    match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
         Some(id) => {
             crate::klog!("[user] spawned ring-3 task {} ({}) cr3={:#x}", id, name, cr3);
             Some(id)
@@ -7210,7 +8649,7 @@ pub fn init(info: BootInfo) {
         info.rsdp
     );
 
-    init_gdt();
+    init_gdt(0);
     crate::klog!("[kernel] GDT loaded (kcode=0x08 kdata=0x10 udata=0x18 ucode=0x20 TSS=0x28, IST1 for #DF)");
 
     init_idt();
@@ -7234,7 +8673,11 @@ pub fn init(info: BootInfo) {
 
     init_paging(info);
 
-    init_syscall();
+    // ACPI MADT: enumerate CPUs / LAPIC / IOAPIC. On failure the
+    // kernel stays in the pre-0.13 PIC+PIT single-CPU mode.
+    let have_apic = acpi_parse_madt(info.rsdp);
+
+    init_syscall_cpu(0);
 
     pic_remap();
     pit_init(TIMER_HZ as u32);
@@ -7249,11 +8692,48 @@ pub fn init(info: BootInfo) {
 
     crate::net::init_net();
 
+    if have_apic {
+        // Calibrate the APIC timer against the PIT while the
+        // scheduler is still off (tick handler only counts), then
+        // move keyboard/mouse to the IOAPIC and switch modes with
+        // interrupts off so EOI selection is unambiguous.
+        lapic_enable();
+        lapic_timer_calibrate();
+        let ioapic_ok = madt().map_or(false, ioapic_init);
+        cli();
+        IOAPIC_MODE.store(ioapic_ok, Ordering::SeqCst);
+        APIC_MODE.store(true, Ordering::SeqCst);
+        lapic_timer_start();
+        // PIT no longer ticks the scheduler in APIC mode.
+        unsafe {
+            let mask = inb(PIC1_DATA);
+            outb(PIC1_DATA, mask | 0x01);
+        }
+        crate::klog!(
+            "[kernel] APIC mode: LAPIC timer {} Hz (vec {}), keyboard/mouse via {}, PIC {}",
+            TIMER_HZ,
+            VEC_APIC_TIMER,
+            if ioapic_ok { "IOAPIC" } else { "PIC (no IOAPIC)" },
+            if ioapic_ok { "masked off" } else { "kept for IRQ1/12" }
+        );
+    } else {
+        crate::klog!(
+            "[kernel] no usable MADT/LAPIC: PIC+PIT single-CPU fallback"
+        );
+    }
+
     init_scheduler();
+
+    if have_apic {
+        start_aps();
+    }
 
     crate::net::start_netd();
 
     sti();
-    crate::klog!("[kernel] interrupts enabled (sti) - kernel is live");
+    crate::klog!(
+        "[kernel] interrupts enabled (sti) - kernel is live on {} CPU(s)",
+        online_cpus()
+    );
 }
 

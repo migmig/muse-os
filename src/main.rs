@@ -1,4 +1,4 @@
-//! MuseOS 0.12.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.13.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -6,9 +6,11 @@
 //!      graphics mode, find the ACPI RSDP, fetch the UEFI memory map.
 //!   3. `ExitBootServices` — firmware boot services are gone for good.
 //!   4. Kernel phase (see kernel.rs): own GDT/TSS, IDT with exception +
-//!      IRQ handlers, PIC remap, PIT 100 Hz timer, PS/2 keyboard on
-//!      IRQ1, physical frame allocator, heap allocator for `alloc`,
-//!      own page tables (W^X, NX, null page unmapped).
+//!      IRQ handlers, ACPI MADT -> Local APIC timer + IOAPIC routing
+//!      (PIC+PIT fallback), SMP scheduler over all online CPUs,
+//!      PS/2 keyboard/mouse IRQs, physical frame allocator, heap
+//!      allocator for `alloc`, own page tables (W^X, NX, null page
+//!      unmapped).
 //!   5. Graphical shell rendered into the GOP framebuffer, input from
 //!      PS/2 interrupts only (no firmware console anywhere).
 //!
@@ -718,7 +720,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.12.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.13.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -735,7 +737,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.12.0", COL_CYAN),
+        ("MuseOS 0.13.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1375,28 +1377,17 @@ fn set_color(rgb: u32) {
     }
 }
 
-static CONSOLE_LOCK: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static CONSOLE_LOCK: kernel::SpinLock = kernel::SpinLock::new();
 
-/// Serialise console/GUI drawing across tasks. Held with IF=0 so the
-/// holder cannot be preempted mid-redraw (single CPU: no deadlock,
-/// a waiter only spins while the holder is running to completion).
+/// Serialise console/GUI drawing across tasks and CPUs. The lock is
+/// taken with local interrupts off; holders draw and return, they
+/// never sleep, so hold time is bounded (a full redraw is the worst
+/// case). Leaf lock: nothing else is taken while holding it except
+/// the serial lock inside klog paths, which is innermost by design.
 fn with_console_lock<R>(f: impl FnOnce() -> R) -> R {
-    let flags = kernel::irq_save();
-    while CONSOLE_LOCK
-        .compare_exchange_weak(
-            false,
-            true,
-            core::sync::atomic::Ordering::Acquire,
-            core::sync::atomic::Ordering::Relaxed,
-        )
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    let flags = CONSOLE_LOCK.lock();
     let r = f();
-    CONSOLE_LOCK.store(false, core::sync::atomic::Ordering::Release);
-    kernel::irq_restore(flags);
+    CONSOLE_LOCK.unlock(flags);
     r
 }
 
@@ -1461,9 +1452,13 @@ pub(crate) fn user_write(bytes: &[u8]) {
         };
     }
     let text = unsafe { core::str::from_utf8_unchecked(&buf[..n]) };
-    set_color(COL_GREEN);
-    print(text);
-    set_color(COL_WHITE);
+    // Colour + text under one lock hold so concurrent writers on
+    // other CPUs cannot interleave or steal the colour.
+    with_console_lock(|| {
+        set_color(COL_GREEN);
+        print_locked(text);
+        set_color(COL_WHITE);
+    });
     kernel::serial_write_str("[user-out] ");
     kernel::serial_write_str(text);
     if !text.ends_with('\n') {
@@ -1473,23 +1468,18 @@ pub(crate) fn user_write(bytes: &[u8]) {
 
 /// Notice shown when a ring-3 task is killed by a fault.
 pub(crate) fn user_fault_notice(task: usize, name: &str, cr2: u64) {
-    set_color(COL_YELLOW);
-    print("[kernel] user task ");
-    print_u64(task as u64);
-    print(" killed: ");
-    print(name);
-    print(" at cr2=0x");
-    let mut started = false;
-    for i in (0..16).rev() {
-        let d = ((cr2 >> (i * 4)) & 0xF) as u8;
-        if d != 0 || started || i == 0 {
-            started = true;
-            let ch = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
-            print(unsafe { core::str::from_utf8_unchecked(&ch) });
-        }
-    }
-    print(" (shell unaffected)\n");
-    set_color(COL_WHITE);
+    use core::fmt::Write as _;
+    let mut msg = alloc::string::String::new();
+    let _ = writeln!(
+        msg,
+        "[kernel] user task {} killed: {} at cr2={:#x} (shell unaffected)",
+        task, name, cr2
+    );
+    with_console_lock(|| {
+        set_color(COL_YELLOW);
+        print_locked(&msg);
+        set_color(COL_WHITE);
+    });
 }
 
 fn print_u64(v: u64) {
@@ -1632,9 +1622,18 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.12.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.13.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
-    print("Own GDT/IDT, PIC+PIT timer IRQ, PS/2 keyboard IRQ, frame+heap allocators.\n");
+    print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
+    print("SMP: ");
+    print_u64(kernel::online_cpus() as u64);
+    print(" CPU(s) online");
+    print(if kernel::apic_mode() {
+        " (APIC timer + IPI)"
+    } else {
+        " (PIC+PIT fallback)"
+    });
+    print(". Try 'cpu', 'smpdemo', then 'ps'.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
     print("Ring-3 user mode + syscalls: try 'user', 'userbad', 'userbusy'.\n");
     print("ELF loader + user heap: try 'elf' (hello.elf), 'elfbad'.\n");
@@ -1703,7 +1702,7 @@ fn print_help() {
     print("  info            graphics / kernel information\n");
     print("  mem             memory map + frame allocator stats\n");
     print("  heap            heap stats + alloc demo (Vec/Box/String)\n");
-    print("  uptime          ticks + uptime from PIT timer IRQ\n");
+    print("  uptime          ticks + uptime (APIC timer, PIT fallback)\n");
     print("  int3            trigger breakpoint exception (handler recovers)\n");
     print("  gfx             redraw the graphics desktop\n");
     print("  mouse           PS/2 mouse + window state\n");
@@ -1711,7 +1710,11 @@ fn print_help() {
     print("  echo <text>     print text back\n");
     print("  clear           clear the screen\n");
     print("  reboot          reboot (PS/2 controller reset)\n");
-    print("  ps              list kernel tasks (state/ticks/switches)\n");
+    print("  ps              list kernel tasks (state/ticks/switches/cpu)\n");
+    print("  cpu             per-CPU state (apic id, current task, ticks, IPIs)\n");
+    print("  smpdemo         4 busy kernel tasks (parallel proof; watch cpu/ps)\n");
+    print("  smpuser         4 busy ring-3 tasks (parallel user proof)\n");
+    print("  smpfile         4 tasks write+verify own files concurrently\n");
     print("  spawn           start demo tasks (2 busy + 1 sleeper)\n");
     print("  kill <id>       kill a task by id (see ps)\n");
     print("  user            run ring-3 hello program (syscalls)\n");
@@ -1769,7 +1772,20 @@ fn print_info() {
         None => print("Display : none (GOP unavailable), serial console\n"),
     }
     print("Kernel  : Rust no_std, zero external crates, ExitBootServices done\n");
-    print("CPU     : own GDT+TSS(IST1), IDT exceptions, PIC 32/40, PIT 100Hz\n");
+    print("CPU     : own GDT+TSS(IST1) per CPU, IDT exceptions, ");
+    print_u64(kernel::online_cpus() as u64);
+    print("/");
+    print_u64(kernel::cpu_count() as u64);
+    print(" CPUs online, ");
+    print(if kernel::apic_mode() {
+        if kernel::ioapic_mode() {
+            "APIC timer 100Hz + IOAPIC IRQ routing, IPI resched/TLB\n"
+        } else {
+            "APIC timer 100Hz + IPI, keyboard/mouse on PIC\n"
+        }
+    } else {
+        "PIC 32/40 + PIT 100Hz fallback (no MADT)\n"
+    });
     if kernel::user_mode_ready() {
         print("User    : ring 3 + syscall/sysret, per-process page tables\n");
         print("ELF     : ELF64 loader (W^X validation) + brk/mmap user heap\n");
@@ -1956,16 +1972,17 @@ fn print_ps() {
     // Build the whole table first, then print once: other tasks (the
     // sleeper) cannot interleave lines into the middle of the table.
     let mut out = alloc::string::String::new();
-    let _ = writeln!(out, " ID PPID NAME       RING STATE     TICKS  SWITCH  PROGRESS  STACK");
+    let _ = writeln!(out, " ID PPID NAME       RING STATE     CPU TICKS  SWITCH  PROGRESS  STACK");
     for row in rows.iter().flatten() {
         let _ = writeln!(
             out,
-            "  {} {:<4} {:<10} {:<4} {:<10} {:<6} {:<7} {:<9} {}",
+            "  {} {:<4} {:<10} {:<4} {:<10} {:<3} {:<6} {:<7} {:<9} {}",
             row.id,
             row.parent,
             row.name,
             if row.user { 3 } else { 0 },
             row.state.name(),
+            row.cpu,
             row.ticks_run,
             row.switches,
             row.progress,
@@ -1977,6 +1994,125 @@ fn print_ps() {
     }
     let _ = writeln!(out, "total context switches: {}", kernel::total_switches());
     print(&out);
+}
+
+fn print_cpu() {
+    use core::fmt::Write as _;
+    let mut rows: [Option<kernel::CpuInfo>; kernel::MAX_CPUS] =
+        [None; kernel::MAX_CPUS];
+    let n = kernel::cpu_snapshot(&mut rows);
+    let mut out = alloc::string::String::new();
+    let _ = writeln!(
+        out,
+        "CPUs: {}/{} online, mode: {}",
+        kernel::online_cpus(),
+        n,
+        if kernel::apic_mode() {
+            if kernel::ioapic_mode() {
+                "APIC timer + IOAPIC"
+            } else {
+                "APIC timer + IPI, PIC IRQs"
+            }
+        } else {
+            "PIC+PIT fallback"
+        }
+    );
+    let _ = writeln!(
+        out,
+        " CPU APIC ONLINE CURRENT      TICKS  SWITCH  RESCHED-IPI TLB-IPI"
+    );
+    for row in rows.iter().flatten() {
+        let _ = writeln!(
+            out,
+            " {:<3} {:<4} {:<6} {:<3} {:<8} {:<6} {:<7} {:<11} {}",
+            row.cpu,
+            row.apic_id,
+            if row.online { "yes" } else { "no" },
+            row.current,
+            row.current_name,
+            row.ticks,
+            row.switches,
+            row.resched_ipis,
+            row.tlb_ipis
+        );
+    }
+    print(&out);
+}
+
+// SMP stress demos. smpdemo/smpuser spawn busy tasks that never
+// yield: on a working SMP kernel they occupy different CPUs at the
+// same time (see `cpu` TICKS and `ps` PROGRESS/CPU). smpfile has
+// four kernel tasks concurrently write, sync and read back their
+// own files plus print to the console, exercising the disk, heap
+// and console locks from several CPUs at once.
+static SMPFILE_PASS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static SMPFILE_DONE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+fn smpfile_worker(arg: u64) {
+    use core::sync::atomic::Ordering;
+    let names = ["SMP0.TXT", "SMP1.TXT", "SMP2.TXT", "SMP3.TXT"];
+    let name = names[(arg as usize) % 4];
+    // 8 KiB of a per-worker pattern, written in 512-byte chunks.
+    let mut data = alloc::vec![0u8; 8192];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i as u64 + arg * 37) % 251) as u8;
+    }
+    let mut ok = true;
+    for round in 0..2 {
+        let flags = storage::OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            trunc: true,
+            append: false,
+            excl: false,
+        };
+        match storage::fs_open(name, flags) {
+            Ok(mut h) => {
+                let mut off = 0u64;
+                for chunk in data.chunks(512) {
+                    match storage::fs_write(&mut h, off, chunk) {
+                        Ok(n) if n == chunk.len() => off += n as u64,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    kernel::yield_now();
+                }
+            }
+            Err(_) => ok = false,
+        }
+        if storage::fs_sync().is_err() {
+            ok = false;
+        }
+        match storage::read_file(name, 16384) {
+            Ok(back) => {
+                if back.len() != data.len() || back[..] != data[..] {
+                    ok = false;
+                }
+            }
+            Err(_) => ok = false,
+        }
+        // One print() per line: concurrent workers' lines stay whole.
+        use core::fmt::Write as _;
+        let mut line = alloc::string::String::new();
+        let _ = writeln!(
+            line,
+            "[smpfile] worker {} round {} {}",
+            arg,
+            round,
+            if ok { "ok" } else { "MISMATCH" }
+        );
+        print(&line);
+        kernel::task_progress_inc();
+    }
+    if ok {
+        SMPFILE_PASS.fetch_add(1, Ordering::SeqCst);
+    }
+    SMPFILE_DONE.fetch_add(1, Ordering::SeqCst);
 }
 
 fn print_fs_error(cmd: &str, why: &str) {
@@ -2256,7 +2392,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.12.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.13.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -2346,6 +2482,67 @@ fn run_command(line: &str) {
             print(" UTC (CMOS RTC)\n");
         }
         "ps" => print_ps(),
+        "cpu" | "smp" => print_cpu(),
+        "smpdemo" => {
+            let names = ["smp-a", "smp-b", "smp-c", "smp-d"];
+            let mut ids = [0usize; 4];
+            let mut all = true;
+            for (i, name) in names.iter().enumerate() {
+                match kernel::spawn(name, demo_busy, (i + 1) as u64) {
+                    Some(id) => ids[i] = id,
+                    None => all = false,
+                }
+            }
+            if all {
+                print("spawned 4 busy kernel tasks ");
+                for id in ids {
+                    print_u64(id as u64);
+                    print(" ");
+                }
+                print("\nthey never yield; run 'cpu' twice: every CPU's TICKS advance,\n");
+                print("and 'ps' shows them on different CPUs with PROGRESS rising.\n");
+            } else {
+                print("smpdemo spawn failed (task table full?)\n");
+            }
+        }
+        "smpuser" => {
+            let mut n = 0;
+            for _ in 0..4 {
+                if kernel::spawn_user_busy().is_some() {
+                    n += 1;
+                }
+            }
+            print("spawned ");
+            print_u64(n);
+            print(" busy ring-3 tasks; watch 'cpu'/'ps' (kill <id> stops one)\n");
+        }
+        "smpfile" => {
+            use core::sync::atomic::Ordering;
+            SMPFILE_PASS.store(0, Ordering::SeqCst);
+            SMPFILE_DONE.store(0, Ordering::SeqCst);
+            let names = ["smpfile0", "smpfile1", "smpfile2", "smpfile3"];
+            let mut spawned: u32 = 0;
+            for (i, name) in names.iter().enumerate() {
+                if kernel::spawn(name, smpfile_worker, i as u64).is_some() {
+                    spawned += 1;
+                }
+            }
+            print("spawned ");
+            print_u64(spawned as u64);
+            print(" smpfile workers (concurrent write+verify, 2 rounds each)\n");
+            // Wait in the foreground so the verdict prints here.
+            let deadline = kernel::ticks() + 3000;
+            while SMPFILE_DONE.load(Ordering::SeqCst) < spawned
+                && kernel::ticks() < deadline
+            {
+                kernel::sleep_ms(50);
+            }
+            print("smpfile: ");
+            print_u64(SMPFILE_PASS.load(Ordering::SeqCst) as u64);
+            print("/");
+            print_u64(spawned as u64);
+            print(" workers PASS\n");
+        }
         "spawn" | "demo" => {
             let a = kernel::spawn("alpha", demo_busy, 1);
             let b = kernel::spawn("beta", demo_busy, 2);
@@ -2664,7 +2861,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.12.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.13.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
@@ -2777,6 +2974,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     kernel::cli();
+    kernel::halt_other_cpus();
     klog!("[kernel] PANIC: {}", info.message());
     if let Some(loc) = info.location() {
         klog!("[kernel] at {}:{}:{}", loc.file(), loc.line(), loc.column());

@@ -1,4 +1,4 @@
-# MuseOS 0.12.0 — Rust로 만든 진짜 커널
+# MuseOS 0.13.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -11,8 +11,11 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 1. **로더 단계 (UEFI)**: COM1 시리얼 초기화 → GOP(그래픽 출력 프로토콜)
    탐색·모드 설정(최대 1920×1080) → ACPI RSDP 위치 확인 →
    GetMemoryMap + ExitBootServices (맵 키 재시도 루프 포함)
-2. **커널 단계**: 자체 GDT+TSS(더블 폴트용 IST 스택), IDT(예외 + IRQ),
-   8259 PIC 리맵(벡터 32/40), PIT 100Hz 타이머(IRQ0),
+2. **커널 단계**: CPU별 자체 GDT+TSS(더블 폴트용 IST 스택), 공유 IDT
+   (예외 + IRQ), ACPI MADT 파싱(RSDP→XSDT/RSDT→MADT)으로 CPU·Local
+   APIC·IOAPIC 열거, Local APIC 타이머 100Hz(벡터 48, PIT로 캘리브레이션),
+   키보드/마우스 IRQ는 IOAPIC 라우팅(8259 PIC는 마스크 오프),
+   MADT가 없으면 PIC+PIT 단일 CPU로 폴백,
    PS/2 키보드(IRQ1, 스캔코드 셋 1), PS/2 마우스(IRQ12),
    물리 프레임 할당자,
    힙 할당자(`alloc`의 Vec/String/Box 동작), 자체 페이지 테이블,
@@ -25,11 +28,17 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    렌더링은 배경 캐시 + 백버퍼 합성 + 더티 영역 blit이고, 커서는
    아래 픽셀을 저장/복원해 전체 화면을 다시 그리지 않습니다.
    작업 표시줄에는 창 버튼과 업타임이 매초 갱신됩니다.
-4. **스케줄러**: 셸 자체가 태스크 0인 선점형 커널 스레드 스케줄러.
-   PIT 100Hz 타이머 인터럽트가 5틱(50ms) 퀀텀마다 라운드로빈으로
-   강제 전환하므로, yield 없이 바쁜 루프를 도는 태스크도 CPU를 뺏깁니다.
-   태스크마다 32KiB 전용 커널 스택, `sleep`/`yield`/`kill` 지원,
-   할 일이 없으면 idle 태스크가 `hlt`로 쉽니다.
+4. **스케줄러 (SMP)**: 셸 자체가 태스크 0인 선점형 스케줄러가 모든
+   온라인 CPU에서 돕니다. 전역 라운드로빈 런큐 하나를 스핀락으로
+   보호하는 방식이라(코어 ≤16, 태스크 ≤32에서는 락이 병목이 아님)
+   마이그레이션과 부하 분산이 공짜로 따라옵니다. 각 CPU의 APIC
+   타이머가 5틱(50ms) 퀀텀마다 강제 전환하고, 전역 틱 전진과
+   sleeper 깨우기는 BSP만 맡은 뒤 유휴 CPU에 reschedule IPI를
+   보냅니다. 태스크마다 32KiB 전용 커널 스택, `sleep`/`yield`/`kill`
+   지원, CPU마다 고정된 idle 태스크가 `hlt`로 쉽니다. 컨텍스트
+   스위치 중에는 스케줄러 락을 잡지 않습니다: 나가는 태스크는
+   들어오는 태스크가 같은 CPU에서 최종 상태를 확정할 때까지
+   Running으로 남아 다른 코어가 집어갈 수 없습니다.
 5. **유저 모드 (링 3)**: `syscall`/`sysret` 기반 시스템 콜과 프로세스별
    페이지 테이블. 유저 프로세스는 자기 코드/스택 페이지만 접근할 수 있고,
    커널 메모리·프레임버퍼·MMIO는 supervisor 전용으로 매핑돼 있어
@@ -86,13 +95,31 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    윈도우 스케일링, SACK, 타임스탬프는 없습니다. 수신 체크섬이
    틀린 IP/TCP/UDP 패킷은 버립니다. NIC가 없으면 네트워크만
    비활성화되고 나머지 기능은 그대로 동작합니다.
+11. **APIC + SMP (멀티코어)**: ACPI MADT에서 CPU/APIC를 열거해
+   (하드코딩 없음, 최대 16코어) AP들을 INIT-SIPI-SIPI와 실모드→
+   보호모드→롱모드 트램펄린(0x8000, 기동 후 언맵 + TLB shootdown
+   IPI)으로 깨웁니다. CPU마다 GDT/TSS/DF 스택과 per-CPU 데이터가
+   있고, syscall 진입은 CPU별 LSTAR 스텁 클론이 자기 per-CPU
+   슬롯의 커널 스택으로 전환합니다(GS/swapgs 없음). IPI는
+   reschedule(벡터 49), TLB shootdown(50, mprotect/munmap/트램펄린
+   언맵에서 실제 사용), halt(253, 패닉/치명 예외/재부팅 시 다른
+   코어 정지)를 씁니다. 동기화는 전부 인터럽트 오프 스핀락입니다:
+   스케줄러(SCHED), 파이프(PIPE, 순서 SCHED→PIPE), 힙, 프레임,
+   디스크/FAT, 네트워크, 콘솔/프레임버퍼, 시리얼(최내측, 유계 스핀).
+   락을 잡은 채 잠들거나 IPI ack를 기다리지 않는 것이 규칙입니다.
+   `make run` 기본이 `-smp 4`이고 `SMP=1`이면 단일 코어로
+   부팅합니다(APIC 타이머/IOAPIC 경로는 그대로 탑니다).
 
 ## 명령어
 
 `help` `about` `version` `info` `mem`(메모리 맵·프레임 통계)
-`heap`(힙 통계 + alloc 데모) `uptime`(PIT 틱) `int3`(브레이크포인트
+`heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
-`ps`(태스크 목록: 상태·틱·전환 횟수·진행 카운터)
+`ps`(태스크 목록: 상태·실행 CPU·틱·전환 횟수·진행 카운터)
+`cpu`(코어별 APIC ID·현재 태스크·틱·전환·IPI 카운터, 별칭 `smp`)
+`smpdemo`(바쁜 커널 태스크 4개: 병렬 실행 증명)
+`smpuser`(바쁜 링 3 태스크 4개)
+`smpfile`(태스크 4개가 동시에 각자 파일 쓰기+검증, 2라운드)
 `spawn`(데모 태스크 3개 시작: 바쁜 루프 alpha/beta + 1초마다 깨는 sleeper)
 `kill <id>`(태스크 종료)
 `user`(링 3 hello 프로그램: write/getpid/uptime/sleep/exit 시스템 콜)
@@ -132,6 +159,15 @@ UDP DNS, TCP HTTP GET, 루프백 listen/accept/echo, 닫힌 포트
 선점 확인법: `spawn` 후 `ps`를 몇 번 실행하면, yield를 전혀 하지 않는
 alpha/beta 양쪽의 PROGRESS 카운터가 모두 증가하고 sleeper가 1초마다
 `[sleeper] wake`를 찍습니다. 그 와중에도 셸 입력은 계속 동작합니다.
+
+SMP 확인법: 부팅 로그에 `[smp] cpu1 online ...`부터
+`[smp] 4 of 4 CPUs online`까지 찍힙니다. `cpu`를 실행하면 코어별
+현재 태스크와 틱/IPI 카운터가 보이고, `smpdemo` 후 `cpu`를 두 번
+실행하면 모든 코어의 TICKS가 함께 증가하며 `ps`에서 바쁜 태스크
+4개가 서로 다른 CPU에서 running인 것이 보입니다. `smpuser`는
+같은 일을 링 3 태스크로, `smpfile`은 디스크/힙/콘솔 락을 여러
+코어에서 동시에 두드리며 파일 내용을 검증해 `4/4 workers PASS`를
+찍습니다. 단일 코어로는 `SMP=1 make run`입니다.
 
 스토리지 확인법: `make run`이 데이터 디스크(`disk.img`, FAT16)를
 virtio-blk로 붙여 부팅합니다. 배너에 디스크 용량과 마운트된 FAT이
@@ -253,7 +289,7 @@ ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
 access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
 nanosleep, getpid/getppid/gettid, clone(SIGCHLD 형태만 = fork,
 스레드는 ENOSYS)/fork/vfork/execve(envp 무시)/exit/exit_group,
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.12.0"),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.13.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -329,7 +365,8 @@ make userland # 유저랜드 ELF(hello/filedemo/sh/tools + C/musl)만 빌드
 make c-userland # C + musl 데모만 빌드 (Linux x86_64 + gcc 필요)
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
-make run      # QEMU + UEFI 부팅 (virtio-blk + virtio-net user 네트워크)
+make run      # QEMU + UEFI 부팅 (virtio-blk + virtio-net, 기본 -smp 4)
+SMP=1 make run    # 단일 코어 부팅
 NET=none make run # NIC 없이 부팅
 make clean    # 빌드 산출물 삭제
 make help     # 도움말
@@ -374,11 +411,12 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 
 - `src/main.rs` — 로더, GOP 데스크톱/창 관리자(드래그·포커스·
   최소화, 백버퍼 합성, 커서 저장/복원), 터미널 렌더링, 셸
-- `src/kernel.rs` — GDT/IDT/인터럽트 스텁(global_asm), PIC/PIT,
+- `src/kernel.rs` — CPU별 GDT/TSS, 공유 IDT/인터럽트 스텁(global_asm),
+  ACPI MADT 파싱, Local APIC/IOAPIC/IPI, AP 트램펄린, PIC/PIT 폴백,
   PS/2 키보드·마우스(IntelliMouse 휠 포함), 시리얼, 프레임·힙
   할당자, RTC, 전원 제어,
-  스케줄러, 유저 모드(syscall 진입 스텁, 프로세스별 페이지 테이블,
-  ELF 매핑, brk/mmap, 내장 링 3 프로그램)
+  SMP 스케줄러, 유저 모드(CPU별 syscall 진입 스텁, 프로세스별
+  페이지 테이블, ELF 매핑, brk/mmap, 내장 링 3 프로그램)
 - `src/elf.rs` — ELF64 파서/검증 (매핑은 kernel.rs)
 - `src/storage.rs` — PCI 열거, 레거시 virtio-blk 드라이버(폴링,
   읽기/쓰기/flush), FAT12/16/32 파서+라이터 (LFN 읽기, 서브디렉터리,
@@ -411,13 +449,22 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 
 ## 한계 (아직 없는 것)
 
-- 가상 주소 공간은 여전히 identity 매핑 (KASLR·스택 가드 페이지 없음)
-- APIC 대신 레거시 PIC, 단일 CPU, 태스크 스택 가드 페이지 없음
-  (스택 하단 카나리로 감지만)
+- 가상 주소 공간은 여전히 identity 매핑 (KASLR·스택 가드 페이지 없음),
+  태스크 스택 가드 페이지 없음 (스택 하단 카나리로 감지만)
+- SMP는 xAPIC MMIO만 지원합니다(x2APIC 항목은 무시하고 로그를 남김).
+  코어 상한 16개, APIC 타이머 캘리브레이션은 BSP에서 한 번 재서
+  모든 코어가 같은 주파수라고 가정합니다. 키보드/마우스 IRQ는
+  BSP로만 라우팅되고, 네트워크/디스크는 폴링이라 인터럽트 분산이
+  없습니다. 아직 unsafe한 지점: 셸의 색상 지정(`set_color` 후
+  출력 쌍)은 콘솔 락 밖이라 다른 태스크 출력과 색이 섞일 수 있는
+  미용상의 경합이 있고, 키보드 링은 셸과 유저 stdin이 공유하는
+  기존 설계 그대로입니다(생산자는 BSP IRQ 하나, 소비자는 사실상
+  한 태스크). GUI 상태 읽기의 일부(`mouse` 명령 등)는 셸 태스크
+  전용이라는 전제로 락 없이 읽습니다
 - fork는 COW 없이 주소 공간 전체를 복사합니다(최대 32MiB 윈도우).
   시그널·프로세스 그룹·작업 제어·cwd 없음, 동적 링킹 없음.
   ELF는 정적 ET_EXEC/ET_DYN만, 유저 힙은 brk 최대 4MiB.
-  태스크 테이블 16개가 동시 프로세스 수 상한이고, 파이프는
+  태스크 테이블 32개가 동시 프로세스 수 상한이고, 파이프는
   16개·각 4KiB입니다. 블로킹은 wait 큐가 아니라 10ms sleep 폴링이라
   파이프 처리량에 타이머 입자가 묻습니다. 유저 셸은 따옴표·글롭·
   환경 변수·백그라운드 실행이 없고, 커널 셸과 키보드 링을 공유해
@@ -448,5 +495,6 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 
 ## 다음 단계 로드맵
 
-시그널 + 작업 제어 → 커널 고위 주소 매핑 →
-APIC 타이머 → 우선순위/멀티코어(SMP) 스케줄링
+시그널 + 작업 제어 →
+pthread(스레드) 또는 동적 링킹 →
+커널 고위 주소 매핑 / 우선순위 스케줄링

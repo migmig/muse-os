@@ -11,11 +11,11 @@
 //! walks are bounded, and a corrupt filesystem produces an error,
 //! never a panic or a hang.
 
-use crate::kernel::{alloc_frames, inb, inw, outb, outw};
+use crate::kernel::{alloc_frames, inb, inw, outb, outw, SpinLock};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, Ordering};
 
 // ---------------------------------------------------------------------------
 // Port I/O (32-bit) + PCI config space (mechanism #1: 0xCF8/0xCFC)
@@ -88,20 +88,10 @@ struct VirtioBlk {
     data_frames: u64, // DMA bounce buffer, MAX_SECTORS_PER_REQ * 512
 }
 
-static DISK_LOCK: AtomicBool = AtomicBool::new(false);
-
-fn disk_lock() {
-    while DISK_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-}
-
-fn disk_unlock() {
-    DISK_LOCK.store(false, Ordering::Release);
-}
+/// Guards the whole storage state (virtio-blk + FAT). Taken with
+/// local interrupts off (SpinLock); holders poll the device but
+/// never sleep, so the hold time is bounded.
+static DISK_LOCK: SpinLock = SpinLock::new();
 
 impl VirtioBlk {
     fn reg8(&self, off: u16) -> u8 {
@@ -1243,13 +1233,16 @@ pub struct StorageInfo {
 }
 
 pub fn storage_info() -> Option<StorageInfo> {
-    unsafe {
+    let flags = DISK_LOCK.lock();
+    let out = unsafe {
         (*ptr::addr_of!(STORAGE)).as_ref().map(|s| StorageInfo {
             capacity_mib: s.blk.capacity_sectors * 512 / (1024 * 1024),
             fat_name: s.fat.kind.name(),
             clusters: s.fat.clusters,
         })
-    }
+    };
+    DISK_LOCK.unlock(flags);
+    out
 }
 
 /// Probe PCI for virtio-blk and mount the FAT volume. Called once
@@ -1321,14 +1314,14 @@ fn mount(blk: &mut VirtioBlk) -> Result<Fat, &'static str> {
 fn with_storage<T>(
     f: impl FnOnce(&mut VirtioBlk, &Fat) -> FsResult<T>,
 ) -> FsResult<T> {
-    disk_lock();
+    let flags = DISK_LOCK.lock();
     let result = unsafe {
         match (*ptr::addr_of_mut!(STORAGE)).as_mut() {
             Some(s) => f(&mut s.blk, &s.fat),
             None => Err(FsError::Io),
         }
     };
-    disk_unlock();
+    DISK_LOCK.unlock(flags);
     result
 }
 

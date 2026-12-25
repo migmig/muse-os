@@ -23,12 +23,12 @@
 //! - Without a virtio-net device the stack stays disabled and the
 //!   rest of the system is unaffected.
 
-use crate::kernel::{alloc_frames, inb, inw, outb, outw, sleep_ms, ticks};
+use crate::kernel::{alloc_frames, inb, inw, outb, outw, sleep_ms, ticks, SpinLock};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, Ordering};
 
 // ---------------------------------------------------------------------------
 // Errno values (Linux numbering, returned negated by the syscall layer)
@@ -710,33 +710,23 @@ struct DnsWait {
     cname: Option<String>,
 }
 
-static NET_LOCK: AtomicBool = AtomicBool::new(false);
+/// Guards the whole network stack state. Taken with local
+/// interrupts off (SpinLock); closures never sleep (blocking
+/// callers drop it and sleep-poll), so hold time is bounded.
+static NET_LOCK: SpinLock = SpinLock::new();
 static mut NET: Option<NetState> = None;
-
-fn net_lock() {
-    while NET_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-}
-
-fn net_unlock() {
-    NET_LOCK.store(false, Ordering::Release);
-}
 
 /// Run `f` with the stack locked. The state always exists after
 /// init_net (device may be absent).
 fn with_net<T>(f: impl FnOnce(&mut NetState) -> T) -> T {
-    net_lock();
+    let flags = NET_LOCK.lock();
     let out = unsafe {
         let state = (*ptr::addr_of_mut!(NET))
             .as_mut()
             .expect("net state before init");
         f(state)
     };
-    net_unlock();
+    NET_LOCK.unlock(flags);
     out
 }
 
@@ -3143,7 +3133,7 @@ pub fn http_get(
         req.push_str(path);
         req.push_str(" HTTP/1.0\r\nHost: ");
         req.push_str(host);
-        req.push_str("\r\nUser-Agent: MuseOS/0.12\r\nConnection: close\r\n\r\n");
+        req.push_str("\r\nUser-Agent: MuseOS/0.13\r\nConnection: close\r\n\r\n");
         let mut sent = 0;
         while sent < req.len() {
             match sock_send(id, &req.as_bytes()[sent..], None) {
