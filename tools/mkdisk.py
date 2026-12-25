@@ -59,6 +59,7 @@ Try:
                       helloc / cfile   C + musl libc demos
                       seq 20 | wc      C wc in a pipeline
                       netdemo          C sockets: DNS + HTTP + loopback
+                      threads          C pthread: mutex/condvar/barrier
   net / ping 10.0.2.2 / nslookup example.com / httpget example.com
 """
 
@@ -284,6 +285,7 @@ def main(argv):
     parser.add_argument("--cfile", help="musl C file/fork demo ELF (CFILE.ELF)")
     parser.add_argument("--wc", help="musl C wc ELF (WC.ELF)")
     parser.add_argument("--netdemo", help="musl C sockets demo ELF (NETDEMO.ELF)")
+    parser.add_argument("--threads", help="musl pthread demo ELF (THREADS.ELF)")
     parser.add_argument("--size-mib", type=int, default=16,
                         help="이미지 크기 MiB (기본 16)")
     args = parser.parse_args(argv)
@@ -317,6 +319,7 @@ def main(argv):
         cfile = read_input(args.cfile) if args.cfile else None
         wc = read_input(args.wc) if args.wc else None
         netdemo = read_input(args.netdemo) if args.netdemo else None
+        threads = read_input(args.threads) if args.threads else None
     except (OSError, ValueError) as e:
         print("mkdisk: %s" % e, file=sys.stderr)
         return 1
@@ -343,6 +346,8 @@ def main(argv):
         tree.append(Node("WC.ELF", data=wc))
     if netdemo is not None:
         tree.append(Node("NETDEMO.ELF", data=netdemo))
+    if threads is not None:
+        tree.append(Node("THREADS.ELF", data=threads))
     tree += [
         Node("BIN", children=[
             Node("HELLO.ELF", data=hello),

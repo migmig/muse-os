@@ -1501,6 +1501,19 @@ pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
     })
 }
 
+/// Refresh a handle's cached size/first-cluster from its directory
+/// entry (another thread/process may have grown the file).
+pub fn fs_refresh(handle: &mut FileHandle) -> FsResult<()> {
+    with_storage(|blk, fat| {
+        let (first, size, is_dir) =
+            fat.refresh_entry(blk, handle.dir_cluster, handle.entry_off)?;
+        handle.first_cluster = first;
+        handle.size = size;
+        handle.is_dir = is_dir;
+        Ok(())
+    })
+}
+
 pub fn fs_read(handle: &mut FileHandle, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
     if handle.is_dir {
         return Err(FsError::IsDir);

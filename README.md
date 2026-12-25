@@ -1,4 +1,4 @@
-# MuseOS 0.13.0 — Rust로 만든 진짜 커널
+# MuseOS 0.14.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -109,13 +109,41 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    락을 잡은 채 잠들거나 IPI ack를 기다리지 않는 것이 규칙입니다.
    `make run` 기본이 `-smp 4`이고 `SMP=1`이면 단일 코어로
    부팅합니다(APIC 타이머/IOAPIC 경로는 그대로 탑니다).
+12. **pthread 스레드**: 수정하지 않은 musl `pthread_create`가
+   `clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|
+   CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|
+   CLONE_CHILD_CLEARTID)`로 진짜 스레드를 만듭니다. 프로세스는
+   공유 객체(주소 공간·fd 테이블·brk/mmap 상태·프레임 소유권,
+   프로세스 락으로 보호)이고 스레드는 그 위의 태스크입니다:
+   같은 페이지 테이블, 스레드별 스택(musl이 mmap)과 TLS(FS
+   베이스), `getpid`=tgid(리더 태스크 id), `gettid`=태스크 id.
+   `futex`는 (tgid, 주소) 키의 실제 대기 큐로
+   WAIT/WAIT_BITSET/WAKE/WAKE_BITSET/REQUEUE/CMP_REQUEUE와
+   상대·절대(모노토닉/실시간) 타임아웃을 지원해 musl의
+   mutex/condvar/rwlock/barrier가 그 위에서 돕니다. `exit`은
+   스레드만, `exit_group`은 프로세스 전체를 종료하고, 종료 시
+   clear_child_tid를 0으로 지우고 futex wake해서
+   `pthread_join`과 musl 스레드 리스트 락 해제가 동작합니다.
+   리더가 먼저 종료하면 좀비 공개를 마지막 스레드까지 미뤄
+   tgid 재사용과 조기 waitpid 회수를 막습니다. 한 스레드의
+   치명적 폴트는 프로세스 전체를 종료합니다(Linux의
+   fatal signal to group 시맨틱, 핸들러가 없으므로).
+   `execve`는 다른 스레드를 먼저 종료시키고(체크포인트:
+   링 3 틱·시스템 콜 진입·futex/sleep 웨이크업) 이미지를
+   교체하며 fd와 tgid는 유지합니다. 멀티스레드 `fork`는 호출
+   스레드만 복사합니다. fd 테이블은 예약 슬롯 방식으로 동시
+   open 경합을 막고 파일 오프셋은 델타로 갱신해 스레드 간
+   공유 오프셋이 유지됩니다. 디스크의 `threads` 데모가
+   병렬 합산·mutex 카운터(4×25000=100000)·condvar
+   생산자/소비자·TLS 격리·barrier·detached·trylock EBUSY·
+   timedwait ETIMEDOUT까지 17개 검사를 셉니다.
 
 ## 명령어
 
 `help` `about` `version` `info` `mem`(메모리 맵·프레임 통계)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
-`ps`(태스크 목록: 상태·실행 CPU·틱·전환 횟수·진행 카운터)
+`ps`(태스크 목록: TGID·상태·실행 CPU·틱·전환 횟수·진행 카운터)
 `cpu`(코어별 APIC ID·현재 태스크·틱·전환·IPI 카운터, 별칭 `smp`)
 `smpdemo`(바쁜 커널 태스크 4개: 병렬 실행 증명)
 `smpuser`(바쁜 링 3 태스크 4개)
@@ -211,6 +239,15 @@ dup2+exec, 20000바이트 파이프 전송 체크섬, exec 실패 시 이미지
 argv[0]로 분기)이며, `.ELF` 접미사와 대소문자는 생략 가능합니다.
 `exit`를 치면 종료 코드와 함께 커널 셸로 돌아옵니다.
 
+![MuseOS pthread 화면](boot-screenshot-threads.png)
+
+스레드 확인법: `sh` 안에서 `threads`를 실행하면 musl pthread
+데모가 17개 검사를 세어 `threads: 17/17 checks passed`를
+찍습니다. 워커 4개의 tid와 실행 CPU가 찍히므로 `-smp 4`에서는
+서로 다른 코어에서 도는 것이 보이고, mutex 카운터 최종값
+100000과 condvar 순서 검사가 동기화 정확성을 증명합니다.
+`SMP=1`에서도 같은 결과가 나와야 합니다.
+
 ## 시스템 콜 ABI
 
 `syscall` 명령 사용. `rax`=번호, `rdi`/`rsi`/`rdx`=인자,
@@ -220,7 +257,7 @@ argv[0]로 분기)이며, `.ELF` 접미사와 대소문자는 생략 가능합�
 | 번호 | 이름 | 인자 | 반환 |
 |---|---|---|---|
 | 0 | write | fd, buf, len | 쓴 바이트 수 / -9 EBADF / -14 EFAULT (fd 1/2 콘솔 ≤1024, 파일 fd는 FAT에 write-through) |
-| 1 | getpid | - | 태스크 id |
+| 1 | getpid | - | 프로세스 id(tgid) |
 | 2 | yield | - | 0 |
 | 3 | sleep_ms | ms | 0 |
 | 4 | exit | code | (돌아오지 않음) |
@@ -284,12 +321,15 @@ EOF/EPIPE가 전달됩니다. fork로 상속한 파일 fd는 오프셋이 복사
 Linux 호환 레이어 (musl 프로세스 전용): read/write, open/openat,
 close, stat/lstat/fstat/newfstatat(Linux struct stat 144바이트),
 poll, lseek, mmap(익명 전용, MAP_FIXED 포함)/mprotect/munmap/brk,
-rt_sigaction/rt_sigprocmask(받아서 무시 — 시그널 전달 없음),
+rt_sigaction(받아서 무시 — 시그널 전달 없음)/
+rt_sigprocmask(스레드별 마스크 저장·이전 값 반환),
 ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
 access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
-nanosleep, getpid/getppid/gettid, clone(SIGCHLD 형태만 = fork,
-스레드는 ENOSYS)/fork/vfork/execve(envp 무시)/exit/exit_group,
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.13.0"),
+nanosleep, getpid(tgid)/getppid/gettid,
+clone(CLONE_THREAD = pthread 스레드, SIGCHLD 형태 = fork,
+CLONE_VM만 있는 형태는 ENOSYS)/fork/vfork/execve(envp 무시,
+다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.14.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -297,13 +337,15 @@ fcntl(최소), fsync/fdatasync(write-through라 no-op), getcwd("/"),
 chdir(루트만), mkdir/mkdirat, unlink/unlinkat, readlink(EINVAL),
 gettimeofday/time/clock_gettime/clock_getres(RTC+PIT, 10ms 입자),
 getuid 계열(전부 0), sigaltstack/prctl(무시), arch_prctl(FS),
-futex(단일 스레드 근사: 값 불일치 EAGAIN, 아니면 짧게 자고
-spurious wakeup), getdents64, set_tid_address, set_robust_list,
+futex(실제 대기 큐: WAIT/WAIT_BITSET/WAKE/WAKE_BITSET/
+REQUEUE/CMP_REQUEUE, 타임아웃, private 전용),
+sched_getaffinity/sched_setaffinity(수용만)/getcpu,
+getdents64, set_tid_address(clear+ wake), set_robust_list(수용만),
 prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
 암호용 아님), /dev/null·/dev/zero, 커널이 현재 네트워크 설정으로
 생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용).
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
-환경 변수는 HOME=/, PATH=/, MUSEOS=0.12가 들어갑니다.
+환경 변수는 HOME=/, PATH=/, MUSEOS=0.14가 들어갑니다.
 mremap은 ENOMEM, ftruncate·파일 mmap·socketpair는 미지원입니다.
 
 유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
@@ -329,7 +371,7 @@ filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거�
 
 치명적 CPU 예외(#PF/#GP/#DF 등)는 레지스터 덤프를 시리얼과 화면에
 찍고 멈춥니다. 패닉도 마찬가지입니다. 단, 링 3에서 난 예외는 해당
-유저 태스크만 종료하고 커널은 계속 돕니다.
+프로세스 전체(모든 스레드)를 종료하고 커널은 계속 돕니다.
 
 ## 메모리 보호
 
@@ -435,15 +477,16 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   내장되고 `SH.ELF`로 디스크에도 들어갑니다
 - `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
   argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
-- `userland/c/` — C 데모 4개 (helloc/cfile/wc/netdemo). musl 1.2.5
-  정적 PIE로 링크돼 HELLOC/CFILE/WC/NETDEMO.ELF로 디스크에
-  들어갑니다.
+- `userland/c/` — C 데모 5개 (helloc/cfile/wc/netdemo/threads).
+  musl 1.2.5 정적 PIE로 링크돼 HELLOC/CFILE/WC/NETDEMO/
+  THREADS.ELF로 디스크에 들어갑니다.
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
-  SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO.ELF, README.TXT,
+  SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO/THREADS.ELF,
+  README.TXT,
   long-name.txt, BIN/)를
   만드는 Python 스크립트
 
@@ -480,8 +523,15 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   2개 고정, 크기 조절·최대화 없음. 휠은 `mouse` 명령의
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
-  스레드(pthread), 시그널 전달, 동적 링킹, 파일 mmap,
-  posix_spawn(CLONE_VM), cwd/dirfd 상대 경로가 없습니다.
+  시그널 전달이 없어 pthread_kill/pthread_cancel과 robust
+  mutex, 우선순위/스케줄링 정책(pthread_setschedparam)은
+  동작하지 않고, 동적 링킹, 파일 mmap, posix_spawn(CLONE_VM
+  단독), cwd/dirfd 상대 경로가 없습니다. futex는 private
+  전용이라 프로세스 간 공유 futex는 안 되고, 스레드 상한은
+  태스크 테이블 32개를 셸·idle·netd와 나눠 쓰는 만큼입니다.
+  비리더 스레드가 execve하면 tgid가 바뀌지 않습니다(Linux와
+  다름). Muse ABI/Rust 유저랜드에는 스레드 API가 없습니다
+  (C/musl 데모만).
   PROT_NONE 매핑은 x86에 읽기 비트가 없어 실제로는 읽힙니다.
   mmap은 bump 할당이라 munmap한 공간을 재사용하지 않고,
   유저 스택은 32KiB 고정입니다. getrandom은 암호용이 아닙니다
@@ -496,5 +546,5 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 ## 다음 단계 로드맵
 
 시그널 + 작업 제어 →
-pthread(스레드) 또는 동적 링킹 →
+동적 링킹 또는 cwd/dirfd →
 커널 고위 주소 매핑 / 우선순위 스케줄링

@@ -27,8 +27,8 @@ SH_ELF := userland/sh.elf
 SH_SRC := userland/sh/target/$(USER_TARGET)/release/sh
 TOOLS_ELF := userland/tools.elf
 TOOLS_SRC := userland/tools/target/$(USER_TARGET)/release/tools
-C_ELFS := userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf userland/c/netdemo.elf
-C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c userland/c/netdemo.c
+C_ELFS := userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf userland/c/netdemo.elf userland/c/threads.elf
+C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c userland/c/netdemo.c userland/c/threads.c
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
@@ -110,6 +110,7 @@ $(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkd
 	[ -f userland/c/cfile.elf ] && args="$$args --cfile userland/c/cfile.elf"; \
 	[ -f userland/c/wc.elf ] && args="$$args --wc userland/c/wc.elf"; \
 	[ -f userland/c/netdemo.elf ] && args="$$args --netdemo userland/c/netdemo.elf"; \
+	[ -f userland/c/threads.elf ] && args="$$args --threads userland/c/threads.elf"; \
 	$(PYTHON) tools/mkdisk.py $$args $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(DISK)
 
 check-rust:

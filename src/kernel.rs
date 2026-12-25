@@ -2578,7 +2578,7 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             // not started yet) and is masked afterwards.
             TICKS.fetch_add(1, Ordering::Relaxed);
             pic_eoi(0);
-            sched_tick(true);
+            sched_tick(true, f.cs & 3 == 3);
         }
         48 => {
             // Local APIC timer (100 Hz, every CPU). EOI first so a
@@ -2589,7 +2589,7 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             if cpu == 0 {
                 TICKS.fetch_add(1, Ordering::Relaxed);
             }
-            sched_tick(cpu == 0);
+            sched_tick(cpu == 0, f.cs & 3 == 3);
         }
         49 => {
             // Reschedule IPI: work appeared; switch if something
@@ -3299,6 +3299,21 @@ pub struct UserSpace {
     /// True for self-relocating static PIEs (musl): syscalls use
     /// Linux x86_64 numbers/semantics instead of the Muse ABI.
     linux_abi: bool,
+    /// Thread spawn (clone CLONE_THREAD): share this existing
+    /// process instead of creating a new one from the fields
+    /// above (cr3/frames/brk/fds then come from the shared data).
+    shared: Option<alloc::sync::Arc<ProcShared>>,
+    /// clone CLONE_PARENT_SETTID / CLONE_CHILD_SETTID target:
+    /// the new tid is written here (in the shared address space)
+    /// under SCHED_LOCK before the task becomes Ready, so the
+    /// child can never observe a stale tid.
+    settid_ptr: u64,
+    /// clone CLONE_CHILD_CLEARTID target for the new task
+    /// (0 = none). Also set by set_tid_address.
+    clear_tid: u64,
+    /// Blocked-signal mask the task starts with (clone/fork
+    /// inherit the creator's; fresh exec starts empty).
+    sigmask: u64,
 }
 
 /// Saved ring-3 register state a fork child resumes with.
@@ -3367,6 +3382,125 @@ fn stdio_fds() -> [Option<OpenFd>; MAX_FDS] {
     fds[1] = Some(OpenFd::Stdout);
     fds[2] = Some(OpenFd::Stderr);
     fds
+}
+
+// ---------------------------------------------------------------------------
+// Processes and threads (0.14.0).
+//
+// A process is the shared state every thread of a thread group
+// sees: address space (CR3 + owned frames), brk/mmap bookkeeping
+// and the fd table. Each Task (thread) holds an Arc<ProcShared>;
+// clone(CLONE_THREAD) shares it, fork copies it, execve replaces
+// its contents after killing the other threads. The leader task's
+// id is the tgid (getpid); every task id is a tid (gettid).
+//
+// Locking: ProcShared::with takes the per-process spinlock (local
+// IRQs off). Lock order: FUTEX -> SCHED -> PROC -> PIPE, and
+// PROC is never held across a context switch, a sleep, or a disk /
+// network operation (handles are cloned out, the op runs unlocked,
+// offsets are written back as deltas). mmap reserves its VA range
+// under the lock and maps pages outside it.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupState {
+    Running,
+    /// exit_group / fatal fault: every thread must terminate
+    /// with this code at its next checkpoint.
+    Exiting(i64),
+    /// execve in progress: other threads must terminate (without
+    /// setting the process exit code) before the image is swapped.
+    ExecKill,
+}
+
+struct ProcData {
+    /// Leader task id (= getpid for every thread).
+    tgid: usize,
+    cr3: u64,
+    frames: alloc::vec::Vec<u64>,
+    brk_base: u64,
+    brk_cur: u64,
+    brk_max: u64,
+    mmap_next: u64,
+    fds: [Option<OpenFd>; MAX_FDS],
+    linux_abi: bool,
+    /// Parent process tgid (0 = kernel-spawned / orphaned).
+    parent: usize,
+    /// Threads not yet terminated (leader included).
+    live_threads: usize,
+    group: GroupState,
+    /// Tid driving an execve (exempt from the ExecKill checkpoint).
+    exec_owner: usize,
+}
+
+struct ProcShared {
+    lock: SpinLock,
+    data: UnsafeCell<ProcData>,
+}
+
+// SAFETY: all access goes through the spinlock in `with`.
+unsafe impl Sync for ProcShared {}
+
+impl ProcShared {
+    fn new(data: ProcData) -> alloc::sync::Arc<ProcShared> {
+        alloc::sync::Arc::new(ProcShared {
+            lock: SpinLock::new(),
+            data: UnsafeCell::new(data),
+        })
+    }
+    fn with<R>(&self, f: impl FnOnce(&mut ProcData) -> R) -> R {
+        let flags = self.lock.lock();
+        let out = f(unsafe { &mut *self.data.get() });
+        self.lock.unlock(flags);
+        out
+    }
+}
+
+/// The current task's process, if it is a ring-3 task.
+fn current_proc() -> Option<alloc::sync::Arc<ProcShared>> {
+    let cur = current_task_id();
+    let flags = SCHED_LOCK.lock();
+    let out = unsafe {
+        match &(*ptr::addr_of!(TASKS))[cur] {
+            Some(t) => t.proc.clone(),
+            None => None,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    out
+}
+
+/// tgid of the current task (its own id for kernel tasks).
+fn current_tgid() -> usize {
+    current_task_field(|t| t.tgid).unwrap_or(0)
+}
+
+/// Group-exit checkpoint: if another thread called exit_group (or
+/// faulted, or is exec'ing), this thread terminates now. Called
+/// at syscall entry, after futex/sleep wakeups, and from the
+/// timer tick when the interrupted context was ring 3 — so a
+/// busy-looping thread dies within one tick, a blocked thread on
+/// wakeup, and a thread inside a syscall at its next syscall.
+/// A thread deep in a long kernel operation (disk/network poll
+/// loops sleep, so they hit the sleep checkpoint) is never killed
+/// while holding a kernel lock.
+fn group_exit_checkpoint() {
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return,
+    };
+    let (group, exec_owner) = proc.with(|d| (d.group, d.exec_owner));
+    match group {
+        GroupState::Running => {}
+        GroupState::Exiting(code) => {
+            thread_terminate(code, "group exit", false);
+        }
+        GroupState::ExecKill => {
+            if current_task_id() != exec_owner {
+                thread_terminate(0, "exec kill", false);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3493,25 +3627,38 @@ struct Task {
     kstack_top: u64,
     /// 0 = kernel thread (kernel CR3); otherwise the user process's
     /// own PML4 physical address, loaded into CR3 on switch.
+    /// Mirror of proc.cr3, kept per-task for the scheduler and
+    /// user-pointer translation; threads share the value.
     cr3: u64,
-    user_frames: alloc::vec::Vec<u64>,
+    /// Shared process state (address space, fds, brk/mmap) for
+    /// ring-3 tasks; None for kernel threads. Threads of one
+    /// process hold clones of the same Arc.
+    proc: Option<alloc::sync::Arc<ProcShared>>,
+    /// Thread group id: the leader task's id (= getpid).
+    tgid: usize,
+    /// CLONE_CHILD_CLEARTID / set_tid_address target: on thread
+    /// exit the kernel writes 0 here and futex-wakes it (this is
+    /// how musl releases its thread-list lock). 0 = none.
+    clear_tid: u64,
+    /// Blocked-signal mask (rt_sigprocmask storage; no delivery).
+    sigmask: u64,
+    /// Set by futex_wake; checked by finalize_prev so a wakeup
+    /// that lands before the waiter actually sleeps is not lost.
+    futex_woken: bool,
+    /// Leader exited while threads remain: the zombie is not
+    /// waitable (and the slot not reusable) until the last
+    /// thread terminates. parent holds a sentinel meanwhile.
+    exit_deferred: bool,
     /// Ring-3 entry point / initial user RSP (user tasks only).
     entry: u64,
     user_rsp: u64,
-    /// Program break state for the brk syscall (0 base = no heap).
-    brk_base: u64,
-    brk_cur: u64,
-    brk_max: u64,
-    /// Next anonymous-mmap address (bump allocator region).
-    mmap_next: u64,
     exit_code: i64,
     /// True for ring-3 tasks (kept after reap clears cr3, for `ps`).
     ring3: bool,
-    /// Open file descriptors (ring-3 tasks; cleared on reap).
-    fds: [Option<OpenFd>; MAX_FDS],
-    /// Parent task id (fork); 0 = kernel-spawned / reparented.
-    /// A Finished task with a live parent is a zombie: its slot (and
-    /// exit_code) is kept until the parent waitpid()s it.
+    /// Parent process tgid (fork); 0 = kernel-spawned / reparented.
+    /// Only the leader carries it; threads have parent 0 and are
+    /// never waitable. A Finished leader with a live parent is a
+    /// zombie: its slot (and exit_code) is kept until waitpid.
     parent: usize,
     /// True once the parent collected the exit code via waitpid.
     waited: bool,
@@ -3549,6 +3696,7 @@ pub struct TaskInfo {
     pub exit_code: i64,
     pub parent: usize,
     pub cpu: i32,
+    pub tgid: usize,
 }
 
 static mut TASKS: [Option<Task>; MAX_TASKS] = [const { None }; MAX_TASKS];
@@ -3705,16 +3853,16 @@ fn init_scheduler() {
             // enters ring 3, so RSP0 is never actually loaded for it.
             kstack_top: ptr::addr_of!(KERNEL_STACK) as u64 + 16384,
             cr3: 0,
-            user_frames: alloc::vec::Vec::new(),
+            proc: None,
+            tgid: 0,
+            clear_tid: 0,
+            sigmask: 0,
+            futex_woken: false,
+            exit_deferred: false,
             entry: 0,
             user_rsp: 0,
-            brk_base: 0,
-            brk_cur: 0,
-            brk_max: 0,
-            mmap_next: 0,
             exit_code: 0,
             ring3: false,
-            fds: empty_fds(),
             parent: 0,
             waited: false,
             fork_regs: None,
@@ -3820,52 +3968,73 @@ fn spawn_inner(
                 }
             };
             if free {
-                let (
-                    cr3,
-                    user_frames,
-                    uentry,
-                    ursp,
-                    brk_base,
-                    brk_cur,
-                    brk_max,
-                    mmap_next,
-                    parent,
-                    fds,
-                    fork_regs,
-                    fs_base,
-                    linux_abi,
-                ) = match user.take() {
-                    Some(u) => (
-                        u.cr3,
-                        u.frames,
-                        u.entry,
-                        u.rsp,
-                        u.brk_base,
-                        u.brk_cur,
-                        u.brk_max,
-                        u.mmap_next,
-                        u.parent,
-                        u.fds,
-                        u.fork_regs,
-                        u.fs_base,
-                        u.linux_abi,
-                    ),
-                    None => (
-                        0,
-                        alloc::vec::Vec::new(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        None,
-                        None,
-                        0,
-                        false,
-                    ),
-                };
+                // Build (or share) the process. A thread spawn
+                // shares the caller's ProcShared and inherits its
+                // tgid; a fresh process's leader is this task, so
+                // its tgid is the slot id being allocated.
+                let (cr3, proc, tgid, parent, uentry, ursp, fork_regs, fs_base, linux_abi, clear_tid, task_sigmask) =
+                    match user.take() {
+                        Some(mut u) => {
+                            let (proc, tgid, parent) = match &u.shared {
+                                Some(shared) => {
+                                    // Count the thread only once its
+                                    // slot is allocated (here), so a
+                                    // failed spawn needs no rollback.
+                                    let tgid = shared.with(|d| {
+                                        d.live_threads += 1;
+                                        d.tgid
+                                    });
+                                    (Some(shared.clone()), tgid, 0)
+                                }
+                                None => {
+                                    let proc = ProcShared::new(ProcData {
+                                        tgid: i,
+                                        cr3: u.cr3,
+                                        frames: core::mem::take(&mut u.frames),
+                                        brk_base: u.brk_base,
+                                        brk_cur: u.brk_cur,
+                                        brk_max: u.brk_max,
+                                        mmap_next: u.mmap_next,
+                                        fds: match &u.fds {
+                                            Some(f) => f.clone(),
+                                            None if u.cr3 != 0 => stdio_fds(),
+                                            None => empty_fds(),
+                                        },
+                                        linux_abi: u.linux_abi,
+                                        parent: u.parent,
+                                        live_threads: 1,
+                                        group: GroupState::Running,
+                                        exec_owner: 0,
+                                    });
+                                    (Some(proc), i, u.parent)
+                                }
+                            };
+                            let cr3 = proc
+                                .as_ref()
+                                .map(|p| p.with(|d| d.cr3))
+                                .unwrap_or(u.cr3);
+                            // clone settid: publish the tid into the
+                            // shared address space before the task
+                            // can run (still under SCHED_LOCK).
+                            if u.settid_ptr != 0 {
+                                write_u32_user_cr3(cr3, u.settid_ptr, i as u32);
+                            }
+                            (
+                                cr3,
+                                proc,
+                                tgid,
+                                parent,
+                                u.entry,
+                                u.rsp,
+                                u.fork_regs,
+                                u.fs_base,
+                                u.linux_abi,
+                                u.clear_tid,
+                                u.sigmask,
+                            )
+                        }
+                        None => (0, None, i, 0, 0, 0, None, 0, false, 0, 0),
+                    };
                 tasks[i] = Some(Task {
                     id: i,
                     name,
@@ -3878,20 +4047,16 @@ fn spawn_inner(
                     progress: 0,
                     kstack_top: stack_top,
                     cr3,
-                    user_frames,
+                    proc,
+                    tgid,
+                    clear_tid,
+                    sigmask: task_sigmask,
+                    futex_woken: false,
+                    exit_deferred: false,
                     entry: uentry,
                     user_rsp: ursp,
-                    brk_base,
-                    brk_cur,
-                    brk_max,
-                    mmap_next,
                     exit_code: 0,
                     ring3: cr3 != 0,
-                    fds: match fds {
-                        Some(f) => f,
-                        None if cr3 != 0 => stdio_fds(),
-                        None => empty_fds(),
-                    },
                     parent,
                     waited: false,
                     fork_regs,
@@ -3966,13 +4131,19 @@ fn finalize_prev() {
     unsafe {
         *pc.prev_task.get() = usize::MAX;
     }
-    let state = TaskState::from_u8(unsafe { *pc.prev_state.get() });
+    let mut state = TaskState::from_u8(unsafe { *pc.prev_state.get() });
     let flags = SCHED_LOCK.lock();
     unsafe {
         if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[prev] {
             // Only finalise if it is still marked Running on this
             // CPU (it must be: nothing else may pick it meanwhile).
             if t.state == TaskState::Running {
+                // A futex wakeup that landed while the waiter was
+                // still switching away must not be lost: the task
+                // goes back to Ready instead of Sleeping.
+                if state == TaskState::Sleeping && t.futex_woken {
+                    state = TaskState::Ready;
+                }
                 t.state = state;
             }
         }
@@ -4111,26 +4282,45 @@ pub fn sleep_ticks(n: u64) {
         cli();
     }
     sti();
+    // exit_group checkpoint: blocking poll loops (pipe/socket/
+    // waitpid/nanosleep) all funnel through here, so a thread
+    // blocked in one dies within a tick of a group exit instead
+    // of sleeping through it. No-op for kernel tasks.
+    group_exit_checkpoint();
 }
 
 pub fn sleep_ms(ms: u64) {
     sleep_ticks((ms + 9) / 10);
 }
 
-/// Kill a Ready/Sleeping task. Shell and idle tasks cannot be
-/// killed, and a Running task (on any CPU) cannot be killed this
-/// way. Returns true if the task was marked Finished.
+/// Kill a task. Kernel demo tasks (Ready/Sleeping) are marked
+/// Finished directly. A ring-3 task is killed as a whole process:
+/// group-exit is flagged and every thread terminates at its next
+/// checkpoint (timer tick from ring 3, syscall entry, futex/sleep
+/// wakeup), so no thread is ever yanked out from under a kernel
+/// lock. Shell and idle tasks cannot be killed.
 pub fn kill(id: usize) -> bool {
     if id == 0 || id >= MAX_TASKS {
         return false;
     }
     let flags = SCHED_LOCK.lock();
     let mut name = None;
+    let mut proc = None;
     unsafe {
         if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[id] {
-            if !t.is_idle
-                && (t.state == TaskState::Ready || t.state == TaskState::Sleeping)
-            {
+            if t.is_idle || t.state == TaskState::Finished {
+                // not killable
+            } else if t.proc.is_some() {
+                proc = t.proc.clone();
+                name = Some(t.name);
+                // Wake sleepers so they hit the checkpoint now.
+                let now = ticks();
+                for o in (*ptr::addr_of_mut!(TASKS)).iter_mut().flatten() {
+                    if o.tgid == t.tgid && o.state == TaskState::Sleeping {
+                        o.wake_tick = now;
+                    }
+                }
+            } else if t.state == TaskState::Ready || t.state == TaskState::Sleeping {
                 t.state = TaskState::Finished;
                 t.exit_code = -9; // killed
                 name = Some(t.name);
@@ -4138,13 +4328,24 @@ pub fn kill(id: usize) -> bool {
         }
     }
     SCHED_LOCK.unlock(flags);
-    match name {
-        Some(n) => {
+    match (name, proc) {
+        (Some(n), Some(p)) => {
+            p.with(|d| {
+                if d.group == GroupState::Running {
+                    d.group = GroupState::Exiting(-9);
+                }
+            });
+            futex_wake_all(p.with(|d| d.tgid));
+            kick_idle_cpus();
+            crate::klog!("[sched] kill: process of task {} ({}) flagged group-exit", id, n);
+            true
+        }
+        (Some(n), None) => {
             crate::klog!("[sched] killed task {} ({})", id, n);
             reap_finished();
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
@@ -4152,6 +4353,9 @@ pub fn kill(id: usize) -> bool {
 /// is by construction not running on any CPU (finalisation happens
 /// after the switch away), so freeing here cannot pull a stack out
 /// from under a core. The slot stays visible in `ps` until reused.
+/// A process's frames are freed only once its last thread has
+/// terminated (live_threads == 0); whichever finished thread is
+/// reaped first after that takes them, the rest see an empty list.
 pub fn reap_finished() {
     let flags = SCHED_LOCK.lock();
     // (kernel stack base, owned user frames)
@@ -4161,9 +4365,26 @@ pub fn reap_finished() {
         let tasks = &mut *ptr::addr_of_mut!(TASKS);
         for i in 0..MAX_TASKS {
             if let Some(t) = &mut tasks[i] {
-                if t.state == TaskState::Finished
-                    && (t.stack_base != 0 || !t.user_frames.is_empty())
-                {
+                if t.state != TaskState::Finished {
+                    continue;
+                }
+                // Frames are collectable only when no thread of
+                // the process can still touch the address space.
+                let frames = match &t.proc {
+                    Some(p) => p.with(|d| {
+                        if d.live_threads == 0 {
+                            // Backstop fd close (normally done by
+                            // the last thread at exit). Lock order
+                            // SCHED -> PROC -> PIPE.
+                            release_fds(&mut d.fds);
+                            core::mem::take(&mut d.frames)
+                        } else {
+                            alloc::vec::Vec::new()
+                        }
+                    }),
+                    None => alloc::vec::Vec::new(),
+                };
+                if t.stack_base != 0 || !frames.is_empty() {
                     if t.stack_base != 0 {
                         let canary_ok =
                             *(t.stack_base as *const u64) == STACK_MAGIC;
@@ -4174,14 +4395,7 @@ pub fn reap_finished() {
                             );
                         }
                     }
-                    // Close any open fds (pipe ends drop their
-                    // refcount, delivering EOF/EPIPE to peers).
-                    // Lock order SCHED -> PIPE, as everywhere.
-                    release_fds(&mut t.fds);
-                    to_free.push((
-                        t.stack_base,
-                        core::mem::take(&mut t.user_frames),
-                    ));
+                    to_free.push((t.stack_base, frames));
                     t.stack_base = 0;
                     t.rsp = 0;
                     t.cr3 = 0;
@@ -4279,6 +4493,7 @@ pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
                 exit_code: t.exit_code,
                 parent: t.parent,
                 cpu: t.cpu,
+                tgid: t.tgid,
             });
             if out[i].is_some() {
                 count += 1;
@@ -4358,10 +4573,17 @@ pub fn cpu_snapshot(out: &mut [Option<CpuInfo>; MAX_CPUS]) -> usize {
 /// with IF=0, after EOI. `advance_global` is true only on the BSP:
 /// it advances the global tick, wakes sleepers and kicks idle CPUs
 /// when work appeared. Every CPU accounts its current task and
-/// preempts on quantum expiry.
-fn sched_tick(advance_global: bool) {
+/// preempts on quantum expiry. `from_user` (interrupted ring 3)
+/// is the group-exit checkpoint for busy-looping threads: the
+/// task holds no kernel locks in ring 3, so terminating it from
+/// here (switching away from the IRQ frame, never returning) is
+/// safe.
+fn sched_tick(advance_global: bool, from_user: bool) {
     if !SCHED_STARTED.load(Ordering::Relaxed) {
         return;
+    }
+    if from_user {
+        group_exit_checkpoint();
     }
     let cpu = cpu_id();
     let pc = percpu(cpu);
@@ -4800,6 +5022,15 @@ fn translate_user_perm(va: u64, need_write: bool) -> Option<u64> {
         Some(c) if c != 0 => c,
         _ => return None,
     };
+    translate_cr3(cr3, va, need_write)
+}
+
+/// Walk an explicit address space (clone settid writes into the
+/// shared space before the child runs; clear_tid likewise).
+fn translate_cr3(cr3: u64, va: u64, need_write: bool) -> Option<u64> {
+    if va < USER_BASE || va >= USER_LIMIT {
+        return None;
+    }
     let mut table = cr3;
     for level in 0..4 {
         let shift = 39 - level * 9;
@@ -4880,6 +5111,23 @@ fn copy_to_user(user_ptr: u64, src: &[u8]) -> bool {
     true
 }
 
+/// Write a u32 into an explicit address space (clone settid /
+/// clear_tid). Best-effort: an unmapped target is ignored, like
+/// Linux ignoring a bad clear_child_tid at exit.
+fn write_u32_user_cr3(cr3: u64, user_ptr: u64, value: u32) {
+    if user_ptr % 4 != 0 {
+        return;
+    }
+    if let Some(phys) = translate_cr3(cr3, user_ptr, true) {
+        // The 4 bytes cannot straddle a page (aligned).
+        unsafe {
+            core::arch::asm!("mfence", options(nostack));
+            *(phys as *mut u32) = value;
+            core::arch::asm!("mfence", options(nostack));
+        }
+    }
+}
+
 /// Check a user range is fully mapped (and writable if asked)
 /// without copying. Used before read() touches the disk so a bad
 /// buffer fails with EFAULT and the fd offset stays put.
@@ -4933,85 +5181,415 @@ fn copy_path_from_user(user_ptr: u64) -> Result<alloc::string::String, i64> {
     }
 }
 
-/// Terminate the current user task (exit syscall or ring-3 fault).
-/// Never returns: the task is marked finished and we switch away;
-/// its stack and address space are reaped by another task.
-fn user_task_terminate(code: i64, why: &str) -> ! {
-    cli();
-    let cur = current_task_id();
-    let name = {
-        let flags = SCHED_LOCK.lock();
-        let name = unsafe {
-            let tasks = &mut *ptr::addr_of_mut!(TASKS);
-            // Orphaned children are reparented to the kernel: nobody
-            // will waitpid them, so their slots become reusable.
-            for t in tasks.iter_mut().flatten() {
-                if t.parent == cur && t.id != cur {
-                    t.parent = 0;
+// ---------------------------------------------------------------------------
+// Futex (0.14.0): real wait queues, the substrate under musl's
+// mutex/condvar/rwlock/barrier/join. Waiters are keyed by
+// (tgid, user address) — private futexes; process-shared futexes
+// across processes are not supported (documented). The value
+// check and enqueue happen atomically under FUTEX_LOCK, and wake
+// takes the same lock, so no wakeup can slip between a waiter's
+// check and its sleep. A wakeup that lands while the waiter is
+// still switching away is caught by Task::futex_woken in
+// finalize_prev. Timeouts ride the scheduler's wake_tick.
+// Lock order: FUTEX -> SCHED (and FUTEX -> PROC is never taken).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct FutexWaiter {
+    tgid: usize,
+    addr: u64,
+    task: usize,
+    bitset: u32,
+}
+
+const MAX_FUTEX_WAITERS: usize = 32;
+static mut FUTEX_WAITERS: [Option<FutexWaiter>; MAX_FUTEX_WAITERS] =
+    [const { None }; MAX_FUTEX_WAITERS];
+static FUTEX_LOCK: SpinLock = SpinLock::new();
+
+const ERR_EAGAIN: i64 = -11;
+const ERR_ETIMEDOUT: i64 = -110;
+
+/// Wake up to `n` waiters on (tgid, addr) whose bitset overlaps.
+/// Returns how many were woken. Woken tasks are marked Ready if
+/// already Sleeping; if still switching away, futex_woken makes
+/// finalize_prev put them back to Ready.
+fn futex_wake(tgid: usize, addr: u64, n: i64, bitset: u32) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut woken: [usize; MAX_FUTEX_WAITERS] = [0; MAX_FUTEX_WAITERS];
+    let mut count = 0usize;
+    {
+        let flags = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *ptr::addr_of_mut!(FUTEX_WAITERS) };
+        for slot in waiters.iter_mut() {
+            if count as i64 >= n {
+                break;
+            }
+            if let Some(w) = slot {
+                if w.tgid == tgid && w.addr == addr && w.bitset & bitset != 0 {
+                    woken[count] = w.task;
+                    count += 1;
+                    *slot = None;
                 }
             }
-            match &mut tasks[cur] {
-                Some(t) => {
-                    // State stays Running until the incoming task
-                    // finalises us as Finished after the switch;
-                    // marking Finished here would let another CPU
-                    // reap our stack while we still stand on it.
-                    t.exit_code = code;
-                    // Close fds now, not at reap: pipe peers must
-                    // see EOF/EPIPE as soon as this process exits.
-                    release_fds(&mut t.fds);
-                    t.name
+        }
+        FUTEX_LOCK.unlock(flags);
+    }
+    if count > 0 {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            let tasks = &mut *ptr::addr_of_mut!(TASKS);
+            for &id in woken[..count].iter() {
+                if let Some(t) = &mut tasks[id] {
+                    t.futex_woken = true;
+                    if t.state == TaskState::Sleeping {
+                        t.state = TaskState::Ready;
+                    }
                 }
-                None => "?",
+            }
+        }
+        SCHED_LOCK.unlock(flags);
+        kick_idle_cpus();
+    }
+    count as i64
+}
+
+/// Wake every futex waiter of a process (group exit / exec kill:
+/// they re-check the group state and terminate).
+fn futex_wake_all(tgid: usize) {
+    let mut woken: [usize; MAX_FUTEX_WAITERS] = [0; MAX_FUTEX_WAITERS];
+    let mut count = 0usize;
+    {
+        let flags = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *ptr::addr_of_mut!(FUTEX_WAITERS) };
+        for slot in waiters.iter_mut() {
+            if let Some(w) = slot {
+                if w.tgid == tgid {
+                    woken[count] = w.task;
+                    count += 1;
+                    *slot = None;
+                }
+            }
+        }
+        FUTEX_LOCK.unlock(flags);
+    }
+    if count > 0 {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            let tasks = &mut *ptr::addr_of_mut!(TASKS);
+            for &id in woken[..count].iter() {
+                if let Some(t) = &mut tasks[id] {
+                    t.futex_woken = true;
+                    if t.state == TaskState::Sleeping {
+                        t.state = TaskState::Ready;
+                    }
+                }
+            }
+        }
+        SCHED_LOCK.unlock(flags);
+        kick_idle_cpus();
+    }
+}
+
+/// FUTEX_WAIT / FUTEX_WAIT_BITSET. `deadline` is an absolute tick
+/// count (u64::MAX = wait forever).
+fn futex_wait(addr: u64, val: u32, deadline: u64, bitset: u32) -> i64 {
+    if addr % 4 != 0 || bitset == 0 {
+        return ERR_EINVAL;
+    }
+    let cur = current_task_id();
+    let tgid = current_tgid();
+    loop {
+        // Clear the wake flag and arm the timeout BEFORE
+        // enqueueing: a wake that lands after enqueue sets
+        // futex_woken, and finalize_prev honours it, so the
+        // wakeup cannot be lost in the switch-away window.
+        {
+            let flags = SCHED_LOCK.lock();
+            unsafe {
+                if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                    t.wake_tick = deadline;
+                    t.futex_woken = false;
+                }
+            }
+            SCHED_LOCK.unlock(flags);
+        }
+        // Check + enqueue atomically under FUTEX_LOCK. Reading the
+        // user word takes SCHED_LOCK briefly (current_task_field
+        // in translate), keeping the FUTEX -> SCHED order.
+        let enqueued = {
+            let flags = FUTEX_LOCK.lock();
+            let mut raw = [0u8; 4];
+            if !copy_from_user(&mut raw, addr, 4) {
+                FUTEX_LOCK.unlock(flags);
+                return ERR_EFAULT;
+            }
+            if u32::from_le_bytes(raw) != val {
+                FUTEX_LOCK.unlock(flags);
+                return ERR_EAGAIN;
+            }
+            let waiters = unsafe { &mut *ptr::addr_of_mut!(FUTEX_WAITERS) };
+            let mut ok = false;
+            for slot in waiters.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(FutexWaiter {
+                        tgid,
+                        addr,
+                        task: cur,
+                        bitset,
+                    });
+                    ok = true;
+                    break;
+                }
+            }
+            FUTEX_LOCK.unlock(flags);
+            ok
+        };
+        if !enqueued {
+            return ERR_ENOMEM; // waiter table full
+        }
+        // Sleep until woken or the deadline passes. wake_tick is
+        // the timeout; futex_wake flips us back to Ready directly.
+        cli();
+        schedule_to(TaskState::Sleeping);
+        sti();
+        // Group exit wins over any futex outcome.
+        group_exit_checkpoint();
+        // Still enqueued => we timed out (or a spurious scheduler
+        // wakeup); dequeued => a real wake.
+        let still_queued = {
+            let flags = FUTEX_LOCK.lock();
+            let waiters = unsafe { &mut *ptr::addr_of_mut!(FUTEX_WAITERS) };
+            let mut found = false;
+            for slot in waiters.iter_mut() {
+                if let Some(w) = slot {
+                    if w.task == cur && w.tgid == tgid && w.addr == addr {
+                        *slot = None;
+                        found = true;
+                    }
+                }
+            }
+            FUTEX_LOCK.unlock(flags);
+            found
+        };
+        if !still_queued {
+            return 0; // woken
+        }
+        if ticks() >= deadline {
+            return ERR_ETIMEDOUT;
+        }
+        // Spurious early wakeup: loop and re-wait (value re-checked).
+    }
+}
+
+/// FUTEX_REQUEUE / FUTEX_CMP_REQUEUE: wake up to `wake_n` waiters
+/// on `addr`, move up to `move_n` more to `addr2` (musl condvar
+/// unlock path). Returns total woken + moved, like Linux.
+fn futex_requeue(addr: u64, wake_n: i64, move_n: i64, addr2: u64) -> i64 {
+    let tgid = current_tgid();
+    let mut woken: [usize; MAX_FUTEX_WAITERS] = [0; MAX_FUTEX_WAITERS];
+    let mut woken_count = 0usize;
+    let mut moved = 0i64;
+    {
+        let flags = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *ptr::addr_of_mut!(FUTEX_WAITERS) };
+        for slot in waiters.iter_mut() {
+            let is_match = matches!(slot, Some(w) if w.tgid == tgid && w.addr == addr);
+            if !is_match {
+                continue;
+            }
+            if (woken_count as i64) < wake_n {
+                woken[woken_count] = slot.unwrap().task;
+                woken_count += 1;
+                *slot = None;
+            } else if moved < move_n {
+                if let Some(w) = slot {
+                    w.addr = addr2;
+                }
+                moved += 1;
+            } else {
+                break;
+            }
+        }
+        FUTEX_LOCK.unlock(flags);
+    }
+    if woken_count > 0 {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            let tasks = &mut *ptr::addr_of_mut!(TASKS);
+            for &id in woken[..woken_count].iter() {
+                if let Some(t) = &mut tasks[id] {
+                    t.futex_woken = true;
+                    if t.state == TaskState::Sleeping {
+                        t.state = TaskState::Ready;
+                    }
+                }
+            }
+        }
+        SCHED_LOCK.unlock(flags);
+        kick_idle_cpus();
+    }
+    woken_count as i64 + moved
+}
+
+/// Terminate the current thread. `group` (exit_group / fatal
+/// fault) flags the whole process Exiting so every other thread
+/// terminates at its next checkpoint; a plain exit ends only this
+/// thread, and the process lives until its last thread ends.
+/// Never returns.
+fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
+    cli();
+    let cur = current_task_id();
+    let (name, proc, tgid, clear_tid, cr3) = {
+        let flags = SCHED_LOCK.lock();
+        let out = unsafe {
+            match &(*ptr::addr_of!(TASKS))[cur] {
+                Some(t) => (t.name, t.proc.clone(), t.tgid, t.clear_tid, t.cr3),
+                None => ("?", None, cur, 0, 0),
             }
         };
         SCHED_LOCK.unlock(flags);
-        name
+        out
     };
-    crate::klog!("[user] task {} ({}) {} code={}", cur, name, why, code);
+    let mut last = true;
+    let mut final_code = code;
+    if let Some(p) = &proc {
+        // clear_child_tid: zero the word and wake its futex before
+        // anything is freed. For musl this releases the thread
+        // list lock the exiting thread still holds.
+        if clear_tid != 0 && cr3 != 0 {
+            write_u32_user_cr3(cr3, clear_tid, 0);
+            futex_wake(tgid, clear_tid, 1, u32::MAX);
+        }
+        let (live, group_state, parent) = p.with(|d| {
+            if group && d.group == GroupState::Running {
+                d.group = GroupState::Exiting(code);
+            }
+            d.live_threads = d.live_threads.saturating_sub(1);
+            (d.live_threads, d.group, d.parent)
+        });
+        last = live == 0;
+        if let GroupState::Exiting(c) = group_state {
+            final_code = c;
+        }
+        if group {
+            // Wake blocked threads so they hit the checkpoint.
+            futex_wake_all(tgid);
+            let flags = SCHED_LOCK.lock();
+            unsafe {
+                let now = ticks();
+                for o in (*ptr::addr_of_mut!(TASKS)).iter_mut().flatten() {
+                    if o.tgid == tgid && o.state == TaskState::Sleeping {
+                        o.wake_tick = now;
+                    }
+                }
+            }
+            SCHED_LOCK.unlock(flags);
+            kick_idle_cpus();
+        }
+        if last {
+            // Process is dead: close fds now (pipe peers see EOF
+            // promptly); frames are freed by reap_finished.
+            p.with(|d| release_fds(&mut d.fds));
+            // Orphaned children are reparented to the kernel.
+            let flags = SCHED_LOCK.lock();
+            unsafe {
+                let tasks = &mut *ptr::addr_of_mut!(TASKS);
+                for t in tasks.iter_mut().flatten() {
+                    if t.parent == tgid && t.id != tgid {
+                        t.parent = 0;
+                    }
+                    if let Some(cp) = &t.proc {
+                        if cp.with(|d| d.parent) == tgid && t.id == t.tgid {
+                            cp.with(|d| d.parent = 0);
+                            if t.exit_deferred {
+                                // Its zombie becomes kernel-owned
+                                // when its last thread ends.
+                            } else if t.state == TaskState::Finished {
+                                t.parent = 0;
+                            }
+                        }
+                    }
+                }
+                // Publish the zombie on the leader slot (which may
+                // not be us if the leader exited earlier).
+                if tgid != cur {
+                    if let Some(leader) = &mut tasks[tgid] {
+                        if leader.tgid == tgid {
+                            leader.exit_code = final_code;
+                            leader.exit_deferred = false;
+                            leader.parent = parent;
+                        }
+                    }
+                }
+            }
+            SCHED_LOCK.unlock(flags);
+        }
+    }
+    {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                // State stays Running until the incoming task
+                // finalises us as Finished after the switch.
+                t.exit_code = if last { final_code } else { code };
+                if !last && cur == tgid {
+                    // Leader gone, threads remain: keep the slot
+                    // (tgid must not be reused) and defer the
+                    // zombie until the last thread ends.
+                    t.exit_deferred = true;
+                    t.parent = usize::MAX;
+                }
+            }
+        }
+        SCHED_LOCK.unlock(flags);
+    }
+    crate::klog!(
+        "[user] task {} ({}) {} code={}{}",
+        cur,
+        name,
+        why,
+        code,
+        if last { " (last thread)" } else { "" }
+    );
     schedule_to(TaskState::Finished);
     loop {
         hlt();
     }
 }
 
+/// Backwards-compatible name for single-threaded callers.
+fn user_task_terminate(code: i64, why: &str) -> ! {
+    thread_terminate(code, why, false)
+}
+
 
 // ---------------------------------------------------------------------------
-// File syscalls. The current task's fd table is only ever touched
-// by that task (it runs on one CPU at a time; kill/reap clear it
-// from outside only once the task is finished), so handles are
-// cloned out under SCHED_LOCK, the disk op runs under the storage
-// lock, and offset/handle are written back.
+// File syscalls. The fd table lives in the shared process state
+// (CLONE_FILES): every access takes the per-process lock, handles
+// are cloned out, the disk op runs unlocked (storage has its own
+// lock), and file offsets are written back as deltas so concurrent
+// readers/writers on one fd share the offset like Linux. New fds
+// are reserved atomically (placeholder) so two threads opening at
+// once cannot claim the same slot.
 // ---------------------------------------------------------------------------
 
 fn current_fd(fd: u64) -> Option<OpenFd> {
     if fd as usize >= MAX_FDS {
         return None;
     }
-    let flags = SCHED_LOCK.lock();
-    let cur = current_task_id();
-    let out = unsafe {
-        match &(*ptr::addr_of!(TASKS))[cur] {
-            Some(t) => t.fds[fd as usize].clone(),
-            None => None,
-        }
-    };
-    SCHED_LOCK.unlock(flags);
-    out
+    current_proc()?.with(|d| d.fds[fd as usize].clone())
 }
 
 fn store_fd(fd: u64, value: Option<OpenFd>) {
     if fd as usize >= MAX_FDS {
         return;
     }
-    let flags = SCHED_LOCK.lock();
-    let cur = current_task_id();
-    unsafe {
-        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            t.fds[fd as usize] = value;
-        }
+    if let Some(p) = current_proc() {
+        p.with(|d| d.fds[fd as usize] = value);
     }
-    SCHED_LOCK.unlock(flags);
 }
 
 /// Remove and return the fd slot's contents (close/dup2). The caller
@@ -5020,20 +5598,51 @@ fn take_fd(fd: u64) -> Option<OpenFd> {
     if fd as usize >= MAX_FDS {
         return None;
     }
-    let flags = SCHED_LOCK.lock();
-    let cur = current_task_id();
-    let out = unsafe {
-        match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            Some(t) => t.fds[fd as usize].take(),
-            None => None,
-        }
-    };
-    SCHED_LOCK.unlock(flags);
-    out
+    current_proc()?.with(|d| d.fds[fd as usize].take())
 }
 
-fn free_fd_slot() -> Option<u64> {
-    (0..MAX_FDS as u64).find(|&fd| current_fd(fd).is_none())
+/// Atomically claim the lowest free fd slot with a placeholder.
+/// The caller must replace it with the real fd or clear it
+/// (store_fd(fd, None)) on failure.
+fn reserve_fd() -> Option<u64> {
+    current_proc()?.with(|d| {
+        for (i, slot) in d.fds.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(OpenFd::DevNull); // placeholder
+                return Some(i as u64);
+            }
+        }
+        None
+    })
+}
+
+/// Advance a file/virtual fd's shared offset by `delta` after a
+/// completed transfer (no-op if the fd was closed/replaced
+/// meanwhile). Returns the new offset.
+fn fd_advance_offset(fd: u64, delta: u64) -> u64 {
+    match current_proc() {
+        Some(p) => p.with(|d| match &mut d.fds[fd as usize] {
+            Some(OpenFd::File { offset, .. }) | Some(OpenFd::Virtual { offset, .. }) => {
+                *offset += delta;
+                *offset
+            }
+            _ => 0,
+        }),
+        None => 0,
+    }
+}
+
+/// Set a file/virtual fd's shared offset absolutely (lseek,
+/// O_APPEND write landing).
+fn fd_set_offset(fd: u64, value: u64) {
+    if let Some(p) = current_proc() {
+        p.with(|d| match &mut d.fds[fd as usize] {
+            Some(OpenFd::File { offset, .. }) | Some(OpenFd::Virtual { offset, .. }) => {
+                *offset = value;
+            }
+            _ => {}
+        });
+    }
 }
 
 fn sys_open(path_ptr: u64, flags: u64) -> i64 {
@@ -5053,15 +5662,9 @@ fn sys_open(path_ptr: u64, flags: u64) -> i64 {
         trunc: flags & 512 != 0,    // O_TRUNC
         append: flags & 1024 != 0,  // O_APPEND
     };
-    // Check for a free fd before creating/truncating anything.
-    let mut free_fd = None;
-    for fd in 0..MAX_FDS as u64 {
-        if current_fd(fd).is_none() {
-            free_fd = Some(fd);
-            break;
-        }
-    }
-    let fd = match free_fd {
+    // Reserve an fd before creating/truncating anything (atomic
+    // across threads sharing the table).
+    let fd = match reserve_fd() {
         Some(f) => f,
         None => return ERR_EMFILE,
     };
@@ -5071,11 +5674,21 @@ fn sys_open(path_ptr: u64, flags: u64) -> i64 {
             store_fd(fd, Some(OpenFd::File { handle, offset: 0 }));
             fd as i64
         }
-        Err(e) => e.errno(),
+        Err(e) => {
+            store_fd(fd, None);
+            e.errno()
+        }
     }
 }
 
 fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    sys_read_off(fd, buf_ptr, len, None)
+}
+
+/// `at` = explicit offset (pread): the shared fd offset is
+/// neither read nor moved, so concurrent threads cannot disturb
+/// each other the way lseek+read+restore would.
+fn sys_read_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
     if len > 64 * 1024 {
         return ERR_EINVAL;
     }
@@ -5185,18 +5798,14 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 return ERR_EFAULT;
             }
             let content = virtual_file_content(kind);
-            let start = (offset as usize).min(content.len());
+            let start = (at.unwrap_or(offset) as usize).min(content.len());
             let n = len.min(content.len() - start);
             if !copy_to_user(buf_ptr, &content[start..start + n]) {
                 return ERR_EFAULT;
             }
-            store_fd(
-                fd,
-                Some(OpenFd::Virtual {
-                    kind,
-                    offset: offset + n as u64,
-                }),
-            );
+            if at.is_none() {
+                fd_advance_offset(fd, n as u64);
+            }
             n as i64
         }
         Some(OpenFd::File { mut handle, offset }) => {
@@ -5210,18 +5819,14 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 return ERR_EFAULT;
             }
             let mut buf = alloc::vec![0u8; len];
-            match crate::storage::fs_read(&mut handle, offset, &mut buf) {
+            match crate::storage::fs_read(&mut handle, at.unwrap_or(offset), &mut buf) {
                 Ok(n) => {
                     if !copy_to_user(buf_ptr, &buf[..n]) {
                         return ERR_EFAULT;
                     }
-                    store_fd(
-                        fd,
-                        Some(OpenFd::File {
-                            handle,
-                            offset: offset + n as u64,
-                        }),
-                    );
+                    if at.is_none() {
+                        fd_advance_offset(fd, n as u64);
+                    }
                     n as i64
                 }
                 Err(e) => e.errno(),
@@ -5231,6 +5836,12 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> i64 {
 }
 
 fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
+    sys_write_off(fd, buf_ptr, len, None)
+}
+
+/// `at` = explicit offset (pwrite); shared offset untouched.
+/// O_APPEND still wins over `at`, like Linux.
+fn sys_write_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
     if len > 64 * 1024 {
         return ERR_EINVAL;
     }
@@ -5332,20 +5943,35 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> i64 {
             if !copy_from_user(&mut buf, buf_ptr, len) {
                 return ERR_EFAULT;
             }
-            let at = if handle.append {
+            let pos = if handle.append {
+                // Another thread may have grown the file since
+                // this handle was cloned out; refresh first.
+                let _ = crate::storage::fs_refresh(&mut handle);
                 handle.size as u64
             } else {
-                offset
+                at.unwrap_or(offset)
             };
-            match crate::storage::fs_write(&mut handle, at, &buf) {
+            match crate::storage::fs_write(&mut handle, pos, &buf) {
                 Ok(n) => {
-                    store_fd(
-                        fd,
-                        Some(OpenFd::File {
-                            handle,
-                            offset: at + n as u64,
-                        }),
-                    );
+                    // Write back the refreshed size so fstat and
+                    // later appends see it; move the shared offset
+                    // by delta (absolute for append landing).
+                    if let Some(p) = current_proc() {
+                        p.with(|d| {
+                            if let Some(OpenFd::File {
+                                handle: stored,
+                                offset: stored_off,
+                            }) = &mut d.fds[fd as usize]
+                            {
+                                stored.size = handle.size;
+                                if handle.append {
+                                    *stored_off = pos + n as u64;
+                                } else if at.is_none() {
+                                    *stored_off += n as u64;
+                                }
+                            }
+                        });
+                    }
                     n as i64
                 }
                 Err(e) => e.errno(),
@@ -5368,25 +5994,22 @@ fn sys_pipe(fds_ptr: u64) -> i64 {
     if !validate_user_range(fds_ptr, 8, true) {
         return ERR_EFAULT;
     }
-    let rfd = match free_fd_slot() {
+    let rfd = match reserve_fd() {
         Some(f) => f,
         None => return ERR_EMFILE,
     };
-    // Reserve the read end first so the write end search skips it.
-    store_fd(rfd, Some(OpenFd::Stdin));
-    let wfd = free_fd_slot();
-    let wfd = match wfd {
+    let wfd = match reserve_fd() {
         Some(f) => f,
         None => {
             store_fd(rfd, None);
             return ERR_EMFILE;
         }
     };
-    let id = pipe_alloc();
-    let id = match id {
+    let id = match pipe_alloc() {
         Some(i) => i,
         None => {
             store_fd(rfd, None);
+            store_fd(wfd, None);
             return ERR_ENFILE;
         }
     };
@@ -5415,7 +6038,7 @@ fn sys_dup(old: u64) -> i64 {
         Some(f) => f,
         None => return ERR_EBADF,
     };
-    let new = match free_fd_slot() {
+    let new = match reserve_fd() {
         Some(n) => n,
         None => return ERR_EMFILE,
     };
@@ -5446,14 +6069,17 @@ fn sys_dup2(old: u64, new: u64) -> i64 {
 fn sys_lseek(fd: u64, off: i64, whence: u64) -> i64 {
     match current_fd(fd) {
         None => ERR_EBADF,
-        Some(OpenFd::File { handle, offset }) => {
+        Some(OpenFd::File { mut handle, offset }) => {
             if handle.is_dir && whence != 0 {
                 // Directory offset is a getdents index; only rewind.
                 if off == 0 && whence == 0 {
-                    store_fd(fd, Some(OpenFd::File { handle, offset: 0 }));
+                    fd_set_offset(fd, 0);
                     return 0;
                 }
                 return ERR_EINVAL;
+            }
+            if whence == 2 {
+                let _ = crate::storage::fs_refresh(&mut handle);
             }
             let base: i64 = match whence {
                 0 => 0,
@@ -5465,13 +6091,7 @@ fn sys_lseek(fd: u64, off: i64, whence: u64) -> i64 {
             if new < 0 || new > 64 * 1024 * 1024 {
                 return ERR_EINVAL;
             }
-            store_fd(
-                fd,
-                Some(OpenFd::File {
-                    handle,
-                    offset: new as u64,
-                }),
-            );
+            fd_set_offset(fd, new as u64);
             new
         }
         Some(_) => ERR_ESPIPE,
@@ -5523,13 +6143,7 @@ fn sys_getdents(fd: u64, buf_ptr: u64, len: u64) -> i64 {
             if !copy_to_user(buf_ptr, &buf) {
                 return ERR_EFAULT;
             }
-            store_fd(
-                fd,
-                Some(OpenFd::File {
-                    handle,
-                    offset: (start + count) as u64,
-                }),
-            );
+            fd_advance_offset(fd, count as u64);
             (count * REC) as i64
         }
         Some(_) => -20, // ENOTDIR
@@ -5604,56 +6218,68 @@ fn copy_user_subtree(
 
 fn sys_fork(frame: &SyscallFrame) -> i64 {
     let cur = current_task_id();
-    let (name, parent_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, fs_base, linux_abi) = {
+    let (name, proc, fs_base, linux_abi, sigmask) = {
         let flags = SCHED_LOCK.lock();
         let snap = unsafe {
             match &(*ptr::addr_of!(TASKS))[cur] {
                 Some(t) if t.cr3 != 0 => Some((
                     t.name,
-                    t.cr3,
-                    t.brk_base,
-                    t.brk_cur,
-                    t.brk_max,
-                    t.mmap_next,
-                    t.fds.clone(),
+                    t.proc.clone(),
                     t.fs_base,
                     t.linux_abi,
+                    t.sigmask,
                 )),
                 _ => None,
             }
         };
         SCHED_LOCK.unlock(flags);
         match snap {
-            Some(s) => s,
-            None => return ERR_EINVAL,
+            Some((n, Some(p), f, l, s)) => (n, p, f, l, s),
+            _ => return ERR_EINVAL,
         }
     };
-    // Copy the address space (parent keeps running afterwards; the
-    // child sees a snapshot of this instant).
+    // Copy the address space under the process lock, so a sibling
+    // thread cannot mmap/munmap pages out from under the walk.
+    // Only the calling thread exists in the child (Linux fork);
+    // sibling threads' concurrent writes to memory are not
+    // synchronised, exactly as on Linux.
     let mut frames = alloc::vec::Vec::new();
     let mut pages = 0usize;
-    let copied = (|| -> Option<u64> {
-        let pml4 = new_user_pml4(&mut frames)?;
-        let pdpt_entry = unsafe { *(parent_cr3 as *const u64).add(1) };
-        if pdpt_entry & PTE_P != 0
-            && !copy_user_subtree(
-                pdpt_entry & PTE_ADDR,
-                1,
-                USER_BASE,
-                pml4,
-                &mut frames,
-                &mut pages,
+    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds) = {
+        let copied = proc.with(|d| {
+            let parent_cr3 = d.cr3;
+            let result = (|| -> Option<u64> {
+                let pml4 = new_user_pml4(&mut frames)?;
+                let pdpt_entry = unsafe { *(parent_cr3 as *const u64).add(1) };
+                if pdpt_entry & PTE_P != 0
+                    && !copy_user_subtree(
+                        pdpt_entry & PTE_ADDR,
+                        1,
+                        USER_BASE,
+                        pml4,
+                        &mut frames,
+                        &mut pages,
+                    )
+                {
+                    return None;
+                }
+                Some(pml4)
+            })();
+            (
+                result,
+                d.brk_base,
+                d.brk_cur,
+                d.brk_max,
+                d.mmap_next,
+                d.fds.clone(),
             )
-        {
-            return None;
-        }
-        Some(pml4)
-    })();
-    let child_cr3 = match copied {
-        Some(c) => c,
-        None => {
-            free_user_frames(&frames);
-            return ERR_ENOMEM;
+        });
+        match copied.0 {
+            Some(c) => (c, copied.1, copied.2, copied.3, copied.4, copied.5),
+            None => {
+                free_user_frames(&frames);
+                return ERR_ENOMEM;
+            }
         }
     };
     // The child inherits the fd table: pipe ends gain a reference.
@@ -5697,11 +6323,17 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
         brk_cur,
         brk_max,
         mmap_next,
-        parent: cur,
+        // The child's parent is this process (tgid), whichever
+        // thread called fork.
+        parent: current_tgid(),
         fds: Some(core::mem::take(&mut fds)),
         fork_regs: Some(regs),
         fs_base,
         linux_abi,
+        shared: None,
+        settid_ptr: 0,
+        clear_tid: 0,
+        sigmask,
     };
     match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
         Some(id) => {
@@ -5717,6 +6349,128 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
             }
             ERR_ENOMEM
         }
+    }
+}
+
+/// clone() with CLONE_THREAD: create a thread sharing this
+/// process (address space, fd table, brk/mmap state). The child
+/// resumes at the syscall return address with rax=0 on the stack
+/// musl prepared (arg already pushed), FS base from CLONE_SETTLS,
+/// exactly the contract musl's __clone asm expects. Returns the
+/// new tid in the parent.
+fn sys_clone_thread(
+    frame: &SyscallFrame,
+    flags: u64,
+    stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
+) -> i64 {
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    // Linux requires VM|FILES|SIGHAND with CLONE_THREAD; FS and
+    // SYSVSEM/DETACHED are accepted (no cwd/semaphores to share).
+    if flags & (CLONE_VM | CLONE_FILES | CLONE_SIGHAND)
+        != (CLONE_VM | CLONE_FILES | CLONE_SIGHAND)
+    {
+        return ERR_EINVAL;
+    }
+    let _ = CLONE_FS;
+    if stack == 0 || !validate_user_range(stack, 8, true) {
+        return ERR_EINVAL;
+    }
+    let cur = current_task_id();
+    let (name, proc, fs_base, linux_abi, sigmask) = {
+        let irq = SCHED_LOCK.lock();
+        let snap = unsafe {
+            match &(*ptr::addr_of!(TASKS))[cur] {
+                Some(t) if t.cr3 != 0 => Some((
+                    t.name,
+                    t.proc.clone(),
+                    t.fs_base,
+                    t.linux_abi,
+                    t.sigmask,
+                )),
+                _ => None,
+            }
+        };
+        SCHED_LOCK.unlock(irq);
+        match snap {
+            Some((n, Some(p), f, l, s)) => (n, p, f, l, s),
+            _ => return ERR_EINVAL,
+        }
+    };
+    // A process already exiting/exec'ing takes no new threads.
+    if proc.with(|d| d.group) != GroupState::Running {
+        return ERR_EINVAL;
+    }
+    let regs = UserRegs {
+        rax: 0, // clone returns 0 in the child
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+        rbp: frame.rbp,
+        r8: frame.r8,
+        r9: frame.r9,
+        r10: frame.r10,
+        r11: frame.r11,
+        r12: frame.r12,
+        r13: frame.r13,
+        r14: frame.r14,
+        r15: frame.r15,
+        rsp: stack,
+        rflags: (frame.r11 | 0x202) & !0x100,
+    };
+    let settid_ptr = if flags & CLONE_PARENT_SETTID != 0 {
+        parent_tid
+    } else if flags & CLONE_CHILD_SETTID != 0 {
+        child_tid
+    } else {
+        0
+    };
+    let space = UserSpace {
+        cr3: 0, // from shared process
+        frames: alloc::vec::Vec::new(),
+        entry: frame.rcx,
+        rsp: stack,
+        brk_base: 0,
+        brk_cur: 0,
+        brk_max: 0,
+        mmap_next: 0,
+        parent: 0,
+        fds: None,
+        fork_regs: Some(regs),
+        fs_base: if flags & CLONE_SETTLS != 0 { tls } else { fs_base },
+        linux_abi,
+        shared: Some(proc),
+        settid_ptr,
+        clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+            child_tid
+        } else {
+            0
+        },
+        sigmask,
+    };
+    match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
+        Some(id) => {
+            crate::klog!(
+                "[thread] clone: task {} -> thread {} (tgid {}, stack {:#x})",
+                cur,
+                id,
+                current_tgid(),
+                stack
+            );
+            id as i64
+        }
+        None => -11, // EAGAIN: task table full (musl maps to EAGAIN)
     }
 }
 
@@ -5772,7 +6526,7 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         (None, None) => return ERR_ENOENT,
     };
     let argv_refs: alloc::vec::Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-    let space = match build_elf_space(bytes, &argv_refs) {
+    let mut space = match build_elf_space(bytes, &argv_refs) {
         Ok(s) => s,
         Err(why) => {
             crate::klog!("[proc] exec {} failed: {}", path, why);
@@ -5783,10 +6537,40 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
             };
         }
     };
-    // Commit: swap the address space under cli, load the new CR3,
-    // then free the old image. Kernel mappings are cloned into both
-    // PML4s, so kernel code/stack stay reachable throughout.
+    // Commit point passed (image built): like Linux, execve
+    // terminates every other thread of the process first. They
+    // die at their checkpoints (tick from ring 3, syscall entry,
+    // futex/sleep wakeup); we wait until we are the last thread
+    // before freeing the old address space under them.
     let cur = current_task_id();
+    if let Some(proc) = current_proc() {
+        let live = proc.with(|d| {
+            if d.live_threads > 1 && d.group == GroupState::Running {
+                d.group = GroupState::ExecKill;
+                d.exec_owner = cur;
+            }
+            d.live_threads
+        });
+        if live > 1 {
+            crate::klog!(
+                "[proc] exec: terminating {} sibling thread(s) first",
+                live - 1
+            );
+            futex_wake_all(current_tgid());
+            kick_idle_cpus();
+            while proc.with(|d| d.live_threads) > 1 {
+                sleep_ms(10);
+            }
+            proc.with(|d| {
+                d.group = GroupState::Running;
+                d.exec_owner = 0;
+            });
+        }
+    }
+    // Swap the address space, load the new CR3, then free the old
+    // image. Kernel mappings are cloned into both PML4s, so
+    // kernel code/stack stay reachable throughout. The fd table
+    // (in the shared process) survives, as do tgid and parent.
     let short: alloc::string::String = base
         .chars()
         .take(10)
@@ -5798,17 +6582,29 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         let out = unsafe {
             match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                 Some(t) => {
-                    let old = core::mem::replace(&mut t.user_frames, space.frames);
+                    let old = match &t.proc {
+                        Some(p) => p.with(|d| {
+                            let old = core::mem::replace(
+                                &mut d.frames,
+                                core::mem::take(&mut space.frames),
+                            );
+                            d.cr3 = space.cr3;
+                            d.brk_base = space.brk_base;
+                            d.brk_cur = space.brk_cur;
+                            d.brk_max = space.brk_max;
+                            d.mmap_next = space.mmap_next;
+                            d.linux_abi = space.linux_abi;
+                            old
+                        }),
+                        None => alloc::vec::Vec::new(),
+                    };
                     t.cr3 = space.cr3;
                     t.entry = space.entry;
                     t.user_rsp = space.rsp;
-                    t.brk_base = space.brk_base;
-                    t.brk_cur = space.brk_cur;
-                    t.brk_max = space.brk_max;
-                    t.mmap_next = space.mmap_next;
                     t.name = name;
                     t.fork_regs = None;
                     t.fs_base = 0;
+                    t.clear_tid = 0;
                     t.linux_abi = space.linux_abi;
                     (space.entry, space.rsp, old)
                 }
@@ -5839,6 +6635,48 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
     }
 }
 
+/// One wait scan: Ok(Some((pid, code))) reaped a zombie,
+/// Ok(None) children exist but none finished, Err(ECHILD) no
+/// (matching) children. A child whose leader exited but whose
+/// threads still run counts as existing, not reapable.
+fn wait_scan(pid_arg: i64) -> Result<Option<(usize, i64)>, i64> {
+    let cur_tgid = current_tgid();
+    let mut found_child = false;
+    let mut reaped: Option<(usize, i64)> = None;
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        let tasks = &mut *ptr::addr_of_mut!(TASKS);
+        for t in tasks.iter_mut().flatten() {
+            if t.id != t.tgid || t.waited {
+                continue; // only leaders are waitable
+            }
+            let is_child = t.parent == cur_tgid
+                || t.proc
+                    .as_ref()
+                    .map(|p| p.with(|d| d.parent) == cur_tgid)
+                    .unwrap_or(false);
+            if !is_child || t.tgid == cur_tgid {
+                continue;
+            }
+            if pid_arg > 0 && t.id as i64 != pid_arg {
+                continue;
+            }
+            found_child = true;
+            if t.state == TaskState::Finished && !t.exit_deferred {
+                t.waited = true;
+                reaped = Some((t.id, t.exit_code));
+                break;
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    if reaped.is_some() || found_child {
+        Ok(reaped)
+    } else {
+        Err(ERR_ECHILD)
+    }
+}
+
 /// waitpid(pid, status*): block until a child exits, collect its
 /// exit code exactly once. pid -1 waits for any child.
 fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
@@ -5847,28 +6685,10 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
     }
     let cur = current_task_id();
     loop {
-        let mut found_child = false;
-        let mut reaped: Option<(usize, i64)> = None;
-        let flags = SCHED_LOCK.lock();
-        unsafe {
-            let tasks = &mut *ptr::addr_of_mut!(TASKS);
-            for t in tasks.iter_mut().flatten() {
-                // An already-waited zombie is no longer our child.
-                if t.parent != cur || t.id == cur || t.waited {
-                    continue;
-                }
-                if pid_arg > 0 && t.id as i64 != pid_arg {
-                    continue;
-                }
-                found_child = true;
-                if t.state == TaskState::Finished {
-                    t.waited = true;
-                    reaped = Some((t.id, t.exit_code));
-                    break;
-                }
-            }
-        }
-        SCHED_LOCK.unlock(flags);
+        let (found_child, reaped) = match wait_scan(pid_arg) {
+            Ok(r) => (true, r),
+            Err(_) => (false, None),
+        };
         if let Some((id, code)) = reaped {
             if status_ptr != 0 {
                 let buf = (code as i32).to_le_bytes();
@@ -6036,7 +6856,7 @@ fn linux_open(path_ptr: u64, flags: u64) -> i64 {
             _ => None,
         };
         if let Some(dev) = dev {
-            return match free_fd_slot() {
+            return match reserve_fd() {
                 Some(fd) => {
                     store_fd(fd, Some(dev));
                     fd as i64
@@ -6133,13 +6953,7 @@ fn linux_getdents64(fd: u64, buf_ptr: u64, len: u64) -> i64 {
             if !copy_to_user(buf_ptr, &buf[..used]) {
                 return ERR_EFAULT;
             }
-            store_fd(
-                fd,
-                Some(OpenFd::File {
-                    handle,
-                    offset: (start + count) as u64,
-                }),
-            );
+            fd_advance_offset(fd, count as u64);
             used as i64
         }
         Some(_) => -20, // ENOTDIR
@@ -6289,7 +7103,7 @@ fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
         (2, 0) | (2, 17) => crate::net::SockKind::Dgram,  // SOCK_DGRAM/UDP
         _ => return -93,                                    // EPROTONOSUPPORT
     };
-    let fd = match free_fd_slot() {
+    let fd = match reserve_fd() {
         Some(f) => f,
         None => return ERR_EMFILE,
     };
@@ -6299,7 +7113,10 @@ fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
             crate::klog!("[net] socket -> fd {} (id {})", fd, id);
             fd as i64
         }
-        Err(e) => -e,
+        Err(e) => {
+            store_fd(fd, None);
+            -e
+        }
     }
 }
 
@@ -6345,7 +7162,7 @@ fn sock_accept(fd: u64, addr_ptr: u64, len_ptr: u64) -> i64 {
         Ok(i) => i,
         Err(e) => return e,
     };
-    let new_fd = match free_fd_slot() {
+    let new_fd = match reserve_fd() {
         Some(f) => f,
         None => return ERR_EMFILE,
     };
@@ -6368,11 +7185,15 @@ fn sock_accept(fd: u64, addr_ptr: u64, len_ptr: u64) -> i64 {
             }
             Err(e) if e == crate::net::EAGAIN => {
                 if crate::net::sock_nonblock(id) || ticks() >= deadline {
+                    store_fd(new_fd, None);
                     return -crate::net::EAGAIN;
                 }
                 sleep_ms(10);
             }
-            Err(e) => return -e,
+            Err(e) => {
+                store_fd(new_fd, None);
+                return -e;
+            }
         }
     }
 }
@@ -6723,7 +7544,10 @@ fn fd_readiness(fd: u64) -> Option<(bool, bool, bool, bool)> {
 }
 
 fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
-    let (a, b, c, d, e, _g) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+    let (a, b, c, d, e, g) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+    // A sibling thread's exit_group/exec kills us here if we were
+    // in the kernel when it fired (ring-3 threads die on the tick).
+    group_exit_checkpoint();
     match f.rax {
         0 => linux_read(a, b, c),                    // read
         1 => linux_write(a, b, c),                   // write
@@ -6853,14 +7677,47 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         10 => sys_mprotect(a, b, c),                 // mprotect
         11 => sys_munmap(a, b),                      // munmap
         12 => sys_brk(a),                            // brk
-        13 => 0, // rt_sigaction: accepted, never delivered
-        14 => {
-            // rt_sigprocmask: report an empty mask.
+        13 => {
+            // rt_sigaction: accepted, never delivered (no signals
+            // yet). Zero the old-action buffer when asked.
             if c != 0 {
-                let zero = [0u8; 8];
+                let zero = [0u8; 32];
                 if !copy_to_user(c, &zero) {
                     return ERR_EFAULT;
                 }
+            }
+            0
+        }
+        14 => {
+            // rt_sigprocmask(how, set, oldset): per-thread mask is
+            // stored and the previous one reported, so musl's
+            // save/restore around pthread_create/exit round-trips.
+            // No signal is ever delivered, so the mask has no
+            // other effect yet. how: 0=BLOCK 1=UNBLOCK 2=SETMASK.
+            let cur = current_task_id();
+            let old = current_task_field(|t| t.sigmask).unwrap_or(0);
+            if b != 0 {
+                let mut raw = [0u8; 8];
+                if !copy_from_user(&mut raw, b, 8) {
+                    return ERR_EFAULT;
+                }
+                let set = u64::from_le_bytes(raw);
+                let new = match a {
+                    0 => old | set,
+                    1 => old & !set,
+                    2 => set,
+                    _ => return ERR_EINVAL,
+                };
+                let irq = SCHED_LOCK.lock();
+                unsafe {
+                    if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                        t.sigmask = new;
+                    }
+                }
+                SCHED_LOCK.unlock(irq);
+            }
+            if c != 0 && !copy_to_user(c, &old.to_le_bytes()) {
+                return ERR_EFAULT;
             }
             0
         }
@@ -7052,12 +7909,12 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             sleep_ms(((sec as u64) * 1000 + (nsec as u64) / 1_000_000).min(60_000));
             0
         }
-        39 => current_task_id() as i64,              // getpid
+        39 => current_tgid() as i64,                 // getpid (process)
         41 => sys_socket(a, b, c),                   // socket
         42 => sock_connect(a, b, c),                 // connect
         43 => sock_accept(a, b, c),                  // accept
-        44 => sys_sendto(a, b, c, d, e, _g),         // sendto
-        45 => sys_recvfrom(a, b, c, d, e, _g),       // recvfrom
+        44 => sys_sendto(a, b, c, d, e, g),         // sendto
+        45 => sys_recvfrom(a, b, c, d, e, g),       // recvfrom
         46 => sys_msg(a, b, c, true),                // sendmsg
         47 => sys_msg(a, b, c, false),               // recvmsg
         48 => match sock_id_of(a) {
@@ -7116,9 +7973,14 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         54 => sys_setsockopt(a, b, c, d, e),         // setsockopt
         55 => sys_getsockopt(a, b, c, d, e),         // getsockopt
         56 => {
-            // clone: plain fork form only (flags == SIGCHLD, no
-            // shared VM/stack). Threads are ENOSYS (documented).
-            if a == 17 && b == 0 {
+            // clone(flags, stack, parent_tid, child_tid, tls):
+            // CLONE_THREAD makes a pthread sharing this process;
+            // the plain fork form (SIGCHLD, no stack) forks.
+            // CLONE_VM without CLONE_THREAD is not supported.
+            const CLONE_THREAD: u64 = 0x0001_0000;
+            if a & CLONE_THREAD != 0 {
+                sys_clone_thread(f, a, b, c, d, e)
+            } else if a & 0xFF == 17 && b == 0 {
                 sys_fork(f)
             } else {
                 ERR_ENOSYS
@@ -7127,7 +7989,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         57 => sys_fork(f),                           // fork
         58 => sys_fork(f),                           // vfork == fork here
         59 => sys_exec(a, b),                        // execve (envp ignored)
-        60 | 231 => user_task_terminate(a as i64, "exit"), // exit/exit_group
+        60 => thread_terminate(a as i64, "exit", false), // exit: this thread
+        231 => thread_terminate(a as i64, "exit_group", true),
         61 => {
             // wait4(pid, status, options, rusage): Linux status
             // encoding (exit code << 8), WNOHANG honoured, rusage
@@ -7138,29 +8001,11 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                     return ERR_EFAULT;
                 }
             }
-            let cur = current_task_id();
             loop {
-                let mut found_child = false;
-                let mut reaped: Option<(usize, i64)> = None;
-                let flags = SCHED_LOCK.lock();
-                unsafe {
-                    let tasks = &mut *ptr::addr_of_mut!(TASKS);
-                    for t in tasks.iter_mut().flatten() {
-                        if t.parent != cur || t.id == cur || t.waited {
-                            continue;
-                        }
-                        if a as i64 > 0 && t.id as i64 != a as i64 {
-                            continue;
-                        }
-                        found_child = true;
-                        if t.state == TaskState::Finished {
-                            t.waited = true;
-                            reaped = Some((t.id, t.exit_code));
-                            break;
-                        }
-                    }
-                }
-                SCHED_LOCK.unlock(flags);
+                let (found_child, reaped) = match wait_scan(a as i64) {
+                    Ok(r) => (true, r),
+                    Err(_) => (false, None),
+                };
                 if let Some((id, code)) = reaped {
                     if b != 0 {
                         let status = (((code & 0xFF) as i32) << 8).to_le_bytes();
@@ -7185,8 +8030,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.13.0",
-                "MuseOS 0.13.0 musl+net+smp",
+                "0.14.0",
+                "MuseOS 0.14.0 musl+net+smp+pthread",
                 "x86_64",
                 "(none)",
             ];
@@ -7293,7 +8138,9 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             }
         }
         102 | 104 | 107 | 108 => 0, // getuid/getgid/geteuid/getegid
-        110 => current_task_field(|t| t.parent as i64).unwrap_or(0), // getppid
+        110 => current_proc() // getppid
+            .map(|p| p.with(|d| d.parent as i64))
+            .unwrap_or(0),
         131 => 0, // sigaltstack: accepted, unused (no signals)
         157 => 0, // prctl: name etc. accepted and ignored
         158 => {
@@ -7337,32 +8184,124 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             sec
         }
         202 => {
-            // futex(uaddr, op, val, timeout, ...): single-threaded
-            // approximation. WAIT returns EAGAIN on value mismatch,
-            // otherwise sleeps briefly and returns 0 (spurious
-            // wakeup is legal). WAKE wakes nobody: 0.
+            // futex(uaddr, op, val, timeout, uaddr2, val3): real
+            // wait queues keyed by (tgid, uaddr) — private futexes,
+            // which is what musl pthread uses. WAIT timeout is
+            // relative; WAIT_BITSET timeout is absolute (monotonic,
+            // or realtime with FUTEX_CLOCK_REALTIME). REQUEUE /
+            // CMP_REQUEUE move waiters (musl condvar). WAKE_OP and
+            // PI futexes are ENOSYS (documented).
             let op = b & 0x7F;
+            let realtime = b & 256 != 0;
+            let read_timeout = |ptr: u64| -> Option<Option<(i64, i64)>> {
+                if ptr == 0 {
+                    return Some(None);
+                }
+                let mut raw = [0u8; 16];
+                if !copy_from_user(&mut raw, ptr, 16) {
+                    return None;
+                }
+                Some(Some((
+                    i64::from_le_bytes(raw[0..8].try_into().unwrap()),
+                    i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+                )))
+            };
             match op {
                 0 | 9 => {
                     // FUTEX_WAIT / FUTEX_WAIT_BITSET
-                    let mut raw = [0u8; 4];
-                    if !copy_from_user(&mut raw, a, 4) {
-                        return ERR_EFAULT;
+                    let bitset = if op == 9 { g as u32 } else { u32::MAX };
+                    if bitset == 0 {
+                        return ERR_EINVAL;
                     }
-                    let cur_val = u32::from_le_bytes(raw);
-                    if cur_val != c as u32 {
-                        -11 // EAGAIN
+                    let deadline = match read_timeout(d) {
+                        None => return ERR_EFAULT,
+                        Some(None) => u64::MAX,
+                        Some(Some((sec, nsec))) => {
+                            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                                return ERR_EINVAL;
+                            }
+                            let want_ns = sec as i128 * 1_000_000_000 + nsec as i128;
+                            let rel_ns = if op == 0 {
+                                want_ns
+                            } else if realtime {
+                                let (rsec, rnsec) = linux_realtime();
+                                want_ns
+                                    - (rsec as i128 * 1_000_000_000 + rnsec as i128)
+                            } else {
+                                want_ns - ticks() as i128 * 10_000_000
+                            };
+                            if rel_ns <= 0 {
+                                ticks()
+                            } else {
+                                ticks() + ((rel_ns + 9_999_999) / 10_000_000) as u64
+                            }
+                        }
+                    };
+                    futex_wait(a, c as u32, deadline, bitset)
+                }
+                1 => futex_wake(current_tgid(), a, c as i64, u32::MAX), // FUTEX_WAKE
+                10 => {
+                    // FUTEX_WAKE_BITSET
+                    if g as u32 == 0 {
+                        ERR_EINVAL
                     } else {
-                        sleep_ms(10);
-                        0
+                        futex_wake(current_tgid(), a, c as i64, g as u32)
                     }
                 }
-                1 | 10 => 0, // FUTEX_WAKE / WAKE_BITSET
+                3 | 4 => {
+                    // FUTEX_REQUEUE / CMP_REQUEUE(uaddr, wake_n,
+                    // val, timeout-as-move-count, uaddr2, val3):
+                    // move up to `timeout` waiters to uaddr2.
+                    if op == 4 {
+                        let mut raw = [0u8; 4];
+                        if !copy_from_user(&mut raw, a, 4) {
+                            return ERR_EFAULT;
+                        }
+                        if u32::from_le_bytes(raw) != g as u32 {
+                            return ERR_EAGAIN;
+                        }
+                    }
+                    futex_requeue(a, c as i64, d as i64, e)
+                }
                 _ => ERR_ENOSYS,
             }
         }
+        203 => 0, // sched_setaffinity: accepted, not enforced
+        204 => {
+            // sched_getaffinity(pid, size, mask): report online CPUs.
+            if b == 0 {
+                return ERR_EINVAL;
+            }
+            let n = cpu_count();
+            let bytes = ((n + 7) / 8).max(1);
+            if (b as usize) < bytes {
+                return ERR_EINVAL;
+            }
+            let mut mask = [0u8; 8];
+            for i in 0..n.min(64) {
+                mask[i / 8] |= 1 << (i % 8);
+            }
+            if copy_to_user(c, &mask[..bytes]) {
+                bytes as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
         217 => linux_getdents64(a, b, c),            // getdents64
-        218 => current_task_id() as i64,             // set_tid_address
+        218 => {
+            // set_tid_address(clear_tid): on thread exit the kernel
+            // zeroes *clear_tid and futex-wakes it (musl's thread
+            // list lock release for the main thread).
+            let cur = current_task_id();
+            let irq = SCHED_LOCK.lock();
+            unsafe {
+                if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                    t.clear_tid = a;
+                }
+            }
+            SCHED_LOCK.unlock(irq);
+            cur as i64
+        }
         228 => linux_clock(a, b),                    // clock_gettime
         229 => {
             // clock_getres: 10 ms PIT granularity, honestly.
@@ -7427,7 +8366,17 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                 Err(e) => e,
             }
         }
-        273 => 0, // set_robust_list: single thread, nothing to do
+        273 => 0, // set_robust_list: accepted; robust mutexes unsupported
+        309 => {
+            // getcpu(cpu*, node*, cache): musl sched_getcpu.
+            if a != 0 && !copy_to_user(a, &(cpu_id() as u32).to_le_bytes()) {
+                return ERR_EFAULT;
+            }
+            if b != 0 && !copy_to_user(b, &0u32.to_le_bytes()) {
+                return ERR_EFAULT;
+            }
+            0
+        }
         288 => {
             // accept4(fd, addr, len, flags): SOCK_NONBLOCK honoured
             // on the accepted socket.
@@ -7508,6 +8457,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         f.rax = linux_dispatch(f) as u64;
         return;
     }
+    group_exit_checkpoint();
     let ret: i64 = match f.rax {
         SYS_WRITE => sys_write(f.rdi, f.rsi, f.rdx),
         SYS_OPEN => sys_open(f.rdi, f.rsi),
@@ -7543,7 +8493,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
             Some(_) => write_stat(f.rsi, 0, false),
         },
         SYS_GETDENTS => sys_getdents(f.rdi, f.rsi, f.rdx),
-        SYS_GETPID => current_task_id() as i64,
+        SYS_GETPID => current_tgid() as i64,
         SYS_YIELD => {
             yield_now();
             0
@@ -7749,6 +8699,10 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             fork_regs: None,
             fs_base: 0,
             linux_abi: false,
+            shared: None,
+            settid_ptr: 0,
+            clear_tid: 0,
+            sigmask: 0,
         })
     };
     match build(&mut frames) {
@@ -7836,7 +8790,7 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         // canary), AT_HWCAP, AT_ENTRY, uid/gid (all zero).
         let linux = img.is_dyn && img.has_dynamic;
         let env: &[&str] = if linux {
-            &["HOME=/", "PATH=/", "MUSEOS=0.13"]
+            &["HOME=/", "PATH=/", "MUSEOS=0.14"]
         } else {
             &[]
         };
@@ -7951,6 +8905,10 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
             fork_regs: None,
             fs_base: 0,
             linux_abi: img.is_dyn && img.has_dynamic,
+            shared: None,
+            settid_ptr: 0,
+            clear_tid: 0,
+            sigmask: 0,
         })
     };
     match build(&mut frames) {
@@ -7966,117 +8924,93 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
 /// Linux semantics: returns the new break, or the unchanged break on
 /// failure. New pages are zeroed RW+NX; shrinking unmaps and frees.
 fn sys_brk(new_brk: u64) -> i64 {
-    let cur = current_task_id();
-    let (cr3, base, cur_brk, max) =
-        match current_task_field(|t| (t.cr3, t.brk_base, t.brk_cur, t.brk_max)) {
-            Some(v) => v,
-            None => return ERR_EINVAL,
-        };
-    if base == 0 || cr3 == 0 {
-        return ERR_EINVAL; // embedded blob: no heap region
-    }
-    if new_brk == 0 {
-        return cur_brk as i64;
-    }
-    if new_brk < base || new_brk > max {
-        return cur_brk as i64;
-    }
-    let align = |v: u64| (v + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
-    let (old_top, new_top) = (align(cur_brk), align(new_brk));
-    if new_top > old_top {
-        // Grow: map fresh zeroed pages. Collect frames first, then
-        // hand ownership to the task under cli.
-        // Leaf frames and intermediate-table frames are tracked
-        // separately: on rollback the leaves are freed, but tables
-        // stay linked from the PML4, so they must stay owned (and
-        // alive) for the life of the process.
-        let mut leaf_frames = alloc::vec::Vec::new();
-        let mut table_frames = alloc::vec::Vec::new();
-        let mut va = old_top;
-        let mut ok = true;
-        while va < new_top {
-            match user_alloc_frame(&mut leaf_frames) {
-                Some(f) => {
-                    if map_user_page(cr3, va, f, PTE_W | PTE_NX, &mut table_frames)
-                        .is_none()
-                    {
+    // Serialised by the process lock: brk state, page mapping and
+    // frame ownership change atomically w.r.t. sibling threads.
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EINVAL,
+    };
+    proc.with(|d| {
+        let (cr3, base, cur_brk, max) = (d.cr3, d.brk_base, d.brk_cur, d.brk_max);
+        if base == 0 || cr3 == 0 {
+            return ERR_EINVAL; // embedded blob: no heap region
+        }
+        if new_brk == 0 {
+            return cur_brk as i64;
+        }
+        if new_brk < base || new_brk > max {
+            return cur_brk as i64;
+        }
+        let align = |v: u64| (v + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
+        let (old_top, new_top) = (align(cur_brk), align(new_brk));
+        if new_top > old_top {
+            // Grow: map fresh zeroed pages. Leaf and intermediate
+            // table frames are tracked separately: on rollback the
+            // leaves are freed, but tables stay linked from the
+            // PML4, so they must stay owned for the process life.
+            let mut leaf_frames = alloc::vec::Vec::new();
+            let mut table_frames = alloc::vec::Vec::new();
+            let mut va = old_top;
+            let mut ok = true;
+            while va < new_top {
+                match user_alloc_frame(&mut leaf_frames) {
+                    Some(f) => {
+                        if map_user_page(cr3, va, f, PTE_W | PTE_NX, &mut table_frames)
+                            .is_none()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    None => {
                         ok = false;
                         break;
                     }
                 }
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-            va += FRAME_SIZE;
-        }
-        if !ok {
-            // Roll back the pages we just mapped.
-            let mut va = old_top;
-            while va < new_top {
-                let _ = unmap_user_page(cr3, va);
                 va += FRAME_SIZE;
             }
-            free_user_frames(&leaf_frames);
-            let flags = SCHED_LOCK.lock();
-            unsafe {
-                if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-                    t.user_frames.extend_from_slice(&table_frames);
+            if !ok {
+                let mut va = old_top;
+                while va < new_top {
+                    let _ = unmap_user_page(cr3, va);
+                    va += FRAME_SIZE;
                 }
+                free_user_frames(&leaf_frames);
+                d.frames.extend_from_slice(&table_frames);
+                return cur_brk as i64;
             }
-            SCHED_LOCK.unlock(flags);
-            return cur_brk as i64;
-        }
-        let flags = SCHED_LOCK.lock();
-        unsafe {
-            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-                t.user_frames.extend_from_slice(&leaf_frames);
-                t.user_frames.extend_from_slice(&table_frames);
-                t.brk_cur = new_brk;
+            d.frames.extend_from_slice(&leaf_frames);
+            d.frames.extend_from_slice(&table_frames);
+            d.brk_cur = new_brk;
+            crate::klog!(
+                "[user] brk grow {:#x} -> {:#x} ({} pages)",
+                cur_brk,
+                new_brk,
+                (new_top - old_top) / FRAME_SIZE
+            );
+        } else if new_top < old_top {
+            let mut freed = alloc::vec::Vec::new();
+            let mut va = new_top;
+            while va < old_top {
+                if let Some(f) = unmap_user_page(cr3, va) {
+                    freed.push(f);
+                }
+                va += FRAME_SIZE;
             }
+            d.frames.retain(|f| !freed.contains(f));
+            d.brk_cur = new_brk;
+            free_user_frames(&freed);
+            crate::klog!(
+                "[user] brk shrink {:#x} -> {:#x} ({} pages freed)",
+                cur_brk,
+                new_brk,
+                freed.len()
+            );
+        } else {
+            d.brk_cur = new_brk;
         }
-        SCHED_LOCK.unlock(flags);
-        crate::klog!(
-            "[user] brk grow {:#x} -> {:#x} ({} pages)",
-            cur_brk,
-            new_brk,
-            (new_top - old_top) / FRAME_SIZE
-        );
-    } else if new_top < old_top {
-        let mut freed = alloc::vec::Vec::new();
-        let mut va = new_top;
-        while va < old_top {
-            if let Some(f) = unmap_user_page(cr3, va) {
-                freed.push(f);
-            }
-            va += FRAME_SIZE;
-        }
-        let flags = SCHED_LOCK.lock();
-        unsafe {
-            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-                t.user_frames.retain(|f| !freed.contains(f));
-                t.brk_cur = new_brk;
-            }
-        }
-        SCHED_LOCK.unlock(flags);
-        free_user_frames(&freed);
-        crate::klog!(
-            "[user] brk shrink {:#x} -> {:#x} ({} pages freed)",
-            cur_brk,
-            new_brk,
-            freed.len()
-        );
-    } else {
-        let flags = SCHED_LOCK.lock();
-        unsafe {
-            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-                t.brk_cur = new_brk;
-            }
-        }
-        SCHED_LOCK.unlock(flags);
-    }
-    new_brk as i64
+        new_brk as i64
+    })
 }
 
 /// mmap syscall: anonymous mapping from the bump region below the
@@ -8088,9 +9022,11 @@ fn sys_mmap(len: u64, prot: u64) -> i64 {
     sys_mmap_at(0, len, prot, false)
 }
 
-/// mmap with an optional fixed address (Linux MAP_FIXED). Fixed
-/// mappings must land in the mmap region on free pages; the bump
-/// pointer only advances for non-fixed mappings.
+/// mmap with an optional fixed address (Linux MAP_FIXED). The VA
+/// range is reserved under the process lock (bump advance is
+/// atomic across threads); pages are mapped outside the lock and
+/// frame ownership is recorded under it again. A failed mapping
+/// leaks the reserved VA range (bump allocator, documented).
 fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
     if len == 0 || len > MMAP_MAX_LEN || prot & !0b111 != 0 {
         return ERR_EINVAL;
@@ -8098,23 +9034,40 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
     if prot & 2 != 0 && prot & 4 != 0 {
         return ERR_EINVAL; // W+X
     }
-    let cur = current_task_id();
-    let (cr3, bump) = match current_task_field(|t| (t.cr3, t.mmap_next)) {
-        Some((c, b)) if c != 0 => (c, b),
-        _ => return ERR_EINVAL,
-    };
-    let next = if fixed {
-        if addr % FRAME_SIZE != 0 || addr < USER_MMAP_BASE {
-            return ERR_EINVAL;
-        }
-        addr
-    } else {
-        bump
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EINVAL,
     };
     let pages = (len + FRAME_SIZE - 1) / FRAME_SIZE;
-    let end = match next.checked_add(pages * FRAME_SIZE) {
-        Some(e) if e <= USER_STACK_GUARD => e,
-        _ => return ERR_ENOMEM,
+    let (cr3, next, end) = match proc.with(|d| {
+        if d.cr3 == 0 {
+            return None;
+        }
+        let next = if fixed {
+            if addr % FRAME_SIZE != 0 || addr < USER_MMAP_BASE {
+                return None;
+            }
+            addr
+        } else {
+            d.mmap_next
+        };
+        let end = match next.checked_add(pages * FRAME_SIZE) {
+            Some(e) if e <= USER_STACK_GUARD => e,
+            _ => return None,
+        };
+        if !fixed {
+            d.mmap_next = end; // reserve atomically
+        }
+        Some((d.cr3, next, end))
+    }) {
+        Some(v) => v,
+        None => {
+            return if fixed && (addr % FRAME_SIZE != 0 || addr < USER_MMAP_BASE) {
+                ERR_EINVAL
+            } else {
+                ERR_ENOMEM
+            }
+        }
     };
     let mut flags = 0u64;
     if prot & 2 != 0 {
@@ -8150,26 +9103,13 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
         }
         free_user_frames(&leaf_frames);
         // Intermediate tables stay linked; keep them owned.
-        let irq = SCHED_LOCK.lock();
-        unsafe {
-            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-                t.user_frames.extend_from_slice(&table_frames);
-            }
-        }
-        SCHED_LOCK.unlock(irq);
+        proc.with(|d| d.frames.extend_from_slice(&table_frames));
         return ERR_ENOMEM;
     }
-    let irq = SCHED_LOCK.lock();
-    unsafe {
-        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            t.user_frames.extend_from_slice(&leaf_frames);
-            t.user_frames.extend_from_slice(&table_frames);
-            if !fixed {
-                t.mmap_next = end;
-            }
-        }
-    }
-    SCHED_LOCK.unlock(irq);
+    proc.with(|d| {
+        d.frames.extend_from_slice(&leaf_frames);
+        d.frames.extend_from_slice(&table_frames);
+    });
     crate::klog!(
         "[user] mmap {:#x} len={} prot={} ({} pages)",
         next, len, prot, pages
@@ -8189,11 +9129,14 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
     if addr < USER_MMAP_BASE || end > USER_STACK_GUARD {
         return ERR_EINVAL;
     }
-    let cur = current_task_id();
-    let cr3 = match current_task_field(|t| t.cr3) {
-        Some(c) if c != 0 => c,
-        _ => return ERR_EINVAL,
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EINVAL,
     };
+    let cr3 = proc.with(|d| d.cr3);
+    if cr3 == 0 {
+        return ERR_EINVAL;
+    }
     let mut freed = alloc::vec::Vec::new();
     let mut va = addr;
     while va < end {
@@ -8205,17 +9148,11 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
     if freed.is_empty() {
         return ERR_EINVAL;
     }
-    let irq = SCHED_LOCK.lock();
-    unsafe {
-        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
-            t.user_frames.retain(|f| !freed.contains(f));
-        }
-    }
-    SCHED_LOCK.unlock(irq);
-    free_user_frames(&freed);
-    // No other CPU runs this task today, but keep the shootdown
-    // honest for when threads share an address space.
+    proc.with(|d| d.frames.retain(|f| !freed.contains(f)));
+    // Sibling threads may hold stale TLB entries for these pages
+    // on other CPUs; shoot down before the frames are reused.
     tlb_shootdown(u64::MAX);
+    free_user_frames(&freed);
     crate::klog!("[user] munmap {:#x} len={} ({} pages freed)", addr, len, freed.len());
     0
 }
@@ -8454,8 +9391,10 @@ pub fn spawn_user_busy() -> Option<usize> {
     ))
 }
 
-/// Ring-3 exception: kill only the offending user task, keep the
-/// kernel (and shell) running. Called from the IRQ dispatcher.
+/// Ring-3 exception: a fatal fault in any thread kills the whole
+/// process (Linux fatal-signal-to-group semantics; there is no
+/// signal handler to run), but the kernel and shell keep running.
+/// Called from the IRQ dispatcher.
 fn handle_user_fault(frame: &InterruptFrame) -> ! {
     let cr2: u64;
     unsafe {
@@ -8463,7 +9402,7 @@ fn handle_user_fault(frame: &InterruptFrame) -> ! {
     }
     let cur = current_task_id();
     crate::klog!(
-        "[user] task {} fault in ring 3: {} vector={} error={:#x} rip={:#x} cr2={:#x} - killing task only",
+        "[user] task {} fault in ring 3: {} vector={} error={:#x} rip={:#x} cr2={:#x} - killing process",
         cur,
         exception_name(frame.vector),
         frame.vector,
@@ -8472,7 +9411,7 @@ fn handle_user_fault(frame: &InterruptFrame) -> ! {
         cr2
     );
     crate::user_fault_notice(cur, exception_name(frame.vector), cr2);
-    user_task_terminate(128 + frame.vector as i64, "killed by fault");
+    thread_terminate(128 + frame.vector as i64, "killed by fault", true);
 }
 
 // Embedded ring-3 programs. Position-independent hand-written asm;

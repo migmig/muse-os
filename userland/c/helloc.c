@@ -47,7 +47,7 @@ int main(int argc, char **argv)
     printf("env HOME=%s MUSEOS=%s\n", home ? home : "(null)",
            museos ? museos : "(null)");
     CHECK(home && strcmp(home, "/") == 0, "getenv HOME");
-    CHECK(museos && strcmp(museos, "0.13") == 0, "getenv MUSEOS");
+    CHECK(museos && strcmp(museos, "0.14") == 0, "getenv MUSEOS");
 
     /* TLS: __thread variable must be per-thread storage via FS. */
     tls_counter++;

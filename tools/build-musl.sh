@@ -68,7 +68,7 @@ if [ ! -f "$PREFIX/lib/libc.a" ] || [ ! -f "$PREFIX/lib/rcrt1.o" ]; then
     )
 fi
 
-for prog in helloc cfile wc netdemo; do
+for prog in helloc cfile wc netdemo threads; do
     echo "build-musl: compiling userland/c/${prog}.c -> userland/c/${prog}.elf"
     "$CC" -nostdinc -isystem "$PREFIX/include" -fPIE -Os -Wall -Wextra \
         -c "$C_DIR/${prog}.c" -o "$CACHE/${prog}.o"
@@ -78,4 +78,4 @@ for prog in helloc cfile wc netdemo; do
         "$PREFIX/lib/rcrt1.o" "$PREFIX/lib/crti.o" "$CACHE/${prog}.o" \
         -L"$PREFIX/lib" -lc -lgcc "$PREFIX/lib/crtn.o"
 done
-echo "OK: userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf userland/c/netdemo.elf (musl ${MUSL_VERSION} static PIE)"
+echo "OK: userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf userland/c/netdemo.elf userland/c/threads.elf (musl ${MUSL_VERSION} static PIE)"
