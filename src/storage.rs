@@ -672,6 +672,71 @@ impl Fat {
         Err(FsError::Corrupt("cluster out of range"))
     }
 
+    /// Read exactly `out.len()` bytes from a cluster chain into a
+    /// caller-owned buffer. This is the large-file path: the
+    /// caller can back `out` with frames instead of growing a Vec
+    /// on the small kernel heap (ld-musl alone is ~780 KiB).
+    fn read_chain_into(
+        &self,
+        blk: &mut VirtioBlk,
+        first: u32,
+        out: &mut [u8],
+    ) -> FsResult<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let clus_bytes = self.sec_per_clus as usize * 512;
+        let mut cluster = first;
+        let mut offset = 0usize;
+        let mut hops = 0u32;
+        while offset < out.len() {
+            if !self.valid_cluster(cluster) {
+                return Err(FsError::Corrupt("cluster out of range"));
+            }
+            hops += 1;
+            if hops > self.clusters + 2 {
+                return Err(FsError::Corrupt("cluster chain loops"));
+            }
+            let want = clus_bytes.min(out.len() - offset);
+            let full_sectors = want / 512;
+            if full_sectors > 0 {
+                blk.read_sectors(
+                    self.cluster_lba(cluster),
+                    full_sectors,
+                    &mut out[offset..offset + full_sectors * 512],
+                )
+                .map_err(io_err)?;
+            }
+            let rem = want % 512;
+            if rem > 0 {
+                // Final partial sector: bounce through a stack
+                // buffer so we never write past `out`.
+                let mut sector = [0u8; 512];
+                blk.read_sectors(
+                    self.cluster_lba(cluster) + full_sectors as u64,
+                    1,
+                    &mut sector,
+                )
+                .map_err(io_err)?;
+                let dst = offset + full_sectors * 512;
+                out[dst..dst + rem].copy_from_slice(&sector[..rem]);
+            }
+            offset += want;
+            if offset >= out.len() {
+                break;
+            }
+            let next = self.next_cluster(blk, cluster)?;
+            if next >= self.kind.eoc() {
+                return Err(FsError::Corrupt("cluster chain shorter than file size"));
+            }
+            if next < 2 {
+                return Err(FsError::Corrupt("cluster chain hits free/reserved cluster"));
+            }
+            cluster = next;
+        }
+        Ok(())
+    }
+
     /// Raw directory bytes for root (cluster 0) or a subdirectory.
     fn read_dir_raw(
         &self,
@@ -1363,6 +1428,36 @@ pub fn read_file(path: &str, max: usize) -> Result<Vec<u8>, &'static str> {
     .map_err(|e| e.message())
 }
 
+/// Read a whole file into a caller-owned buffer; returns the
+/// file size. Fails with TooLarge when the file does not fit.
+/// Pair with a frame-backed buffer for large files (ELF images,
+/// the dynamic linker) so they never touch the kernel heap.
+pub fn read_file_into(path: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
+    with_storage(|blk, fat| {
+        let entry = fat.resolve(blk, path)?;
+        if entry.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let size = entry.size as usize;
+        if size > buf.len() {
+            return Err(FsError::TooLarge);
+        }
+        if size == 0 {
+            return Ok(0);
+        }
+        if !fat.valid_cluster(entry.first_cluster) {
+            return Err(FsError::Corrupt("file has invalid first cluster"));
+        }
+        fat.read_chain_into(blk, entry.first_cluster, &mut buf[..size])?;
+        crate::klog!(
+            "[fat] read {} ({} bytes, first cluster {})",
+            path, entry.size, entry.first_cluster
+        );
+        Ok(size)
+    })
+    .map_err(|e| e.message())
+}
+
 // ---------------------------------------------------------------------------
 // File API for the syscall layer (open/read/write/unlink/mkdir/stat)
 // ---------------------------------------------------------------------------
@@ -1428,6 +1523,19 @@ pub struct FileHandle {
     first_cluster: u32,
     dir_cluster: u32,
     entry_off: usize,
+}
+
+impl FileHandle {
+    /// Stable-ish inode number for struct stat: the directory
+    /// entry location. ld-musl compares (st_dev, st_ino) to tell
+    /// already-loaded libraries apart, so distinct files must not
+    /// share an ino. A deleted+recreated file in the same slot
+    /// reuses the number (documented approximation).
+    pub fn ino(&self) -> u64 {
+        // entry_off is usize::MAX for the synthetic root entry.
+        let off = (self.entry_off as u64) & 0xFFFF_FFFF;
+        ((self.dir_cluster as u64) << 32) | off.wrapping_add(1)
+    }
 }
 
 /// Largest file the write path will grow (keeps a runaway writer
@@ -1728,11 +1836,14 @@ pub fn fs_mkdir(path: &str) -> FsResult<()> {
     })
 }
 
-/// (size, is_dir) for stat.
-pub fn fs_stat(path: &str) -> FsResult<(u32, bool)> {
+/// (size, is_dir, ino) for stat. ino matches FileHandle::ino for
+/// the same directory entry.
+pub fn fs_stat(path: &str) -> FsResult<(u32, bool, u64)> {
     with_storage(|blk, fat| {
         let entry = fat.resolve(blk, path)?;
-        Ok((entry.size, entry.is_dir))
+        let off = (entry.entry_off as u64) & 0xFFFF_FFFF;
+        let ino = ((entry.dir_cluster as u64) << 32) | off.wrapping_add(1);
+        Ok((entry.size, entry.is_dir, ino))
     })
 }
 

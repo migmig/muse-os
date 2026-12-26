@@ -3,7 +3,10 @@
 //! The kernel (kernel.rs) turns a validated [`ElfImage`] into a user
 //! address space. Validation is deliberately strict — a malformed ELF
 //! must produce a clean `Err`, never a kernel panic:
-//!   * ELF64, little-endian, x86-64, ET_EXEC or ET_DYN (PIE), no PT_INTERP
+//!   * ELF64, little-endian, x86-64, ET_EXEC or ET_DYN (PIE)
+//!   * at most one PT_INTERP, a bounded printable path string; the
+//!     kernel resolves it on the FAT disk and maps that interpreter
+//!     (ld-musl) as a second image (0.15.0 dynamic linking)
 //!   * program-header table fully inside the file, bounded count
 //!   * every PT_LOAD: filesz <= memsz, file range inside the image,
 //!     virtual range inside the user window, alignment congruence,
@@ -26,6 +29,20 @@ pub struct Segment {
 
 pub const MAX_SEGMENTS: usize = 8;
 
+/// PT_INTERP path, copied out of the image (bounded, validated).
+#[derive(Clone, Copy)]
+pub struct Interp {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl Interp {
+    pub fn as_str(&self) -> &str {
+        // Validated as printable ASCII during parse.
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
 pub struct ElfImage {
     pub entry: u64,
     pub segments: [Segment; MAX_SEGMENTS],
@@ -39,8 +56,14 @@ pub struct ElfImage {
     pub phnum: u64,
     pub phentsize: u64,
     /// PT_DYNAMIC present: a self-relocating static PIE (musl
-    /// rcrt1). The kernel runs those with the Linux syscall ABI.
+    /// rcrt1) or a dynamically linked program. The kernel runs
+    /// those with the Linux syscall ABI.
     pub has_dynamic: bool,
+    /// PT_INTERP path when dynamically linked (ld-musl).
+    pub interp: Option<Interp>,
+    /// Relocated page-aligned base of the lowest segment
+    /// (AT_BASE for an interpreter image).
+    pub load_base: u64,
 }
 
 const PT_LOAD: u32 = 1;
@@ -124,7 +147,7 @@ pub fn parse(
         return Err("program headers outside file");
     }
 
-    // ---- Program headers: collect PT_LOAD, reject PT_INTERP ----
+    // ---- Program headers: collect PT_LOAD and PT_INTERP ----
     let mut segments = [Segment {
         vaddr: 0,
         memsz: 0,
@@ -136,11 +159,35 @@ pub fn parse(
     let mut min_vaddr = u64::MAX;
     let mut has_dynamic = false;
     let mut phdr_vaddr: Option<u64> = None;
+    let mut interp: Option<Interp> = None;
     for i in 0..phnum {
         let off = (phoff + i * phentsize) as usize;
         let p_type = rd32(bytes, off).ok_or("truncated phdr")?;
         if p_type == PT_INTERP {
-            return Err("PT_INTERP: dynamic linking unsupported");
+            if interp.is_some() {
+                return Err("multiple PT_INTERP segments");
+            }
+            let offset = rd64(bytes, off + 8).ok_or("truncated phdr")?;
+            let filesz = rd64(bytes, off + 32).ok_or("truncated phdr")?;
+            let end = offset
+                .checked_add(filesz)
+                .ok_or("PT_INTERP range overflow")?;
+            if filesz < 2 || filesz > 128 || end > bytes.len() as u64 {
+                return Err("PT_INTERP outside file or too long");
+            }
+            let raw = &bytes[offset as usize..end as usize];
+            // NUL-terminated, printable ASCII path, no interior NUL.
+            let nul = raw
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or("PT_INTERP not NUL-terminated")?;
+            if nul == 0 || raw[..nul].iter().any(|&b| !(0x21..=0x7e).contains(&b)) {
+                return Err("PT_INTERP path not printable ASCII");
+            }
+            let mut buf = [0u8; 128];
+            buf[..nul].copy_from_slice(&raw[..nul]);
+            interp = Some(Interp { buf, len: nul });
+            continue;
         }
         if p_type == PT_DYNAMIC {
             has_dynamic = true;
@@ -276,5 +323,7 @@ pub fn parse(
         phnum,
         phentsize,
         has_dynamic,
+        interp,
+        load_base: min_vaddr + bias,
     })
 }

@@ -580,6 +580,85 @@ pub fn free_frames_at(addr: u64, n: usize) -> bool {
     true
 }
 
+/// A zeroed byte buffer backed directly by contiguous frames,
+/// bypassing the 2 MiB kernel heap. Large transient kernel
+/// buffers live here: ELF images and the PT_INTERP interpreter
+/// (ld-musl is ~780 KiB; growing a heap Vec for it panicked with
+/// allocation failure), and the eager copy behind a file-backed
+/// MAP_PRIVATE mmap (up to MMAP_MAX_LEN). Allocation failure is
+/// reported to the caller (ENOMEM / exec error), never a panic.
+pub struct FrameBuf {
+    base: u64,
+    frames: usize,
+    len: usize,
+}
+
+impl FrameBuf {
+    pub fn new_zeroed(len: usize) -> Option<FrameBuf> {
+        if len == 0 {
+            return Some(FrameBuf { base: 0, frames: 0, len: 0 });
+        }
+        let frames = (len + FRAME_SIZE as usize - 1) / FRAME_SIZE as usize;
+        let base = alloc_frames(frames)?;
+        unsafe {
+            ptr::write_bytes(base as *mut u8, 0, frames * FRAME_SIZE as usize);
+        }
+        Some(FrameBuf { base, frames, len })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        unsafe { core::slice::from_raw_parts(self.base as *const u8, self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, self.len) }
+    }
+
+    /// Shrink the logical length (file shrank between stat/read).
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+}
+
+impl Drop for FrameBuf {
+    fn drop(&mut self) {
+        if self.frames > 0 {
+            let _ = free_frames_at(self.base, self.frames);
+        }
+    }
+}
+
+/// Read a whole disk file (at most `max` bytes) into a
+/// frame-backed buffer. Used for ELF images and the interpreter
+/// so multi-hundred-KiB files never touch the kernel heap.
+fn read_disk_file(path: &str, max: usize) -> Result<FrameBuf, &'static str> {
+    let (size, is_dir, _ino) =
+        crate::storage::fs_stat(path).map_err(|e| e.message())?;
+    if is_dir {
+        return Err("is a directory");
+    }
+    if size as usize > max {
+        return Err("file too large");
+    }
+    let mut buf = FrameBuf::new_zeroed(size as usize)
+        .ok_or("out of frames or conflicting segment pages")?;
+    let n = crate::storage::read_file_into(path, buf.as_mut_slice())?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
 // ---------------------------------------------------------------------------
 // Kernel heap: first-fit free-list allocator over frames from the frame
 // allocator, implementing GlobalAlloc so `alloc` (Vec/String/Box) works.
@@ -4633,7 +4712,10 @@ fn sched_tick(advance_global: bool, from_user: bool) {
 //
 //   0x0000_0080_0000_0000  ELF segments / embedded blob code (W^X per segment)
 //   ...                    brk heap right after the image (RW, NX, grows up)
-//   0x0000_0080_0100_0000  anonymous mmap region (bump, up to stack guard)
+//   0x0000_0080_0080_0000  PT_INTERP interpreter image (ld-musl, dynamic
+//                          programs only; brk is capped below it)
+//   0x0000_0080_0100_0000  mmap region (bump, up to stack guard; anonymous
+//                          and file-backed MAP_PRIVATE mappings)
 //   0x0000_0080_01FF_7000  guard page (not mapped)
 //   0x0000_0080_01FF_8000  stack, 8 pages (RW, NX, user)
 //   0x0000_0080_0200_0000  stack top / user window limit (32 MiB window)
@@ -4706,7 +4788,11 @@ const USER_STACK_GUARD: u64 = USER_STACK_BASE - FRAME_SIZE;
 /// ELF image footprint cap (segments only) and brk heap cap.
 const ELF_MAX_SPAN: u64 = 0x80_0000; // 8 MiB
 const BRK_MAX_SIZE: u64 = 0x40_0000; // 4 MiB of heap pages
-/// Anonymous mmap bump region: [USER_MMAP_BASE, USER_STACK_GUARD).
+/// PT_INTERP interpreter (ld-musl) load base: the second 8 MiB of
+/// the window. The main image span cap keeps it below this, and
+/// brk growth is capped here for dynamic programs.
+const INTERP_BASE: u64 = USER_BASE + 0x80_0000; // +8 MiB
+/// mmap bump region: [USER_MMAP_BASE, USER_STACK_GUARD).
 const USER_MMAP_BASE: u64 = USER_BASE + 0x100_0000; // +16 MiB
 const MMAP_MAX_LEN: u64 = 0x40_0000; // 4 MiB per mapping
 
@@ -6508,7 +6594,8 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         argv.push(alloc::string::String::from(base));
     }
     const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
-    let disk_bytes = crate::storage::read_file(&path, MAX_ELF_BYTES).ok();
+    // Frame-backed: a large ELF must not grow a heap Vec.
+    let disk_bytes = read_disk_file(&path, MAX_ELF_BYTES).ok();
     let embedded: Option<&'static [u8]> = if disk_bytes.is_none() {
         let upper: alloc::string::String =
             base.chars().map(|c| c.to_ascii_uppercase()).collect();
@@ -6521,7 +6608,7 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         None
     };
     let bytes: &[u8] = match (&disk_bytes, embedded) {
-        (Some(b), _) => b,
+        (Some(b), _) => b.as_slice(),
         (None, Some(e)) => e,
         (None, None) => return ERR_ENOENT,
     };
@@ -6532,6 +6619,8 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
             crate::klog!("[proc] exec {} failed: {}", path, why);
             return if why == "out of frames or conflicting segment pages" {
                 ERR_ENOMEM
+            } else if why == "interpreter not found" {
+                ERR_ENOENT
             } else {
                 ERR_ENOEXEC
             };
@@ -6710,19 +6799,23 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
 // Linux x86_64 syscall compatibility layer (0.11.0, musl port).
 //
 // A self-relocating static PIE (PT_DYNAMIC, no PT_INTERP — what
-// musl's rcrt1 produces) runs with linux_abi set, and its syscalls
-// land here instead of the Muse ABI table. Numbers and semantics
-// follow Linux so an unmodified musl libc works: TLS via
-// arch_prctl(ARCH_SET_FS), mallocng via mmap(PROT_NONE)+mprotect,
-// stdio via writev/readv/ioctl(TCGETS/TIOCGWINSZ), fork/execve/
-// wait4, openat/newfstatat with the Linux struct stat layout,
-// getdents64, clock_gettime, getrandom, uname.
+// musl's rcrt1 produces) and a dynamically linked program
+// (PT_INTERP ld-musl, loaded by the kernel as a second image)
+// run with linux_abi set, and their syscalls land here instead
+// of the Muse ABI table. Numbers and semantics follow Linux so
+// an unmodified musl libc works: TLS via arch_prctl(ARCH_SET_FS),
+// mallocng via mmap(PROT_NONE)+mprotect, stdio via
+// writev/readv/ioctl(TCGETS/TIOCGWINSZ), fork/execve/wait4,
+// clone(CLONE_THREAD) pthreads on a real futex, sockets,
+// openat/newfstatat with the Linux struct stat layout,
+// getdents64, clock_gettime, getrandom, uname, and file-backed
+// MAP_PRIVATE mmap (eager copy; ld-musl maps shared libraries
+// with it, MAP_FIXED remaps included).
 //
-// Honest limits: no threads (clone with CLONE_VM -> ENOSYS, plain
-// fork via clone(SIGCHLD) works), no signal delivery
-// (rt_sigaction/rt_sigprocmask accept and ignore), no sockets, no
-// file-backed mmap, no cwd (paths resolve from the FAT root),
-// futex is a single-threaded approximation (spurious wakeups).
+// Honest limits: no signal delivery (rt_sigaction accepts and
+// ignores, rt_sigprocmask stores the mask), no MAP_SHARED file
+// mappings (ENODEV), no cwd (paths resolve from the FAT root),
+// execve ignores envp (fixed kernel-provided environment).
 // Unknown numbers return -ENOSYS and are logged once per call.
 // ---------------------------------------------------------------------------
 
@@ -6800,8 +6893,10 @@ fn linux_iov(fd: u64, iov_ptr: u64, iovcnt: u64, write: bool) -> i64 {
     total
 }
 
-/// Linux x86_64 struct stat (144 bytes).
-fn linux_write_stat(buf_ptr: u64, mode: u32, size: u64, is_dir: bool) -> i64 {
+/// Linux x86_64 struct stat (144 bytes). st_ino must differ per
+/// file: ld-musl uses (st_dev, st_ino) to recognise libraries it
+/// already loaded.
+fn linux_write_stat(buf_ptr: u64, mode: u32, size: u64, is_dir: bool, ino: u64) -> i64 {
     let mut buf = [0u8; 144];
     let put64 = |buf: &mut [u8; 144], off: usize, v: u64| {
         buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -6810,7 +6905,7 @@ fn linux_write_stat(buf_ptr: u64, mode: u32, size: u64, is_dir: bool) -> i64 {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     };
     put64(&mut buf, 0, 1); // st_dev
-    put64(&mut buf, 8, 1); // st_ino
+    put64(&mut buf, 8, ino); // st_ino
     put64(&mut buf, 16, if is_dir { 2 } else { 1 }); // st_nlink
     put32(&mut buf, 24, mode); // st_mode
     // uid/gid/rdev stay 0
@@ -6824,20 +6919,25 @@ fn linux_write_stat(buf_ptr: u64, mode: u32, size: u64, is_dir: bool) -> i64 {
     }
 }
 
-fn linux_fd_mode(fd: &OpenFd) -> (u32, u64, bool) {
+fn linux_fd_mode(fd: &OpenFd) -> (u32, u64, bool, u64) {
     match fd {
         OpenFd::Stdin | OpenFd::Stdout | OpenFd::Stderr | OpenFd::DevNull
-        | OpenFd::DevZero => (0o020620, 0, false), // S_IFCHR
-        OpenFd::PipeRead(_) | OpenFd::PipeWrite(_) => (0o010600, 0, false), // S_IFIFO
-        OpenFd::Socket(_) => (0o140600, 0, false), // S_IFSOCK
-        OpenFd::Virtual { kind, .. } => {
-            (0o100444, virtual_file_content(*kind).len() as u64, false)
+        | OpenFd::DevZero => (0o020620, 0, false, 1), // S_IFCHR
+        OpenFd::PipeRead(id) | OpenFd::PipeWrite(id) => {
+            (0o010600, 0, false, 0x1000 + *id as u64) // S_IFIFO
         }
+        OpenFd::Socket(id) => (0o140600, 0, false, 0x2000 + *id as u64), // S_IFSOCK
+        OpenFd::Virtual { kind, .. } => (
+            0o100444,
+            virtual_file_content(*kind).len() as u64,
+            false,
+            0x3000 + *kind as u64,
+        ),
         OpenFd::File { handle, .. } => {
             if handle.is_dir {
-                (0o040755, 0, true) // S_IFDIR
+                (0o040755, 0, true, handle.ino()) // S_IFDIR
             } else {
-                (0o100644, handle.size as u64, false) // S_IFREG
+                (0o100644, handle.size as u64, false, handle.ino()) // S_IFREG
             }
         }
     }
@@ -6889,7 +6989,7 @@ fn linux_stat_path(path_ptr: u64, buf_ptr: u64) -> i64 {
         Err(e) => return e,
     };
     if path == "/dev/null" || path == "/dev/zero" || path == "dev/null" || path == "dev/zero" {
-        return linux_write_stat(buf_ptr, 0o020666, 0, false);
+        return linux_write_stat(buf_ptr, 0o020666, 0, false, 1);
     }
     let virtual_kind = match path.as_str() {
         "/etc/resolv.conf" | "etc/resolv.conf" => Some(0u8),
@@ -6898,12 +6998,12 @@ fn linux_stat_path(path_ptr: u64, buf_ptr: u64) -> i64 {
     };
     if let Some(kind) = virtual_kind {
         let size = virtual_file_content(kind).len() as u64;
-        return linux_write_stat(buf_ptr, 0o100444, size, false);
+        return linux_write_stat(buf_ptr, 0o100444, size, false, 0x3000 + kind as u64);
     }
     match crate::storage::fs_stat(&path) {
-        Ok((size, is_dir)) => {
+        Ok((size, is_dir, ino)) => {
             let mode = if is_dir { 0o040755 } else { 0o100644 };
-            linux_write_stat(buf_ptr, mode, size as u64, is_dir)
+            linux_write_stat(buf_ptr, mode, size as u64, is_dir, ino)
         }
         Err(e) => e.errno(),
     }
@@ -7557,8 +7657,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         5 => match current_fd(a) {                   // fstat
             None => ERR_EBADF,
             Some(fd) => {
-                let (mode, size, is_dir) = linux_fd_mode(&fd);
-                linux_write_stat(b, mode, size, is_dir)
+                let (mode, size, is_dir, ino) = linux_fd_mode(&fd);
+                linux_write_stat(b, mode, size, is_dir, ino)
             }
         },
         7 => {
@@ -7661,18 +7761,65 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         }
         8 => sys_lseek(a, b as i64, c),              // lseek
         9 => {
-            // mmap(addr, len, prot, flags, fd, offset): anonymous
-            // private only; file mappings are ENODEV (documented).
+            // mmap(addr, len, prot, flags, fd, offset).
+            // MAP_PRIVATE anonymous and file mappings work (file
+            // contents are copied eagerly; ld-musl maps shared
+            // libraries this way, including MAP_FIXED segment
+            // remaps over its reservation). MAP_SHARED file
+            // mappings are ENODEV (no coherent shared pages;
+            // documented). The addr hint is ignored unless
+            // MAP_FIXED, and fixed ranges must lie in the mmap
+            // region.
             let flags = d;
-            if flags & 0x20 == 0 {
-                return -19; // ENODEV: not MAP_ANONYMOUS
-            }
-            if e as i64 != -1 && e as i64 != 0 {
-                // musl passes fd=-1; tolerate 0 from odd callers
-                // only when ANONYMOUS is set (Linux ignores fd).
-            }
+            let shared = flags & 0x01 != 0; // MAP_SHARED
+            let private = flags & 0x02 != 0; // MAP_PRIVATE
             let fixed = flags & 0x10 != 0; // MAP_FIXED
-            sys_mmap_at(a, b, c, fixed)
+            let anon = flags & 0x20 != 0; // MAP_ANONYMOUS
+            if shared == private {
+                return ERR_EINVAL; // exactly one of SHARED/PRIVATE
+            }
+            if anon {
+                // fd/offset ignored, as on Linux. MAP_SHARED|ANON
+                // is not shared with fork children (documented).
+                return sys_mmap_at(a, b, c, fixed, None);
+            }
+            if shared {
+                return -19; // ENODEV: no MAP_SHARED file mappings
+            }
+            if b == 0 || b > MMAP_MAX_LEN {
+                return ERR_EINVAL;
+            }
+            if g % FRAME_SIZE != 0 {
+                return ERR_EINVAL; // offset must be page-aligned
+            }
+            let mut handle = match current_fd(e) {
+                Some(OpenFd::File { handle, .. }) if !handle.is_dir => handle,
+                Some(_) => return -19, // ENODEV: not a regular file
+                None => return ERR_EBADF,
+            };
+            if c & 1 != 0 && !handle.readable {
+                return -13; // EACCES: PROT_READ needs a readable fd
+            }
+            // Eager copy: read the file slice now (zero past
+            // EOF) into a frame-backed buffer — a shared library
+            // is far too large for the kernel heap.
+            let mut data = match FrameBuf::new_zeroed(b as usize) {
+                Some(d) => d,
+                None => return ERR_ENOMEM,
+            };
+            match crate::storage::fs_read(&mut handle, g, data.as_mut_slice()) {
+                Ok(_) => sys_mmap_at(a, b, c, fixed, Some(data.as_slice())),
+                Err(err) => err.errno(),
+            }
+        }
+        26 => {
+            // msync(addr, len, flags): private mappings are never
+            // written back, so this is a range check + no-op.
+            if a >= USER_MMAP_BASE && a < USER_STACK_GUARD {
+                0
+            } else {
+                ERR_EINVAL
+            }
         }
         10 => sys_mprotect(a, b, c),                 // mprotect
         11 => sys_munmap(a, b),                      // munmap
@@ -8030,8 +8177,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.14.0",
-                "MuseOS 0.14.0 musl+net+smp+pthread",
+                "0.15.0",
+                "MuseOS 0.15.0 musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -8442,6 +8589,18 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                 ERR_EFAULT
             }
         }
+        324 => {
+            // membarrier(cmd, flags, cpu): QUERY (cmd 0) reports
+            // no supported commands; ld-musl/dlopen then falls
+            // back to plain atomics, which is correct here since
+            // user page tables are only changed with TLB
+            // shootdowns. Other commands are EINVAL.
+            if a == 0 {
+                0
+            } else {
+                ERR_EINVAL
+            }
+        }
         334 => ERR_ENOSYS, // rseq
         n => {
             crate::klog!("[linux] unknown syscall {} -> ENOSYS", n);
@@ -8480,7 +8639,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         },
         SYS_STAT => match copy_path_from_user(f.rdi) {
             Ok(path) => match crate::storage::fs_stat(&path) {
-                Ok((size, is_dir)) => write_stat(f.rsi, size, is_dir),
+                Ok((size, is_dir, _ino)) => write_stat(f.rsi, size, is_dir),
                 Err(e) => e.errno(),
             },
             Err(e) => e,
@@ -8714,20 +8873,48 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
     }
 }
 
-/// Load a validated ELF image into a fresh user address space.
-/// Segments are mapped page by page with their own W^X permissions;
-/// bss (memsz > filesz) is zero-filled because frames start zeroed.
-/// The initial stack carries argc/argv/envp/auxv (System V style).
-fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static str> {
-    let img = crate::elf::parse(bytes, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)?;
-    let mut frames = alloc::vec::Vec::new();
-    let build = |frames: &mut alloc::vec::Vec<u64>| -> Option<UserSpace> {
-        let pml4 = new_user_pml4(frames)?;
-        // Pages already mapped by an earlier segment (shared page):
-        // (va, frame, flags). Permission mismatch on a shared page is
-        // rejected rather than silently widened.
-        let mut mapped: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec::Vec::new();
-        for seg in img.segments[..img.count].iter() {
+/// Resolve a PT_INTERP path on the FAT disk. The path is tried
+/// as-is first ("/lib/ld-musl-x86_64.so.1" -> LIB/ld-musl-...,
+/// case-insensitive LFN match), then the basename under /lib and
+/// at the root, so a disk with the interpreter in either place
+/// boots dynamic programs.
+fn load_interpreter(path: &str) -> Result<FrameBuf, &'static str> {
+    const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let candidates = [
+        alloc::string::String::from(path),
+        alloc::format!("/lib/{}", base),
+        alloc::string::String::from(base),
+    ];
+    for cand in candidates.iter() {
+        if let Ok(bytes) = read_disk_file(cand, MAX_ELF_BYTES) {
+            crate::klog!(
+                "[elf] interpreter {} -> {} ({} bytes)",
+                path,
+                cand,
+                bytes.len()
+            );
+            return Ok(bytes);
+        }
+    }
+    crate::klog!("[elf] interpreter {} not found on disk", path);
+    Err("interpreter not found")
+}
+
+/// Map one validated ELF image's segments into `pml4`. Segments
+/// are mapped page by page with their own W^X permissions; bss
+/// (memsz > filesz) is zero-filled because frames start zeroed.
+/// `mapped` tracks pages shared between segments (or images):
+/// (va, frame, flags); a permission mismatch on a shared page is
+/// rejected rather than silently widened.
+fn map_elf_segments(
+    pml4: u64,
+    frames: &mut alloc::vec::Vec<u64>,
+    bytes: &[u8],
+    img: &crate::elf::ElfImage,
+    mapped: &mut alloc::vec::Vec<(u64, u64, u64)>,
+) -> Option<()> {
+    for seg in img.segments[..img.count].iter() {
             let mut flags = 0u64;
             if seg.flags & 2 != 0 {
                 flags |= PTE_W;
@@ -8780,17 +8967,62 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
                 if seg.flags & 2 != 0 { "W" } else { "-" },
                 if seg.flags & 1 != 0 { "X" } else { "-" }
             );
+    }
+    Some(())
+}
+
+/// Load a validated ELF image into a fresh user address space.
+/// With PT_INTERP (dynamic linking, 0.15.0) the interpreter
+/// (ld-musl) is loaded as a second image at INTERP_BASE and
+/// entered first, with AT_BASE/AT_ENTRY/AT_PHDR describing the
+/// pair the way Linux does; ld-musl then resolves DT_NEEDED
+/// libraries itself through file mmap. The initial stack carries
+/// argc/argv/envp/auxv (System V style).
+fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static str> {
+    let img = crate::elf::parse(bytes, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)?;
+    // The 8 MiB span cap keeps the main image below INTERP_BASE.
+    let interp = match &img.interp {
+        Some(interp) => {
+            let ibytes = load_interpreter(interp.as_str())?;
+            let iimg = crate::elf::parse(
+                ibytes.as_slice(),
+                INTERP_BASE,
+                USER_MMAP_BASE,
+                ELF_MAX_SPAN,
+            )?;
+            if iimg.interp.is_some() {
+                return Err("interpreter itself has PT_INTERP");
+            }
+            if !iimg.is_dyn || !iimg.has_dynamic {
+                return Err("interpreter is not a dynamic PIE");
+            }
+            Some((ibytes, iimg))
+        }
+        None => None,
+    };
+    let linux = (img.is_dyn && img.has_dynamic) || interp.is_some();
+    let mut frames = alloc::vec::Vec::new();
+    let build = |frames: &mut alloc::vec::Vec<u64>| -> Option<UserSpace> {
+        let pml4 = new_user_pml4(frames)?;
+        let mut mapped: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec::Vec::new();
+        map_elf_segments(pml4, frames, bytes, &img, &mut mapped)?;
+        if let Some((ibytes, iimg)) = &interp {
+            map_elf_segments(pml4, frames, ibytes.as_slice(), iimg, &mut mapped)?;
         }
         let stack = map_user_stack(pml4, frames)?;
         // Initial stack: argv/envp strings near the top, then the
         // argc/argv/envp/auxv block, 16-byte aligned. Everything
         // must fit in the top stack page. The auxv carries what a
         // musl static PIE needs to self-relocate and initialise
-        // TLS: AT_PHDR/PHENT/PHNUM, AT_PAGESZ, AT_RANDOM (stack
-        // canary), AT_HWCAP, AT_ENTRY, uid/gid (all zero).
-        let linux = img.is_dyn && img.has_dynamic;
+        // TLS, and what ld-musl needs for a dynamic program:
+        // AT_PHDR/PHENT/PHNUM (main program), AT_BASE (interpreter
+        // load base, 0 for static), AT_ENTRY (main entry),
+        // AT_PAGESZ, AT_RANDOM (stack canary), AT_HWCAP,
+        // AT_EXECFN, AT_SECURE=0, uid/gid (all zero; their mere
+        // presence is what makes musl treat the process as
+        // non-secure and honour LD_LIBRARY_PATH).
         let env: &[&str] = if linux {
-            &["HOME=/", "PATH=/", "MUSEOS=0.14"]
+            &["HOME=/", "PATH=/", "MUSEOS=0.15", "LD_LIBRARY_PATH=/lib"]
         } else {
             &[]
         };
@@ -8846,21 +9078,28 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         str_vas.reverse();
         // auxv pairs (type, value), terminated by AT_NULL.
         let hwcap = cpuid(1, 0).3 as u64; // leaf 1 EDX feature bits
-        let auxv: [(u64, u64); 14] = [
-            (3, img.phdr_va),        // AT_PHDR
+        let (at_base, entry) = match &interp {
+            Some((_, iimg)) => (iimg.load_base, iimg.entry),
+            None => (0, img.entry), // static PIE: AT_BASE 0 = self
+        };
+        let execfn_va = str_vas.first().copied().unwrap_or(0);
+        let auxv: [(u64, u64); 16] = [
+            (3, img.phdr_va),        // AT_PHDR (main program)
             (4, img.phentsize),      // AT_PHENT
             (5, img.phnum),          // AT_PHNUM
             (6, FRAME_SIZE),         // AT_PAGESZ
-            (7, 0),                  // AT_BASE (static PIE: self)
+            (7, at_base),            // AT_BASE (interpreter base)
             (8, 0),                  // AT_FLAGS
-            (9, img.entry),          // AT_ENTRY
+            (9, img.entry),          // AT_ENTRY (main entry)
             (11, 0),                 // AT_UID
             (12, 0),                 // AT_EUID
             (13, 0),                 // AT_GID
             (14, 0),                 // AT_EGID
             (16, hwcap),             // AT_HWCAP
             (17, 100),               // AT_CLKTCK
+            (23, 0),                 // AT_SECURE
             (25, random_va),         // AT_RANDOM
+            (31, execfn_va),         // AT_EXECFN
         ];
         // Slots: argc, argv[..], NULL, envp[..], NULL, auxv, AT_NULL.
         let n_slots = 1 + str_vas.len() + 1 + env_vas.len() + 1 + auxv.len() * 2 + 2;
@@ -8886,15 +9125,28 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
                 *dst.add(i) = *v;
             }
         }
-        let brk_max = (img.brk_base + BRK_MAX_SIZE).min(USER_MMAP_BASE);
+        // brk grows after the main image, but never into the
+        // interpreter image (dynamic) or the mmap region.
+        let brk_ceiling = if interp.is_some() {
+            INTERP_BASE
+        } else {
+            USER_MMAP_BASE
+        };
+        let brk_max = (img.brk_base + BRK_MAX_SIZE).min(brk_ceiling);
         crate::klog!(
-            "[elf] loaded: entry={:#x} segments={} dyn={} brk={:#x}..{:#x} rsp={:#x}",
-            img.entry, img.count, img.is_dyn, img.brk_base, brk_max, rsp
+            "[elf] loaded: entry={:#x} segments={} dyn={} interp={} brk={:#x}..{:#x} rsp={:#x}",
+            entry,
+            img.count,
+            img.is_dyn,
+            interp.is_some(),
+            img.brk_base,
+            brk_max,
+            rsp
         );
         Some(UserSpace {
             cr3: pml4,
             frames: core::mem::take(frames),
-            entry: img.entry,
+            entry,
             rsp,
             brk_base: img.brk_base,
             brk_cur: img.brk_base,
@@ -8904,7 +9156,7 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
             fds: None,
             fork_regs: None,
             fs_base: 0,
-            linux_abi: img.is_dyn && img.has_dynamic,
+            linux_abi: linux,
             shared: None,
             settid_ptr: 0,
             clear_tid: 0,
@@ -9019,15 +9271,30 @@ fn sys_brk(new_brk: u64) -> i64 {
 /// raise it later, which is how musl's mallocng reserves groups);
 /// W+X rejected (W^X).
 fn sys_mmap(len: u64, prot: u64) -> i64 {
-    sys_mmap_at(0, len, prot, false)
+    sys_mmap_at(0, len, prot, false, None)
 }
 
-/// mmap with an optional fixed address (Linux MAP_FIXED). The VA
-/// range is reserved under the process lock (bump advance is
-/// atomic across threads); pages are mapped outside the lock and
-/// frame ownership is recorded under it again. A failed mapping
-/// leaks the reserved VA range (bump allocator, documented).
-fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
+/// mmap with an optional fixed address (Linux MAP_FIXED) and
+/// optional file contents (MAP_PRIVATE file mapping: `file` holds
+/// the bytes starting at the mapping offset, already read from
+/// disk by the caller; short reads and the tail past EOF stay
+/// zero — eager copy, no page cache or demand paging, which is
+/// exactly what ld-musl needs to map shared libraries).
+/// MAP_FIXED replaces any existing mapping in the range, like
+/// Linux; ld-musl relies on this to remap each PT_LOAD segment
+/// over its initial whole-file reservation. The VA range is
+/// reserved under the process lock (bump advance is atomic
+/// across threads); pages are mapped outside the lock and frame
+/// ownership is recorded under it again. A failed mapping leaks
+/// the reserved VA range (bump allocator, documented), and a
+/// failed MAP_FIXED does not restore the replaced mapping.
+fn sys_mmap_at(
+    addr: u64,
+    len: u64,
+    prot: u64,
+    fixed: bool,
+    file: Option<&[u8]>,
+) -> i64 {
     if len == 0 || len > MMAP_MAX_LEN || prot & !0b111 != 0 {
         return ERR_EINVAL;
     }
@@ -9076,6 +9343,24 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
     if prot & 4 == 0 {
         flags |= PTE_NX;
     }
+    if fixed {
+        // MAP_FIXED: drop whatever was mapped in the range first
+        // (ld-musl remaps segments over its reservation this way).
+        let mut replaced = alloc::vec::Vec::new();
+        let mut va = next;
+        while va < end {
+            if let Some(f) = unmap_user_page(cr3, va) {
+                replaced.push(f);
+            }
+            va += FRAME_SIZE;
+        }
+        if !replaced.is_empty() {
+            proc.with(|d| d.frames.retain(|f| !replaced.contains(f)));
+            // Sibling threads may hold stale TLB entries.
+            tlb_shootdown(u64::MAX);
+            free_user_frames(&replaced);
+        }
+    }
     let mut leaf_frames = alloc::vec::Vec::new();
     let mut table_frames = alloc::vec::Vec::new();
     let mut va = next;
@@ -9086,6 +9371,19 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
                 if map_user_page(cr3, va, f, flags, &mut table_frames).is_none() {
                     ok = false;
                     break;
+                }
+                if let Some(data) = file {
+                    let off = (va - next) as usize;
+                    if off < data.len() {
+                        let n = (data.len() - off).min(FRAME_SIZE as usize);
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                data.as_ptr().add(off),
+                                f as *mut u8,
+                                n,
+                            );
+                        }
+                    }
                 }
             }
             None => {
@@ -9111,8 +9409,12 @@ fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool) -> i64 {
         d.frames.extend_from_slice(&table_frames);
     });
     crate::klog!(
-        "[user] mmap {:#x} len={} prot={} ({} pages)",
-        next, len, prot, pages
+        "[user] mmap {:#x} len={} prot={} ({} pages{})",
+        next,
+        len,
+        prot,
+        pages,
+        if file.is_some() { ", file" } else { "" }
     );
     next as i64
 }
@@ -9315,13 +9617,13 @@ pub fn exec_file(path: &str, args: &[&str]) -> Result<usize, &'static str> {
     }
     reap_finished();
     const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
-    let bytes = crate::storage::read_file(path, MAX_ELF_BYTES)?;
+    let bytes = read_disk_file(path, MAX_ELF_BYTES)?;
     crate::klog!("[exec] {} ({} bytes) from FAT disk", path, bytes.len());
     let base = path.rsplit('/').next().unwrap_or(path);
     let mut argv: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
     argv.push(base);
     argv.extend_from_slice(args);
-    let space = build_elf_space(&bytes, &argv)?;
+    let space = build_elf_space(bytes.as_slice(), &argv)?;
     // Task names are &'static str; leak a short copy of the base
     // name (bounded, a few bytes per exec — acceptable for a shell).
     let short: alloc::string::String = base

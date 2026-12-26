@@ -12,6 +12,9 @@ FAT16 파일시스템 이미지를 직접 써서 macOS와 Linux에서 똑같이 
     /long-name.txt    LFN(긴 파일 이름) 테스트 파일
     /BIN/HELLO.ELF    서브디렉터리 안의 복사본
     /BIN/NOTE.TXT     서브디렉터리 텍스트
+    /DYNHELLO.ELF 등  동적 링크 musl 데모 (PT_INTERP ld-musl)
+    /LIB/ld-musl-x86_64.so.1, /LIB/libc.so, /LIB/libfoo.so
+                      동적 링커 + 공유 라이브러리 (LFN)
 
 사용법:
     python3 tools/mkdisk.py <hello.elf> [filedemo.elf] [sh.elf] [tools.elf] <출력 이미지> [--size-mib 16]
@@ -60,6 +63,9 @@ Try:
                       seq 20 | wc      C wc in a pipeline
                       netdemo          C sockets: DNS + HTTP + loopback
                       threads          C pthread: mutex/condvar/barrier
+                      dynhello         dynamic musl + dlopen + file mmap
+                      dynfoo           DT_NEEDED libfoo.so from /lib
+                      dynbar           missing libbar.so: ld-musl error
   net / ping 10.0.2.2 / nslookup example.com / httpget example.com
 """
 
@@ -286,6 +292,12 @@ def main(argv):
     parser.add_argument("--wc", help="musl C wc ELF (WC.ELF)")
     parser.add_argument("--netdemo", help="musl C sockets demo ELF (NETDEMO.ELF)")
     parser.add_argument("--threads", help="musl pthread demo ELF (THREADS.ELF)")
+    parser.add_argument("--dynhello", help="dynamic musl demo ELF (DYNHELLO.ELF)")
+    parser.add_argument("--dynfoo", help="dynamic libfoo demo ELF (DYNFOO.ELF)")
+    parser.add_argument("--dynbar", help="missing-library demo ELF (DYNBAR.ELF)")
+    parser.add_argument("--libfoo", help="libfoo.so for /LIB/libfoo.so")
+    parser.add_argument("--libc", help="musl libc.so for /LIB/libc.so")
+    parser.add_argument("--ldmusl", help="ld-musl for /LIB/ld-musl-x86_64.so.1")
     parser.add_argument("--size-mib", type=int, default=16,
                         help="이미지 크기 MiB (기본 16)")
     args = parser.parse_args(argv)
@@ -320,6 +332,12 @@ def main(argv):
         wc = read_input(args.wc) if args.wc else None
         netdemo = read_input(args.netdemo) if args.netdemo else None
         threads = read_input(args.threads) if args.threads else None
+        dynhello = read_input(args.dynhello) if args.dynhello else None
+        dynfoo = read_input(args.dynfoo) if args.dynfoo else None
+        dynbar = read_input(args.dynbar) if args.dynbar else None
+        libfoo = read_input(args.libfoo) if args.libfoo else None
+        libc = read_input(args.libc) if args.libc else None
+        ldmusl = read_input(args.ldmusl) if args.ldmusl else None
     except (OSError, ValueError) as e:
         print("mkdisk: %s" % e, file=sys.stderr)
         return 1
@@ -348,6 +366,24 @@ def main(argv):
         tree.append(Node("NETDEMO.ELF", data=netdemo))
     if threads is not None:
         tree.append(Node("THREADS.ELF", data=threads))
+    if dynhello is not None:
+        tree.append(Node("DYNHELLO.ELF", data=dynhello))
+    if dynfoo is not None:
+        tree.append(Node("DYNFOO.ELF", data=dynfoo))
+    if dynbar is not None:
+        tree.append(Node("DYNBAR.ELF", data=dynbar))
+    lib_children = []
+    if ldmusl is not None:
+        lib_children.append(Node("ld-musl-x86_64.so.1", data=ldmusl,
+                                 long_name="ld-musl-x86_64.so.1"))
+    if libc is not None:
+        lib_children.append(Node("libc.so", data=libc,
+                                 long_name="libc.so"))
+    if libfoo is not None:
+        lib_children.append(Node("libfoo.so", data=libfoo,
+                                 long_name="libfoo.so"))
+    if lib_children:
+        tree.append(Node("LIB", children=lib_children))
     tree += [
         Node("BIN", children=[
             Node("HELLO.ELF", data=hello),

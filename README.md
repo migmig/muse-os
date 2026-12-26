@@ -1,4 +1,4 @@
-# MuseOS 0.14.0 — Rust로 만든 진짜 커널
+# MuseOS 0.15.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -138,6 +138,41 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    생산자/소비자·TLS 격리·barrier·detached·trylock EBUSY·
    timedwait ETIMEDOUT까지 17개 검사를 셉니다.
 
+13. **동적 링킹 (ld-musl)**: PT_INTERP가 있는 동적 링크 musl
+   프로그램이 실제로 돕니다. 커널 ELF 로더가 인터프리터 경로를
+   디스크에서 찾아(경로 그대로 → `/lib/<basename>` → 루트
+   `<basename>` 순, 대소문자 무시 LFN 매칭) 메인 이미지와 함께
+   같은 주소 공간에 매핑합니다: 메인 이미지는 윈도우 시작,
+   인터프리터는 +8MiB(`0x8000800000`), 진입점은 인터프리터
+   엔트리이고 auxv에 AT_PHDR/PHENT/PHNUM(메인 프로그램),
+   AT_BASE(인터프리터 로드 베이스), AT_ENTRY(메인 엔트리),
+   AT_EXECFN, AT_SECURE=0, uid/gid가 들어갑니다. 인터프리터
+   자체는 PT_INTERP 없는 동적 PIE여야 합니다. 디스크 `/LIB`에
+   `ld-musl-x86_64.so.1`과 `libc.so`(같은 musl 빌드 산출물,
+   각각 약 780KiB)와 직접 만든 `libfoo.so`가 LFN으로 들어갑니다.
+   ld-musl은 DT_NEEDED를 자기 자신(libc.so)과
+   LD_LIBRARY_PATH=/lib(커널이 주는 고정 환경) 및 기본 경로
+   `/lib:/usr/local/lib:/usr/lib`에서 해결하고, 공유 라이브러리를
+   파일 `mmap(MAP_PRIVATE)` + `MAP_FIXED` 세그먼트 재매핑으로
+   올립니다. 그래서 Linux 레이어에 파일 mmap이 생겼습니다:
+   내용을 즉시 복사하는 eager copy(페이지 캐시·수요 페이징
+   없음, EOF 뒤는 0으로 읽힘 — SIGBUS 없음, 쓰기는 파일로
+   돌아가지 않음), MAP_FIXED는 기존 매핑을 교체, 힌트 주소는
+   무시(bump 할당), 매핑당 상한 4MiB, W^X 유지, `msync`는
+   범위 검사 후 no-op입니다. 파일 MAP_SHARED는 ENODEV로
+   명시적으로 거부합니다. 큰 파일(ELF/인터프리터/mmap 복사본)은
+   2MiB 커널 힙이 아니라 프레임 버퍼에 읽어 힙 고갈 패닉을
+   막고, 실패하면 ENOMEM/exec 오류로 돌아갑니다. st_ino는
+   디렉터리 엔트리 위치에서 만들어 파일마다 다릅니다
+   (ld-musl이 (st_dev, st_ino)로 이미 로드한 라이브러리를
+   구분하므로 필수). 데모: `dynhello`(libc.so만 링크,
+   printf/malloc + dlopen/dlsym/dlclose + 없는 라이브러리
+   dlerror + 파일 mmap, 검사 16개), `dynfoo`(DT_NEEDED
+   libfoo.so: PLT 호출·생성자·전역 변수 양방향·라이브러리 안
+   TLS, 검사 7개), `dynbar`(일부러 디스크에 없는 libbar.so
+   링크: ld-musl 오류 메시지와 종료 코드 127로 우아하게 실패,
+   셸은 생존).
+
 ## 명령어
 
 `help` `about` `version` `info` `mem`(메모리 맵·프레임 통계)
@@ -248,6 +283,13 @@ argv[0]로 분기)이며, `.ELF` 접미사와 대소문자는 생략 가능합�
 100000과 condvar 순서 검사가 동기화 정확성을 증명합니다.
 `SMP=1`에서도 같은 결과가 나와야 합니다.
 
+동적 링킹 확인법: `sh` 안에서 `ls LIB`로
+ld-musl-x86_64.so.1/libc.so/libfoo.so를 확인하고, `dynhello`가
+`dynhello: PASS 16/16 checks passed`, `dynfoo`가
+`dynfoo: PASS 7/7 checks passed`를 찍는지 봅니다. `dynbar`는
+`Error loading shared library libbar.so: ...` 뒤에
+`[sh] exit code 127`로 끝나고 셸 프롬프트가 돌아와야 합니다.
+
 ## 시스템 콜 ABI
 
 `syscall` 명령 사용. `rax`=번호, `rdi`/`rsi`/`rdx`=인자,
@@ -320,7 +362,8 @@ EOF/EPIPE가 전달됩니다. fork로 상속한 파일 fd는 오프셋이 복사
 
 Linux 호환 레이어 (musl 프로세스 전용): read/write, open/openat,
 close, stat/lstat/fstat/newfstatat(Linux struct stat 144바이트),
-poll, lseek, mmap(익명 전용, MAP_FIXED 포함)/mprotect/munmap/brk,
+poll, lseek, mmap(익명 + 파일 MAP_PRIVATE eager copy, MAP_FIXED
+교체 포함; 파일 MAP_SHARED는 ENODEV)/mprotect/munmap/brk/msync,
 rt_sigaction(받아서 무시 — 시그널 전달 없음)/
 rt_sigprocmask(스레드별 마스크 저장·이전 값 반환),
 ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
@@ -329,7 +372,7 @@ nanosleep, getpid(tgid)/getppid/gettid,
 clone(CLONE_THREAD = pthread 스레드, SIGCHLD 형태 = fork,
 CLONE_VM만 있는 형태는 ENOSYS)/fork/vfork/execve(envp 무시,
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.14.0"),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.15.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -345,8 +388,10 @@ prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
 암호용 아님), /dev/null·/dev/zero, 커널이 현재 네트워크 설정으로
 생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용).
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
-환경 변수는 HOME=/, PATH=/, MUSEOS=0.14가 들어갑니다.
-mremap은 ENOMEM, ftruncate·파일 mmap·socketpair는 미지원입니다.
+환경 변수는 HOME=/, PATH=/, MUSEOS=0.15, LD_LIBRARY_PATH=/lib가
+들어갑니다(execve의 envp는 여전히 무시 — 고정 환경).
+mremap은 ENOMEM, ftruncate·파일 MAP_SHARED·membarrier(QUERY만
+"지원 없음" 응답)·socketpair는 미지원입니다.
 
 유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
 검증한 뒤 물리 주소로 복사합니다. 커널 포인터를 넘기면 폴트가 아니라
@@ -357,13 +402,19 @@ mremap은 ENOMEM, ftruncate·파일 mmap·socketpair는 미지원입니다.
 
 - `0x8000000000`~ ELF 세그먼트 (text R-X, rodata R, data/bss RW+NX)
   또는 내장 asm 블롭 코드 페이지 (R-X)
-- 이미지 끝 ~ +4MiB `brk` 힙 (RW, NX, 페이지 단위 성장/축소, 0으로 채움)
-- `0x8010000000`~ 익명 `mmap` 영역 (스택 가드 전까지 bump 할당)
+- 이미지 끝 ~ +4MiB `brk` 힙 (RW, NX, 페이지 단위 성장/축소, 0으로 채움;
+  동적 프로그램은 인터프리터 영역 앞에서 멈춤)
+- `0x8000800000`~ PT_INTERP 인터프리터(ld-musl) 이미지 (동적 프로그램만)
+- `0x8010000000`~ `mmap` 영역 (익명 + 파일 MAP_PRIVATE, 스택 가드
+  전까지 bump 할당, MAP_FIXED는 기존 매핑 교체)
 - `0x801FF7000` 가드 페이지 (미매핑)
 - `0x801FF8000`~`0x8020000000` 스택 8페이지 (RW, NX, user)
 
 ELF 로더 검증: ELF64/리틀엔디언/x86-64, ET_EXEC/ET_DYN(PIE는 로드
-바이어스 재배치), PT_INTERP 거부, 프로그램 헤더·세그먼트 파일 범위,
+바이어스 재배치), PT_INTERP는 최대 1개·128바이트 이하의 인쇄 가능
+ASCII 경로만 허용하고 인터프리터를 디스크에서 찾아 함께 매핑
+(인터프리터가 또 PT_INTERP를 가지면 거부, 없으면 execve -ENOENT),
+프로그램 헤더·세그먼트 파일 범위,
 filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거부,
 진입점이 실행 가능 세그먼트 안인지, 세그먼트 겹침 거부. 어느 하나라도
 어긋나면 패닉 없이 오류로 거부합니다 (`elfbad`로 확인 가능).
@@ -418,9 +469,14 @@ make help     # 도움말
 
 C 프로그램(musl)은 `tools/build-musl.sh`가 빌드합니다: musl 1.2.5
 릴리스를 내려받아 SHA-256을 검증하고, `userland/c/.musl/` 캐시에
-한 번만 빌드한 뒤(git에 넣지 않음) `userland/c/*.c`를 정적 PIE로
-링크합니다. `musl-gcc -static-pie`는 스펙이 항상 -dynamic-linker를
-붙여 PT_INTERP가 생기므로, rcrt1.o로 직접 링크합니다. Linux
+한 번만 빌드한 뒤(git에 넣지 않음) 정적 PIE 데모와 동적 링크
+데모를 함께 만듭니다. musl은 공유 라이브러리 포함으로 빌드해
+`libc.so`(=ld-musl)를 디스크 `/LIB`에 넣고, 동적 데모는
+`-dynamic-linker /lib/ld-musl-x86_64.so.1`로 링크합니다.
+정적 PIE는 `musl-gcc -static-pie` 스펙이 항상 -dynamic-linker를
+붙여 PT_INTERP가 생기므로 rcrt1.o로 직접 링크합니다. 직접 만든
+`libfoo.so`도 함께 빌드해 `/LIB`에 넣고, `libbar.so`는 일부러
+디스크에 넣지 않아 `dynbar`의 누락 오류 경로를 만듭니다. Linux
 x86_64 + gcc가 필요하고, 그 외 환경(macOS 등)에서는 경고 후
 건너뛰어 커널·Rust 유저랜드만 빌드되며 디스크에 C ELF가 빠집니다
 (macOS에서 C 빌드는 검증하지 못했습니다). musl 캐시를 지우려면
@@ -477,18 +533,21 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   내장되고 `SH.ELF`로 디스크에도 들어갑니다
 - `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
   argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
-- `userland/c/` — C 데모 5개 (helloc/cfile/wc/netdemo/threads).
-  musl 1.2.5 정적 PIE로 링크돼 HELLOC/CFILE/WC/NETDEMO/
-  THREADS.ELF로 디스크에 들어갑니다.
+- `userland/c/` — C 데모 8개: 정적 PIE 5개
+  (helloc/cfile/wc/netdemo/threads)와 동적 링크 3개
+  (dynhello/dynfoo/dynbar) + 공유 라이브러리 소스
+  (foo.c/foo.h → libfoo.so, bar.c → 디스크에 넣지 않는
+  libbar.so). 디스크에 HELLOC/CFILE/WC/NETDEMO/THREADS/
+  DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
+  libc.so, libfoo.so)로 들어갑니다.
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
-  SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO/THREADS.ELF,
-  README.TXT,
-  long-name.txt, BIN/)를
-  만드는 Python 스크립트
+  SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO/THREADS/
+  DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
+  README.TXT, long-name.txt, BIN/)를 만드는 Python 스크립트
 
 ## 한계 (아직 없는 것)
 
@@ -505,8 +564,10 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   한 태스크). GUI 상태 읽기의 일부(`mouse` 명령 등)는 셸 태스크
   전용이라는 전제로 락 없이 읽습니다
 - fork는 COW 없이 주소 공간 전체를 복사합니다(최대 32MiB 윈도우).
-  시그널·프로세스 그룹·작업 제어·cwd 없음, 동적 링킹 없음.
-  ELF는 정적 ET_EXEC/ET_DYN만, 유저 힙은 brk 최대 4MiB.
+  시그널·프로세스 그룹·작업 제어·cwd 없음.
+  ELF는 ET_EXEC/ET_DYN(정적 PIE + PT_INTERP 동적 링크),
+  메인/인터프리터 이미지 span 각 8MiB 상한, 유저 힙은 brk
+  최대 4MiB.
   태스크 테이블 32개가 동시 프로세스 수 상한이고, 파이프는
   16개·각 4KiB입니다. 블로킹은 wait 큐가 아니라 10ms sleep 폴링이라
   파이프 처리량에 타이머 입자가 묻습니다. 유저 셸은 따옴표·글롭·
@@ -525,8 +586,13 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
   시그널 전달이 없어 pthread_kill/pthread_cancel과 robust
   mutex, 우선순위/스케줄링 정책(pthread_setschedparam)은
-  동작하지 않고, 동적 링킹, 파일 mmap, posix_spawn(CLONE_VM
-  단독), cwd/dirfd 상대 경로가 없습니다. futex는 private
+  동작하지 않고, 파일 MAP_SHARED, posix_spawn(CLONE_VM
+  단독), cwd/dirfd 상대 경로가 없습니다. 파일 mmap은 eager
+  copy라 페이지 캐시·수요 페이징·파일과의 일관성이 없고
+  (EOF 뒤는 SIGBUS 대신 0), 매핑당 4MiB 상한과 힌트 주소
+  무시, 실패한 MAP_FIXED는 교체된 옛 매핑을 복원하지
+  않습니다. execve envp를 무시해 LD_LIBRARY_PATH를 바꿀 수
+  없습니다(고정 /lib). futex는 private
   전용이라 프로세스 간 공유 futex는 안 되고, 스레드 상한은
   태스크 테이블 32개를 셸·idle·netd와 나눠 쓰는 만큼입니다.
   비리더 스레드가 execve하면 tgid가 바뀌지 않습니다(Linux와
@@ -546,5 +612,5 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 ## 다음 단계 로드맵
 
 시그널 + 작업 제어 →
-동적 링킹 또는 cwd/dirfd →
+cwd/dirfd + execve envp →
 커널 고위 주소 매핑 / 우선순위 스케줄링

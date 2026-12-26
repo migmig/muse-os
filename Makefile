@@ -27,8 +27,8 @@ SH_ELF := userland/sh.elf
 SH_SRC := userland/sh/target/$(USER_TARGET)/release/sh
 TOOLS_ELF := userland/tools.elf
 TOOLS_SRC := userland/tools/target/$(USER_TARGET)/release/tools
-C_ELFS := userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf userland/c/netdemo.elf userland/c/threads.elf
-C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c userland/c/netdemo.c userland/c/threads.c
+C_ELFS := userland/c/helloc.elf userland/c/cfile.elf userland/c/wc.elf userland/c/netdemo.elf userland/c/threads.elf userland/c/dynhello.elf userland/c/dynfoo.elf userland/c/dynbar.elf
+C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c userland/c/netdemo.c userland/c/threads.c userland/c/dynhello.c userland/c/dynfoo.c userland/c/dynbar.c userland/c/foo.c userland/c/foo.h userland/c/bar.c
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
@@ -111,6 +111,12 @@ $(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkd
 	[ -f userland/c/wc.elf ] && args="$$args --wc userland/c/wc.elf"; \
 	[ -f userland/c/netdemo.elf ] && args="$$args --netdemo userland/c/netdemo.elf"; \
 	[ -f userland/c/threads.elf ] && args="$$args --threads userland/c/threads.elf"; \
+	[ -f userland/c/dynhello.elf ] && args="$$args --dynhello userland/c/dynhello.elf"; \
+	[ -f userland/c/dynfoo.elf ] && args="$$args --dynfoo userland/c/dynfoo.elf"; \
+	[ -f userland/c/dynbar.elf ] && args="$$args --dynbar userland/c/dynbar.elf"; \
+	[ -f userland/c/libfoo.so ] && args="$$args --libfoo userland/c/libfoo.so"; \
+	[ -f userland/c/.musl/prefix/lib/libc.so ] && args="$$args --libc userland/c/.musl/prefix/lib/libc.so"; \
+	[ -f userland/c/.musl/prefix/lib/ld-musl-x86_64.so.1 ] && args="$$args --ldmusl userland/c/.musl/prefix/lib/ld-musl-x86_64.so.1"; \
 	$(PYTHON) tools/mkdisk.py $$args $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(DISK)
 
 check-rust:
@@ -215,7 +221,7 @@ clean:
 	(cd userland/filedemo && cargo clean) 2>/dev/null || rm -rf userland/filedemo/target
 	(cd userland/sh && cargo clean) 2>/dev/null || rm -rf userland/sh/target
 	(cd userland/tools && cargo clean) 2>/dev/null || rm -rf userland/tools/target
-	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS)
+	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) userland/c/libfoo.so
 
 clean-musl:
 	rm -rf userland/c/.musl
