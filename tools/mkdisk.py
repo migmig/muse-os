@@ -69,6 +69,8 @@ Try:
                       dynfoo           DT_NEEDED libfoo.so from /lib
                       dynbar           missing libbar.so: ld-musl error
                       paths            cwd/dirfd/envp checks (20)
+                      spawn            posix_spawn/rename/symlink checks
+                      spawn verify     re-check link after reboot
                       cd LIB / pwd / ls   shell cwd (0.16.0)
   net / ping 10.0.2.2 / nslookup example.com / httpget example.com
 """
@@ -297,6 +299,7 @@ def main(argv):
     parser.add_argument("--netdemo", help="musl C sockets demo ELF (NETDEMO.ELF)")
     parser.add_argument("--threads", help="musl pthread demo ELF (THREADS.ELF)")
     parser.add_argument("--paths", help="musl cwd/dirfd/envp demo ELF (PATHS.ELF)")
+    parser.add_argument("--spawn", help="musl posix_spawn/rename/symlink demo ELF (SPAWN.ELF)")
     parser.add_argument("--libbar", help="libbar.so for /ALT/libbar.so")
     parser.add_argument("--dynhello", help="dynamic musl demo ELF (DYNHELLO.ELF)")
     parser.add_argument("--dynfoo", help="dynamic libfoo demo ELF (DYNFOO.ELF)")
@@ -339,6 +342,7 @@ def main(argv):
         netdemo = read_input(args.netdemo) if args.netdemo else None
         threads = read_input(args.threads) if args.threads else None
         paths = read_input(args.paths) if args.paths else None
+        spawn = read_input(args.spawn) if args.spawn else None
         libbar = read_input(args.libbar) if args.libbar else None
         dynhello = read_input(args.dynhello) if args.dynhello else None
         dynfoo = read_input(args.dynfoo) if args.dynfoo else None
@@ -382,6 +386,8 @@ def main(argv):
         tree.append(Node("DYNBAR.ELF", data=dynbar))
     if paths is not None:
         tree.append(Node("PATHS.ELF", data=paths))
+    if spawn is not None:
+        tree.append(Node("SPAWN.ELF", data=spawn))
     if libbar is not None:
         tree.append(Node("ALT", children=[
             Node("libbar.so", data=libbar, long_name="libbar.so"),

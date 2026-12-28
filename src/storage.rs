@@ -426,6 +426,7 @@ pub enum FsError {
     NoSpace,
     Exists,
     Invalid,
+    Loop,
     TooLarge,
     Io,
     Corrupt(&'static str),
@@ -441,6 +442,7 @@ impl FsError {
             FsError::NoSpace => "no space left on device",
             FsError::Exists => "file exists",
             FsError::Invalid => "invalid argument (names must be 8.3 for create)",
+            FsError::Loop => "too many levels of symbolic links",
             FsError::TooLarge => "file too large",
             FsError::Io => "disk I/O error",
             FsError::Corrupt(why) => why,
@@ -456,6 +458,7 @@ impl FsError {
             FsError::IsDir => -21,     // EISDIR
             FsError::NotEmpty => -39,  // ENOTEMPTY
             FsError::Invalid => -22,   // EINVAL
+            FsError::Loop => -40,      // ELOOP
             FsError::TooLarge => -27,  // EFBIG
             FsError::NoSpace => -28,   // ENOSPC
         }
@@ -463,6 +466,19 @@ impl FsError {
 }
 
 type FsResult<T> = Result<T, FsError>;
+
+/// Symlink storage (0.17.0). FAT has no native symlinks, so a
+/// MuseOS symlink is a regular file carrying the hidden (0x02)
+/// and system (0x04) attributes — a combination nothing else in
+/// MuseOS creates — whose content is SYMLINK_MAGIC followed by
+/// the target path. On another OS the disk shows a hidden system
+/// file containing that text; it is not a Windows shortcut or a
+/// POSIX symlink there (documented interop limit). A file that
+/// has both attributes but no magic is treated as corrupt.
+pub const SYMLINK_MAGIC: &[u8] = b"MUSELNK1\n";
+const SYMLINK_ATTR_MASK: u8 = 0x02 | 0x04;
+const SYMLINK_ATTR: u8 = 0x20 | SYMLINK_ATTR_MASK; // archive+hidden+system
+const MAX_SYMLINK_DEPTH: usize = 8;
 
 fn io_err(_: &'static str) -> FsError {
     FsError::Io
@@ -496,6 +512,11 @@ impl FatKind {
 pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
+    /// MuseOS symlink (0.17.0): a regular file with the
+    /// hidden+system attributes whose content is
+    /// "MUSELNK1\n<target>". See SYMLINK_MAGIC below.
+    pub is_symlink: bool,
+    pub attr: u8,
     pub size: u32,
     first_cluster: u32,
     /// Cluster of the containing directory (0 = root region / FAT32
@@ -854,6 +875,8 @@ impl Fat {
             entries.push(DirEntry {
                 name,
                 is_dir: attr & 0x10 != 0,
+                is_symlink: attr & 0x10 == 0 && attr & SYMLINK_ATTR_MASK == SYMLINK_ATTR_MASK,
+                attr,
                 size: rd32(chunk, 28),
                 first_cluster: cluster_hi | rd16(chunk, 26) as u32,
                 dir_cluster: first_cluster,
@@ -864,37 +887,153 @@ impl Fat {
         Ok(entries)
     }
 
-    /// Resolve `path` ("/BIN/HELLO.ELF", "HELLO.ELF", "" or "/" for
-    /// root). Returns the entry; root is a synthetic dir entry with
-    /// first_cluster 0.
-    fn resolve(&self, blk: &mut VirtioBlk, path: &str) -> FsResult<DirEntry> {
-        let mut current = DirEntry {
-            name: String::from("/"),
-            is_dir: true,
-            size: 0,
-            first_cluster: 0,
-            dir_cluster: 0,
-            entry_off: usize::MAX,
-            lfn_off: usize::MAX,
-        };
-        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
-            if !current.is_dir {
-                return Err(FsError::NotDir);
-            }
-            let entries = self.list_dir(blk, current.first_cluster)?;
-            let found = entries.into_iter().find(|e| {
-                e.name.eq_ignore_ascii_case(part)
-                    || (part == ".." && e.name == "..")
-            });
-            match found {
-                Some(e) => {
-                    // ".." pointing at cluster 0 means root on FAT.
-                    current = e;
-                }
-                None => return Err(FsError::NotFound),
-            }
+    /// Read a symlink entry's target. The on-disk format is a
+    /// regular file with hidden+system attributes containing
+    /// SYMLINK_MAGIC + the target path (no NUL). A file with the
+    /// attributes but no magic is corrupt, not a plain file:
+    /// silently treating it as data would hide the damage.
+    fn read_link_target(&self, blk: &mut VirtioBlk, entry: &DirEntry) -> FsResult<String> {
+        if entry.size as usize <= SYMLINK_MAGIC.len() || entry.size > 1024 {
+            return Err(FsError::Corrupt("symlink file has bad size"));
         }
-        Ok(current)
+        if !self.valid_cluster(entry.first_cluster) {
+            return Err(FsError::Corrupt("symlink has invalid first cluster"));
+        }
+        let mut data = self.read_chain(blk, entry.first_cluster, 2048)?;
+        data.truncate(entry.size as usize);
+        if !data.starts_with(SYMLINK_MAGIC) {
+            return Err(FsError::Corrupt("symlink file missing MUSELNK1 magic"));
+        }
+        let target = &data[SYMLINK_MAGIC.len()..];
+        match core::str::from_utf8(target) {
+            Ok(t) if !t.is_empty() && !t.contains('\0') => Ok(String::from(t)),
+            _ => Err(FsError::Corrupt("symlink target is not valid UTF-8")),
+        }
+    }
+
+    /// Resolve `path` following symlinks in every component,
+    /// including the final one. Root is a synthetic dir entry
+    /// with first_cluster 0.
+    fn resolve(&self, blk: &mut VirtioBlk, path: &str) -> FsResult<DirEntry> {
+        self.resolve_mode(blk, path, true)
+    }
+
+    /// Resolve `path` following symlinks in parent components
+    /// only; the final component is returned as-is (lstat,
+    /// readlink, unlink, rename semantics).
+    fn resolve_nofollow(&self, blk: &mut VirtioBlk, path: &str) -> FsResult<DirEntry> {
+        self.resolve_mode(blk, path, false)
+    }
+
+    fn resolve_mode(
+        &self,
+        blk: &mut VirtioBlk,
+        path: &str,
+        follow_final: bool,
+    ) -> FsResult<DirEntry> {
+        Ok(self.resolve_mode_path(blk, path, follow_final)?.0)
+    }
+
+    /// Like resolve_mode, plus the canonical absolute path of
+    /// the resolved entry (symlinks expanded, caller's
+    /// spelling per component). Open handles remember this so dirfd/fchdir
+    /// through a symlinked directory land in the real place.
+    fn resolve_mode_path(
+        &self,
+        blk: &mut VirtioBlk,
+        path: &str,
+        follow_final: bool,
+    ) -> FsResult<(DirEntry, String)> {
+        // Component stack, rewritten in place when a symlink is
+        // followed: the target's components replace the link
+        // component and resolution restarts from the root (for
+        // absolute targets) or from the link's parent directory
+        // path (relative targets). ".." is handled lexically
+        // against the accumulated path, clamped at the root;
+        // the on-disk "." / ".." entries are never consulted,
+        // which keeps symlink + ".." semantics physical enough
+        // for a single-volume FAT (documented).
+        let mut comps: Vec<String> = path
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect();
+        let mut links_followed = 0usize;
+        'restart: loop {
+            let mut current = DirEntry {
+                name: String::from("/"),
+                is_dir: true,
+                is_symlink: false,
+                attr: 0x10,
+                size: 0,
+                first_cluster: 0,
+                dir_cluster: 0,
+                entry_off: usize::MAX,
+                lfn_off: usize::MAX,
+            };
+            // Canonical path of `current` (for relative targets).
+            let mut cur_path: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < comps.len() {
+                let part = comps[i].clone();
+                if part == "." {
+                    i += 1;
+                    continue;
+                }
+                if part == ".." {
+                    cur_path.pop();
+                    // Re-resolve the shortened path from scratch;
+                    // it contains no ".." and any symlinks in it
+                    // were already followed to get here, but a
+                    // fresh walk is simpler and always correct.
+                    let mut rest: Vec<String> = cur_path.clone();
+                    rest.extend_from_slice(&comps[i + 1..]);
+                    comps = rest;
+                    continue 'restart;
+                }
+                if !current.is_dir {
+                    return Err(FsError::NotDir);
+                }
+                let entries = self.list_dir(blk, current.first_cluster)?;
+                let found = entries
+                    .into_iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&part));
+                let entry = match found {
+                    Some(e) => e,
+                    None => return Err(FsError::NotFound),
+                };
+                let is_final = comps[i + 1..].iter().all(|c| c == ".");
+                if entry.is_symlink && (!is_final || follow_final) {
+                    links_followed += 1;
+                    if links_followed > MAX_SYMLINK_DEPTH {
+                        return Err(FsError::Loop);
+                    }
+                    let target = self.read_link_target(blk, &entry)?;
+                    let mut rest: Vec<String> = Vec::new();
+                    if !target.starts_with('/') {
+                        rest.extend(cur_path.iter().cloned());
+                    }
+                    rest.extend(
+                        target
+                            .split('/')
+                            .filter(|p| !p.is_empty())
+                            .map(String::from),
+                    );
+                    rest.extend_from_slice(&comps[i + 1..]);
+                    comps = rest;
+                    continue 'restart;
+                }
+                // Keep the caller's spelling (FAT lookup is
+                // case-insensitive; cwd echoes input, so
+                // chdir("/lib") reports "/lib", not "/LIB").
+                // Symlink-target components keep target spelling.
+                cur_path.push(part.clone());
+                current = entry;
+                i += 1;
+            }
+            let canon = alloc::format!("/{}", cur_path.join("/"));
+            return Ok((current, canon));
+        }
     }
     // -----------------------------------------------------------------
     // Write path. Strategy: load the whole FAT into memory, mutate
@@ -1234,6 +1373,19 @@ impl Fat {
         Ok(slot)
     }
 
+    /// Mark an entry (and its LFN run) deleted in its directory.
+    /// Does not free the cluster chain; callers decide.
+    fn delete_entry(&self, blk: &mut VirtioBlk, entry: &DirEntry) -> FsResult<()> {
+        let mut raw = self.read_dir_raw(blk, entry.dir_cluster)?;
+        let start = entry.lfn_off.min(entry.entry_off);
+        let mut off = start;
+        while off <= entry.entry_off && off + 32 <= raw.len() {
+            raw[off] = 0xE5;
+            off += 32;
+        }
+        self.write_dir_raw(blk, entry.dir_cluster, &raw)
+    }
+
     /// Split "a/b/c.txt" into ("a/b", "c.txt"); "/" alone is Invalid.
     fn split_parent(path: &str) -> FsResult<(&str, &str)> {
         let trimmed = path.trim_end_matches('/');
@@ -1508,6 +1660,9 @@ pub struct OpenFlags {
     pub trunc: bool,
     pub append: bool,
     pub excl: bool,
+    /// O_NOFOLLOW: refuse to open a final-component symlink
+    /// (ELOOP), as on Linux.
+    pub nofollow: bool,
 }
 
 /// An open file (or directory) on the FAT volume. The directory
@@ -1553,12 +1708,57 @@ impl FileHandle {
 const MAX_FILE_SIZE: u64 = 32 * 1024 * 1024;
 
 pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
-    with_storage(|blk, fat| {
-        match fat.resolve(blk, path) {
-            Ok(entry) => {
+    fs_open_depth(path, flags, 0)
+}
+
+fn fs_open_depth(path: &str, flags: OpenFlags, depth: usize) -> FsResult<FileHandle> {
+    if depth > MAX_SYMLINK_DEPTH {
+        return Err(FsError::Loop);
+    }
+    // Final-component symlink rules first (Linux): O_CREAT|O_EXCL
+    // on any symlink is EEXIST, O_NOFOLLOW is ELOOP, and a plain
+    // open follows the link — including creating the target of a
+    // dangling link when O_CREAT is set.
+    let dangling_target = with_storage(|blk, fat| {
+        match fat.resolve_nofollow(blk, path) {
+            Ok(entry) if entry.is_symlink => {
                 if flags.create && flags.excl {
                     return Err(FsError::Exists);
                 }
+                if flags.nofollow {
+                    return Err(FsError::Loop);
+                }
+                // Only the dangling+create case needs the target
+                // path here; a live target resolves below.
+                match fat.resolve(blk, path) {
+                    Ok(_) => Ok(None),
+                    Err(FsError::NotFound) if flags.create => {
+                        let target = fat.read_link_target(blk, &entry)?;
+                        let (parent_path, _) = Fat::split_parent(path)?;
+                        Ok(Some(normalize_lexical(parent_path, &target)))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Ok(_) => {
+                if flags.create && flags.excl {
+                    Err(FsError::Exists)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(FsError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    })?;
+    if let Some(target) = dangling_target {
+        let mut f = flags;
+        f.excl = false; // the link itself was the excl check
+        return fs_open_depth(&target, f, depth + 1);
+    }
+    with_storage(|blk, fat| {
+        match fat.resolve_mode_path(blk, path, true) {
+            Ok((entry, canon)) => {
                 if entry.is_dir {
                     if flags.write || flags.trunc {
                         return Err(FsError::IsDir);
@@ -1569,7 +1769,7 @@ pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
                         readable: flags.read,
                         writable: false,
                         append: false,
-                        path: String::from(path),
+                        path: canon,
                         first_cluster: entry.first_cluster,
                         dir_cluster: entry.dir_cluster,
                         entry_off: entry.entry_off,
@@ -1581,7 +1781,7 @@ pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
                     readable: flags.read,
                     writable: flags.write,
                     append: flags.append,
-                    path: String::from(path),
+                    path: canon,
                     first_cluster: entry.first_cluster,
                     dir_cluster: entry.dir_cluster,
                     entry_off: entry.entry_off,
@@ -1620,6 +1820,26 @@ pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
             Err(e) => Err(e),
         }
     })
+}
+
+/// Lexical path normalisation for symlink targets (storage-local
+/// twin of the kernel's normalize_path): relative targets resolve
+/// against the link's parent, ".." clamps at the root.
+fn normalize_lexical(base: &str, path: &str) -> String {
+    let mut comps: Vec<&str> = Vec::new();
+    if !path.starts_with('/') {
+        comps.extend(base.split('/').filter(|c| !c.is_empty()));
+    }
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                comps.pop();
+            }
+            c => comps.push(c),
+        }
+    }
+    alloc::format!("/{}", comps.join("/"))
 }
 
 /// Refresh a handle's cached size/first-cluster from its directory
@@ -1774,22 +1994,16 @@ pub fn fs_write(handle: &mut FileHandle, offset: u64, data: &[u8]) -> FsResult<u
 
 pub fn fs_unlink(path: &str) -> FsResult<()> {
     with_storage(|blk, fat| {
-        let entry = fat.resolve(blk, path)?;
+        // Final component not followed: unlinking a symlink
+        // removes the link, never its target (Linux).
+        let entry = fat.resolve_nofollow(blk, path)?;
         if entry.is_dir {
             return Err(FsError::IsDir);
         }
         if entry.entry_off == usize::MAX {
             return Err(FsError::Invalid);
         }
-        // Mark LFN run + entry deleted, then free the chain.
-        let mut raw = fat.read_dir_raw(blk, entry.dir_cluster)?;
-        let start = entry.lfn_off.min(entry.entry_off);
-        let mut off = start;
-        while off <= entry.entry_off && off + 32 <= raw.len() {
-            raw[off] = 0xE5;
-            off += 32;
-        }
-        fat.write_dir_raw(blk, entry.dir_cluster, &raw)?;
+        fat.delete_entry(blk, &entry)?;
         let mut fat_bytes = fat.load_fat(blk)?;
         fat.free_chain(&mut fat_bytes, entry.first_cluster);
         fat.store_fat(blk, &fat_bytes)?;
@@ -1804,7 +2018,8 @@ pub fn fs_unlink(path: &str) -> FsResult<()> {
 /// entries do not count as content.
 pub fn fs_rmdir(path: &str) -> FsResult<()> {
     with_storage(|blk, fat| {
-        let entry = fat.resolve(blk, path)?;
+        // Not followed: rmdir on a symlink-to-dir is ENOTDIR.
+        let entry = fat.resolve_nofollow(blk, path)?;
         if !entry.is_dir {
             return Err(FsError::NotDir);
         }
@@ -1818,14 +2033,7 @@ pub fn fs_rmdir(path: &str) -> FsResult<()> {
         {
             return Err(FsError::NotEmpty);
         }
-        let mut raw = fat.read_dir_raw(blk, entry.dir_cluster)?;
-        let start = entry.lfn_off.min(entry.entry_off);
-        let mut off = start;
-        while off <= entry.entry_off && off + 32 <= raw.len() {
-            raw[off] = 0xE5;
-            off += 32;
-        }
-        fat.write_dir_raw(blk, entry.dir_cluster, &raw)?;
+        fat.delete_entry(blk, &entry)?;
         let mut fat_bytes = fat.load_fat(blk)?;
         fat.free_chain(&mut fat_bytes, entry.first_cluster);
         fat.store_fat(blk, &fat_bytes)?;
@@ -1837,7 +2045,7 @@ pub fn fs_rmdir(path: &str) -> FsResult<()> {
 
 pub fn fs_mkdir(path: &str) -> FsResult<()> {
     with_storage(|blk, fat| {
-        match fat.resolve(blk, path) {
+        match fat.resolve_nofollow(blk, path) {
             Ok(_) => return Err(FsError::Exists),
             Err(FsError::NotFound) => {}
             Err(e) => return Err(e),
@@ -1893,6 +2101,219 @@ pub fn fs_stat(path: &str) -> FsResult<(u32, bool, u64)> {
         let off = (entry.entry_off as u64) & 0xFFFF_FFFF;
         let ino = ((entry.dir_cluster as u64) << 32) | off.wrapping_add(1);
         Ok((entry.size, entry.is_dir, ino))
+    })
+}
+
+/// (size, is_dir, is_symlink, ino) for lstat: the final
+/// component is not followed, and a symlink's size is its
+/// target length, as on Linux.
+pub fn fs_lstat(path: &str) -> FsResult<(u32, bool, bool, u64)> {
+    with_storage(|blk, fat| {
+        let entry = fat.resolve_nofollow(blk, path)?;
+        let off = (entry.entry_off as u64) & 0xFFFF_FFFF;
+        let ino = ((entry.dir_cluster as u64) << 32) | off.wrapping_add(1);
+        let size = if entry.is_symlink {
+            entry.size.saturating_sub(SYMLINK_MAGIC.len() as u32)
+        } else {
+            entry.size
+        };
+        Ok((size, entry.is_dir, entry.is_symlink, ino))
+    })
+}
+
+/// readlink: the target string of a symlink. A non-symlink is
+/// EINVAL, a missing path ENOENT (Linux).
+pub fn fs_readlink(path: &str) -> FsResult<String> {
+    with_storage(|blk, fat| {
+        let entry = fat.resolve_nofollow(blk, path)?;
+        if !entry.is_symlink {
+            return Err(FsError::Invalid);
+        }
+        fat.read_link_target(blk, &entry)
+    })
+}
+
+/// symlink(target, linkpath): create a MuseOS symlink file
+/// (hidden+system attrs, MUSELNK1 magic + target). The link
+/// name must be 8.3 (created names always are) and must not
+/// exist in any form, dangling links included.
+pub fn fs_symlink(target: &str, linkpath: &str) -> FsResult<()> {
+    if target.is_empty() || target.len() > 240 {
+        return Err(FsError::Invalid);
+    }
+    with_storage(|blk, fat| {
+        match fat.resolve_nofollow(blk, linkpath) {
+            Ok(_) => return Err(FsError::Exists),
+            Err(FsError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let (parent, name) = fat.resolve_parent(blk, linkpath)?;
+        let name11 = name_to_83(name)?;
+        let mut content = Vec::with_capacity(SYMLINK_MAGIC.len() + target.len());
+        content.extend_from_slice(SYMLINK_MAGIC);
+        content.extend_from_slice(target.as_bytes());
+        // Data cluster first, then FAT, then the entry (the
+        // write-path order used everywhere here).
+        let mut fat_bytes = fat.load_fat(blk)?;
+        let cluster = fat.alloc_cluster(blk, &mut fat_bytes)?;
+        let cb = fat.cluster_bytes();
+        let mut buf = alloc::vec![0u8; cb];
+        buf[..content.len()].copy_from_slice(&content);
+        let init = blk
+            .write_sectors(fat.cluster_lba(cluster), &buf)
+            .map_err(io_err)
+            .and_then(|_| fat.store_fat(blk, &fat_bytes));
+        if let Err(e) = init {
+            fat.free_chain(&mut fat_bytes, cluster);
+            let _ = fat.store_fat(blk, &fat_bytes);
+            return Err(e);
+        }
+        match fat.create_entry(
+            blk,
+            &parent,
+            &name11,
+            SYMLINK_ATTR,
+            cluster,
+            content.len() as u32,
+        ) {
+            Ok(_) => {
+                crate::klog!("[fat] symlink {} -> {}", linkpath, target);
+                Ok(())
+            }
+            Err(e) => {
+                let mut fat_bytes = fat.load_fat(blk)?;
+                fat.free_chain(&mut fat_bytes, cluster);
+                let _ = fat.store_fat(blk, &fat_bytes);
+                Err(e)
+            }
+        }
+    })
+}
+
+/// rename(old, new) / renameat / renameat2(RENAME_NOREPLACE).
+/// Both final components are not followed: renaming a symlink
+/// moves the link, renaming onto a symlink replaces the link.
+/// Same-directory renames rewrite the name in the existing
+/// slot, so an already-open handle keeps working (its
+/// dir_cluster/entry_off still identify the file); a
+/// cross-directory rename creates a fresh entry and deletes
+/// the old one, after which open handles to the file fail
+/// NotFound on their next op — the same documented limit as
+/// unlink-while-open (no inode cache). Directory moves update
+/// the ".." entry. Overwriting a non-empty directory is
+/// ENOTEMPTY, a directory onto a file ENOTDIR, a file onto a
+/// directory EISDIR, moving a directory into itself EINVAL.
+/// The new name must be 8.3; renaming an LFN file drops its
+/// LFN entries (the file keeps its data under the new name).
+pub fn fs_rename(old: &str, new: &str, noreplace: bool) -> FsResult<()> {
+    with_storage(|blk, fat| {
+        let old_entry = fat.resolve_nofollow(blk, old)?;
+        if old_entry.entry_off == usize::MAX {
+            return Err(FsError::Invalid); // the root
+        }
+        let (new_parent, new_name) = fat.resolve_parent(blk, new)?;
+        let name11 = name_to_83(new_name)?;
+        // Moving a directory into its own subtree. Compared on
+        // canonical paths (symlinks expanded) so a link into
+        // the subtree cannot smuggle the move past the check.
+        if old_entry.is_dir {
+            let (_, old_canon) = fat.resolve_mode_path(blk, old, false)?;
+            let parent_path = {
+                let (pp, _) = Fat::split_parent(new)?;
+                if pp.is_empty() { "/" } else { pp }
+            };
+            let (_, parent_canon) = fat.resolve_mode_path(blk, parent_path, true)?;
+            let prefix = alloc::format!("{}/", old_canon);
+            let parent_slash = alloc::format!("{}/", parent_canon);
+            if parent_slash
+                .to_ascii_uppercase()
+                .starts_with(&prefix.to_ascii_uppercase())
+            {
+                return Err(FsError::Invalid);
+            }
+        }
+        // Destination, if any.
+        let dest = match fat.resolve_nofollow(blk, new) {
+            Ok(e) => Some(e),
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(dest) = &dest {
+            let same = dest.dir_cluster == old_entry.dir_cluster
+                && dest.entry_off == old_entry.entry_off;
+            if same {
+                return if noreplace {
+                    Err(FsError::Exists)
+                } else {
+                    Ok(()) // rename onto itself: no-op success
+                };
+            }
+            if noreplace {
+                return Err(FsError::Exists);
+            }
+            match (old_entry.is_dir, dest.is_dir) {
+                (true, false) => return Err(FsError::NotDir),
+                (false, true) => return Err(FsError::IsDir),
+                (true, true) => {
+                    let children = fat.list_dir(blk, dest.first_cluster)?;
+                    if children.iter().any(|e| e.name != "." && e.name != "..") {
+                        return Err(FsError::NotEmpty);
+                    }
+                }
+                (false, false) => {}
+            }
+            // Remove the destination (entry + chain) before
+            // creating the new entry under its name.
+            fat.delete_entry(blk, dest)?;
+            let mut fat_bytes = fat.load_fat(blk)?;
+            fat.free_chain(&mut fat_bytes, dest.first_cluster);
+            fat.store_fat(blk, &fat_bytes)?;
+        }
+        if new_parent.first_cluster == old_entry.dir_cluster {
+            // Same directory: rewrite the name in place. Open
+            // handles keep working; LFN run is dropped.
+            let mut raw = fat.read_dir_raw(blk, old_entry.dir_cluster)?;
+            let mut off = old_entry.lfn_off.min(old_entry.entry_off);
+            while off < old_entry.entry_off && off + 32 <= raw.len() {
+                raw[off] = 0xE5;
+                off += 32;
+            }
+            let chunk = raw
+                .get_mut(old_entry.entry_off..old_entry.entry_off + 32)
+                .ok_or(FsError::Corrupt("dir entry offset out of range"))?;
+            chunk[0..11].copy_from_slice(&name11);
+            fat.write_dir_raw(blk, old_entry.dir_cluster, &raw)?;
+            blk.flush().map_err(io_err)?;
+            crate::klog!("[fat] rename {} -> {} (in place)", old, new);
+            return Ok(());
+        }
+        // Cross-directory: fresh entry in the new parent, then
+        // delete the old entry (chain ownership moves with the
+        // new entry; nothing is freed).
+        fat.create_entry(
+            blk,
+            &new_parent,
+            &name11,
+            old_entry.attr,
+            old_entry.first_cluster,
+            old_entry.size,
+        )?;
+        fat.delete_entry(blk, &old_entry)?;
+        if old_entry.is_dir {
+            // Point ".." at the new parent (0 = root).
+            let mut raw = fat.read_dir_raw(blk, old_entry.first_cluster)?;
+            if raw.len() >= 64 {
+                let pc = new_parent.first_cluster;
+                raw[32 + 20..32 + 22]
+                    .copy_from_slice(&((pc >> 16) as u16).to_le_bytes());
+                raw[32 + 26..32 + 28]
+                    .copy_from_slice(&(pc as u16).to_le_bytes());
+                fat.write_dir_raw(blk, old_entry.first_cluster, &raw)?;
+            }
+        }
+        blk.flush().map_err(io_err)?;
+        crate::klog!("[fat] rename {} -> {}", old, new);
+        Ok(())
     })
 }
 

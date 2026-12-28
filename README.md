@@ -1,4 +1,4 @@
-# MuseOS 0.16.0 — Rust로 만든 진짜 커널
+# MuseOS 0.17.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -187,7 +187,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    디렉터리만, 아니면 ENOTEMPTY)도 생겼습니다. cwd는 fork로
    상속되고 exec에서 유지되며 스레드가 공유합니다(CLONE_FS).
    execve의 envp는 실제로 전달됩니다: 호출자 변수가 키별로
-   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.16,
+   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.17,
    LD_LIBRARY_PATH=/lib로 채우는 병합 규칙입니다(빈 값도
    "설정됨"으로 쳐서 LD_LIBRARY_PATH=면 ld-musl 기본 경로만
    사용). 상한은 argv 16개, env 32개·개당 512바이트,
@@ -204,6 +204,56 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    셉니다.
 
 ![MuseOS paths 화면](boot-screenshot-paths.png)
+
+15. **posix_spawn + rename + 심볼릭 링크**: 수정하지 않은
+   musl의 `posix_spawn`/`posix_spawnp`가 돕니다. musl은
+   `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)`로 자식을 만들고 그
+   안에서 파일 액션(open/close/dup2/chdir/fchdir)과 속성
+   (SETSID/SETPGROUP/SETSIGMASK/SETSIGDEF/RESETIDS)을 적용한
+   뒤 execve하며, 실패는 CLOEXEC 파이프로 부모에 errno를
+   돌려줍니다. 커널은 이 clone을 **준비된 스택 위에서 도는
+   fork-copy**로 구현합니다 — 진짜 vfork처럼 주소 공간을
+   공유하거나 부모를 멈추지 않으므로 자식의 쓰기가 부모에
+   보이지 않는, 더 안전한 쪽으로의 의도적 차이입니다(자식은
+   execve 전에 자기 스택/인자만 만지므로 musl 경로에서는
+   차이가 드러나지 않습니다). 파일 액션 리다이렉션, envp,
+   cwd 상속/addchdir, PATH 탐색(spawnp, 기본 PATH=/), 없는
+   프로그램의 ENOENT 반환이 동작합니다. 세션/프로세스
+   그룹/uid는 아직 없어 setsid/setpgid/setuid 계열은
+   수용만 하고 0을 반환합니다(단일 사용자, uid 0).
+   `rename`/`renameat`/`renameat2`(RENAME_NOREPLACE만;
+   EXCHANGE/WHITEOUT는 EINVAL)는 같은 디렉터리/다른
+   디렉터리 이동, 파일 덮어쓰기, 디렉터리 이동(내용과 `..`
+   갱신 포함), 자기 하위로는 EINVAL, 파일→디렉터리 EISDIR,
+   디렉터리→파일 ENOTDIR, 비어 있지 않은 디렉터리 덮어쓰기
+   ENOTEMPTY를 따릅니다. 같은 디렉터리 rename은 기존 슬롯의
+   이름만 바꿔서 **열린 fd가 계속 동작**하고, 다른 디렉터리로
+   옮기면 열린 핸들은 다음 연산에서 NotFound가 됩니다
+   (unlink-while-open과 같은 문서화된 한계; inode 캐시 없음).
+   새 이름은 8.3만 되고, LFN 파일을 rename하면 긴 이름은
+   버려집니다.
+   **심볼릭 링크**는 FAT에 네이티브 개념이 없어 MuseOS
+   전용 포맷으로 저장합니다: hidden+system 속성(0x26)의
+   일반 파일에 `MUSELNK1\n` + 타깃 경로를 담은 것입니다.
+   다른 OS에서 이 디스크를 열면 숨김 시스템 파일로 보일 뿐
+   Windows 바로가기나 POSIX 심링크로 해석되지 않습니다.
+   경로 해석은 중간/최종 컴포넌트의 링크를 따라가고(상대
+   타깃은 링크의 부모 기준, 절대 타깃은 루트부터, 최대 8회
+   후 ELOOP), `lstat`은 링크 자체(S_IFLNK, 크기=타깃 길이),
+   `stat`은 타깃을 봅니다. `readlink`/`readlinkat`,
+   `symlink`/`symlinkat`, O_NOFOLLOW(링크면 ELOOP),
+   O_CREAT|O_EXCL(링크가 있으면 EEXIST), 끊긴 링크
+   (lstat 성공/stat ENOENT, O_CREAT는 타깃 생성),
+   unlink/rename은 링크 자체를 대상으로 하고 rename으로
+   링크를 덮으면 링크만 교체됩니다. 하드 링크는 FAT에
+   링크 카운트가 없어 `link`/`linkat`가 EPERM으로
+   거부합니다. 유저 셸에 `mv`와 `ln -s` 빌트인이 생겼고
+   `ls`가 `이름 -> 타깃`으로 링크를 표시합니다. 데모
+   `spawn`(musl 정적 PIE, 검사 29개)이 위 전부와 음성
+   케이스를 세고, `spawn verify`는 재부팅 뒤에도 링크와
+   rename된 파일이 디스크에 남았는지 다시 확인합니다.
+
+![MuseOS spawn 화면](boot-screenshot-spawn.png)
 
 ## 명령어
 
@@ -417,16 +467,20 @@ ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
 access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
 nanosleep, getpid(tgid)/getppid/gettid,
 clone(CLONE_THREAD = pthread 스레드, SIGCHLD 형태 = fork,
-CLONE_VM만 있는 형태는 ENOSYS)/fork/vfork/execve(envp 전달·병합,
+CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
+스택), 그 외 CLONE_VM 단독은 ENOSYS)/fork/vfork/execve(envp 전달·병합,
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.16.0"),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.17.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
 fcntl(최소), fsync/fdatasync(write-through라 no-op),
 getcwd/chdir/fchdir(프로세스별 cwd), mkdir/mkdirat/rmdir,
-unlink/unlinkat(AT_REMOVEDIR), readlink/readlinkat(EINVAL —
-심볼릭 링크 없음), openat/newfstatat/faccessat(dirfd 상대),
+unlink/unlinkat(AT_REMOVEDIR), rename/renameat/
+renameat2(RENAME_NOREPLACE), symlink/symlinkat/
+readlink/readlinkat, link/linkat(EPERM — 하드 링크 없음),
+setsid/setpgid/setuid 계열(수용만), getpgrp/getpgid,
+openat/newfstatat(AT_SYMLINK_NOFOLLOW 포함)/faccessat(dirfd 상대),
 gettimeofday/time/clock_gettime/clock_getres(RTC+PIT, 10ms 입자),
 getuid 계열(전부 0), sigaltstack/prctl(무시), arch_prctl(FS),
 futex(실제 대기 큐: WAIT/WAIT_BITSET/WAKE/WAKE_BITSET/
@@ -438,7 +492,7 @@ prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
 생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용).
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.16, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.17, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·파일 MAP_SHARED·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
@@ -638,8 +692,14 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
   시그널 전달이 없어 pthread_kill/pthread_cancel과 robust
   mutex, 우선순위/스케줄링 정책(pthread_setschedparam)은
-  동작하지 않고, 파일 MAP_SHARED, posix_spawn(CLONE_VM
-  단독)가 없습니다. 심볼릭 링크와 rename이 없고, 가상
+  동작하지 않고, 파일 MAP_SHARED가 없습니다. posix_spawn의
+  vfork는 fork-copy라 자식 쓰기가 부모에 안 보이고 부모가
+  멈추지 않으며(의도적 차이), 세션/프로세스 그룹/uid는
+  수용만 합니다. 심볼릭 링크는 MuseOS 전용 포맷(hidden+
+  system 속성 파일 + MUSELNK1 매직)이라 다른 OS에서는
+  링크로 안 보이고, 하드 링크는 EPERM입니다. 다른
+  디렉터리로 rename한 열린 파일의 핸들은 다음 연산에서
+  실패합니다. 가상
   /dev·/etc로는 chdir할 수 없으며(ENOENT), dirfd가 보유한
   경로는 그 디렉터리가 지워져도 갱신되지 않습니다. cwd
   대소문자는 입력한 표기 그대로 보고됩니다(FAT 조회는
@@ -667,5 +727,5 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 ## 다음 단계 로드맵
 
 시그널 + 작업 제어 →
-posix_spawn / rename·심볼릭 링크 →
-커널 고위 주소 매핑 / 우선순위 스케줄링
+커널 고위 주소 매핑 / 우선순위 스케줄링 →
+페이지 캐시 / 수요 페이징

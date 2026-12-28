@@ -4845,6 +4845,9 @@ const SYS_GETSOCKNAME: u64 = 36;
 const SYS_CHDIR: u64 = 37;
 const SYS_GETCWD: u64 = 38;
 const SYS_FCHDIR: u64 = 39;
+const SYS_RENAME: u64 = 40;
+const SYS_SYMLINK: u64 = 41;
+const SYS_READLINK: u64 = 42;
 
 const ERR_EBADF: i64 = -9;
 const ERR_ECHILD: i64 = -10;
@@ -5953,6 +5956,7 @@ fn sys_open_resolved(path: &str, flags: u64) -> i64 {
         excl: flags & 128 != 0,     // O_EXCL
         trunc: flags & 512 != 0,    // O_TRUNC
         append: flags & 1024 != 0,  // O_APPEND
+        nofollow: flags & 0o400000 != 0, // O_NOFOLLOW
     };
     // Reserve an fd before creating/truncating anything (atomic
     // across threads sharing the table).
@@ -6402,7 +6406,8 @@ fn write_stat(buf_ptr: u64, size: u32, is_dir: bool) -> i64 {
 }
 
 fn sys_getdents(fd: u64, buf_ptr: u64, len: u64) -> i64 {
-    // 64-byte records: name[48] NUL-padded, u64 size, u64 is_dir.
+    // 64-byte records: name[48] NUL-padded, u64 size, u64 kind
+    // (0=file, 1=dir, 2=symlink; was is_dir before 0.17.0).
     const REC: usize = 64;
     if len < REC as u64 || len > 64 * 1024 {
         return ERR_EINVAL;
@@ -6430,7 +6435,7 @@ fn sys_getdents(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 let n = name.len().min(47);
                 rec[..n].copy_from_slice(&name[..n]);
                 rec[48..56].copy_from_slice(&(e.size as u64).to_le_bytes());
-                rec[56..64].copy_from_slice(&(e.is_dir as u64).to_le_bytes());
+                rec[56..64].copy_from_slice(&(if e.is_symlink { 2u64 } else { e.is_dir as u64 }).to_le_bytes());
             }
             if !copy_to_user(buf_ptr, &buf) {
                 return ERR_EFAULT;
@@ -6508,7 +6513,18 @@ fn copy_user_subtree(
     true
 }
 
+/// fork(), and the child half of clone(CLONE_VM|CLONE_VFORK)
+/// when `child_rsp` is set: the address space is still copied
+/// (no shared VM, parent not suspended — safer than real
+/// vfork, and musl's posix_spawn child only touches its own
+/// stack/args before execve, so the deviation is invisible;
+/// documented). The child resumes at the clone return address
+/// with rax=0 on the stack musl prepared.
 fn sys_fork(frame: &SyscallFrame) -> i64 {
+    sys_fork_rsp(frame, None)
+}
+
+fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
     let cur = current_task_id();
     let (name, proc, fs_base, linux_abi, sigmask) = {
         let flags = SCHED_LOCK.lock();
@@ -6611,7 +6627,7 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
         r13: frame.r13,
         r14: frame.r14,
         r15: frame.r15,
-        rsp: frame.user_rsp,
+        rsp: child_rsp.unwrap_or(frame.user_rsp),
         // IF on, TF off, reserved bit set.
         rflags: (frame.r11 | 0x202) & !0x100,
     };
@@ -6619,7 +6635,7 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
         cr3: child_cr3,
         frames,
         entry: frame.rcx,
-        rsp: frame.user_rsp,
+        rsp: child_rsp.unwrap_or(frame.user_rsp),
         brk_base,
         brk_cur,
         brk_max,
@@ -7248,9 +7264,9 @@ fn linux_open_at(dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
         };
     }
     // Muse open flags already use Linux values for the bits we
-    // honour (acc/O_CREAT/O_EXCL/O_TRUNC/O_APPEND); O_CLOEXEC,
-    // O_NONBLOCK, O_NOFOLLOW etc. are accepted and ignored.
-    let fd = sys_open_resolved(&path, flags & (3 | 64 | 128 | 512 | 1024));
+    // honour (acc/O_CREAT/O_EXCL/O_TRUNC/O_APPEND/O_NOFOLLOW);
+    // O_CLOEXEC, O_NONBLOCK etc. are accepted and ignored.
+    let fd = sys_open_resolved(&path, flags & (3 | 64 | 128 | 512 | 1024 | 0o400000));
     if fd >= 0 && flags & 0o200000 != 0 {
         // O_DIRECTORY: fail if it is not a directory.
         let is_dir = matches!(
@@ -7265,11 +7281,11 @@ fn linux_open_at(dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
     fd
 }
 
-fn linux_stat_path(path_ptr: u64, buf_ptr: u64) -> i64 {
-    linux_stat_at(AT_FDCWD, path_ptr, buf_ptr)
+fn linux_stat_path(path_ptr: u64, buf_ptr: u64, follow: bool) -> i64 {
+    linux_stat_at(AT_FDCWD, path_ptr, buf_ptr, follow)
 }
 
-fn linux_stat_at(dirfd: i64, path_ptr: u64, buf_ptr: u64) -> i64 {
+fn linux_stat_at(dirfd: i64, path_ptr: u64, buf_ptr: u64, follow: bool) -> i64 {
     let raw = match copy_path_from_user(path_ptr) {
         Ok(p) => p,
         Err(e) => return e,
@@ -7290,12 +7306,28 @@ fn linux_stat_at(dirfd: i64, path_ptr: u64, buf_ptr: u64) -> i64 {
         let size = virtual_file_content(kind).len() as u64;
         return linux_write_stat(buf_ptr, 0o100444, size, false, 0x3000 + kind as u64);
     }
-    match crate::storage::fs_stat(&path) {
-        Ok((size, is_dir, ino)) => {
-            let mode = if is_dir { 0o040755 } else { 0o100644 };
-            linux_write_stat(buf_ptr, mode, size as u64, is_dir, ino)
+    if follow {
+        match crate::storage::fs_stat(&path) {
+            Ok((size, is_dir, ino)) => {
+                let mode = if is_dir { 0o040755 } else { 0o100644 };
+                linux_write_stat(buf_ptr, mode, size as u64, is_dir, ino)
+            }
+            Err(e) => e.errno(),
         }
-        Err(e) => e.errno(),
+    } else {
+        match crate::storage::fs_lstat(&path) {
+            Ok((size, is_dir, is_symlink, ino)) => {
+                let mode = if is_symlink {
+                    0o120777 // S_IFLNK
+                } else if is_dir {
+                    0o040755
+                } else {
+                    0o100644
+                };
+                linux_write_stat(buf_ptr, mode, size as u64, is_dir, ino)
+            }
+            Err(e) => e.errno(),
+        }
     }
 }
 
@@ -7360,9 +7392,10 @@ fn linux_unlink_at(dirfd: i64, path_ptr: u64, removedir: bool) -> i64 {
     }
 }
 
-/// readlink/readlinkat: there are no symlinks, so an existing
-/// path is EINVAL and a missing one ENOENT, as on Linux.
-fn linux_readlink_at(dirfd: i64, path_ptr: u64) -> i64 {
+/// readlink/readlinkat: copy the symlink target (not
+/// NUL-terminated; truncated to the buffer, Linux-style).
+/// Non-symlink is EINVAL, missing path ENOENT.
+fn linux_readlink_at(dirfd: i64, path_ptr: u64, buf_ptr: u64, buf_len: u64) -> i64 {
     let raw = match copy_path_from_user(path_ptr) {
         Ok(p) => p,
         Err(e) => return e,
@@ -7377,8 +7410,70 @@ fn linux_readlink_at(dirfd: i64, path_ptr: u64) -> i64 {
     ) {
         return ERR_EINVAL;
     }
-    match crate::storage::fs_stat(&path) {
-        Ok(_) => ERR_EINVAL,
+    match crate::storage::fs_readlink(&path) {
+        Ok(target) => {
+            let n = target.len().min(buf_len as usize);
+            if copy_to_user(buf_ptr, &target.as_bytes()[..n]) {
+                n as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
+        Err(e) => e.errno(),
+    }
+}
+
+/// symlink(target, linkpath) / symlinkat(target, dirfd, linkpath).
+fn linux_symlink_at(target_ptr: u64, dirfd: i64, link_ptr: u64) -> i64 {
+    let target = match copy_path_from_user(target_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let raw = match copy_path_from_user(link_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let path = match resolve_at_path(dirfd, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match crate::storage::fs_symlink(&target, &path) {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
+}
+
+/// rename / renameat / renameat2. renameat2 flags: only
+/// RENAME_NOREPLACE (1) is supported; EXCHANGE/WHITEOUT are
+/// EINVAL (documented).
+fn linux_rename_at(
+    olddirfd: i64,
+    old_ptr: u64,
+    newdirfd: i64,
+    new_ptr: u64,
+    flags: u64,
+) -> i64 {
+    if flags & !1 != 0 {
+        return ERR_EINVAL;
+    }
+    let old_raw = match copy_path_from_user(old_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new_raw = match copy_path_from_user(new_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let old = match resolve_at_path(olddirfd, &old_raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new = match resolve_at_path(newdirfd, &new_raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match crate::storage::fs_rename(&old, &new, flags & 1 != 0) {
+        Ok(()) => 0,
         Err(e) => e.errno(),
     }
 }
@@ -7416,7 +7511,7 @@ fn linux_getdents64(fd: u64, buf_ptr: u64, len: u64) -> i64 {
                 rec[8..16]
                     .copy_from_slice(&((start + count + 1) as i64).to_le_bytes()); // d_off
                 rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-                rec[18] = if e.is_dir { 4 } else { 8 }; // DT_DIR/DT_REG
+                rec[18] = if e.is_symlink { 10 } else if e.is_dir { 4 } else { 8 }; // DT_LNK/DT_DIR/DT_REG
                 rec[19..19 + name.len()].copy_from_slice(name);
                 used += reclen;
                 count += 1;
@@ -8027,7 +8122,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         1 => linux_write(a, b, c),                   // write
         2 => linux_open(a, b),                       // open
         3 => sys_close(a),                           // close
-        4 | 6 => linux_stat_path(a, b),              // stat / lstat
+        4 => linux_stat_path(a, b, true),            // stat
+        6 => linux_stat_path(a, b, false),           // lstat
         5 => match current_fd(a) {                   // fstat
             None => ERR_EBADF,
             Some(fd) => {
@@ -8472,12 +8568,24 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         55 => sys_getsockopt(a, b, c, d, e),         // getsockopt
         56 => {
             // clone(flags, stack, parent_tid, child_tid, tls):
-            // CLONE_THREAD makes a pthread sharing this process;
-            // the plain fork form (SIGCHLD, no stack) forks.
-            // CLONE_VM without CLONE_THREAD is not supported.
+            // CLONE_THREAD makes a pthread sharing this process.
+            // CLONE_VM|CLONE_VFORK|SIGCHLD is musl posix_spawn's
+            // child: fork-copy with the prepared stack (see
+            // sys_fork_rsp for the documented deviation).
+            // The plain fork form (SIGCHLD, no stack) forks.
             const CLONE_THREAD: u64 = 0x0001_0000;
+            const CLONE_VM: u64 = 0x0000_0100;
+            const CLONE_VFORK: u64 = 0x0000_4000;
             if a & CLONE_THREAD != 0 {
                 sys_clone_thread(f, a, b, c, d, e)
+            } else if a & (CLONE_VM | CLONE_VFORK) == (CLONE_VM | CLONE_VFORK)
+                && a & 0xFF == 17
+            {
+                if b == 0 || !validate_user_range(b, 8, true) {
+                    ERR_EINVAL
+                } else {
+                    sys_fork_rsp(f, Some(b))
+                }
             } else if a & 0xFF == 17 && b == 0 {
                 sys_fork(f)
             } else {
@@ -8528,8 +8636,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.16.0",
-                "MuseOS 0.16.0 musl+net+smp+pthread+dynlink+cwd",
+                "0.17.0",
+                "MuseOS 0.17.0 musl+net+smp+pthread+dynlink+cwd+spawn",
                 "x86_64",
                 "(none)",
             ];
@@ -8590,10 +8698,18 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         79 => sys_getcwd(a, b, true),                // getcwd
         80 => sys_chdir(a),                          // chdir
         81 => sys_fchdir(a),                         // fchdir
+        82 => linux_rename_at(AT_FDCWD, a, AT_FDCWD, b, 0), // rename
         83 => linux_mkdir_at(AT_FDCWD, a),           // mkdir
         84 => linux_unlink_at(AT_FDCWD, a, true),    // rmdir
+        86 => -1, // link: no hard links on FAT (no link count) -> EPERM
         87 => linux_unlink_at(AT_FDCWD, a, false),   // unlink
-        89 => linux_readlink_at(AT_FDCWD, a),        // readlink (no symlinks)
+        88 => linux_symlink_at(a, AT_FDCWD, b),      // symlink
+        89 => linux_readlink_at(AT_FDCWD, a, b, c),  // readlink
+        105 | 106 | 113 | 114 | 117 | 119 => 0, // setuid/setgid/setreuid/setregid/setresuid/setresgid: single user (uid 0)
+        109 => 0, // setpgid: no process groups yet (accepted, documented)
+        111 => current_tgid() as i64, // getpgrp
+        112 => current_tgid() as i64, // setsid: no sessions yet; report own pid
+        121 => current_tgid() as i64, // getpgid
         96 => {
             // gettimeofday(tv, tz)
             let (sec, nsec) = linux_realtime();
@@ -8784,9 +8900,13 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         }
         257 => linux_open_at(a as i64, b, c),        // openat
         258 => linux_mkdir_at(a as i64, b),          // mkdirat
-        262 => linux_stat_at(a as i64, b, c),        // newfstatat
+        262 => linux_stat_at(a as i64, b, c, d & 0x100 == 0), // newfstatat (AT_SYMLINK_NOFOLLOW)
         263 => linux_unlink_at(a as i64, b, c & 0x200 != 0), // unlinkat
-        267 => linux_readlink_at(a as i64, b),       // readlinkat
+        264 => linux_rename_at(a as i64, b, c as i64, d, 0), // renameat
+        265 => -1, // linkat: no hard links on FAT -> EPERM
+        266 => linux_symlink_at(a, b as i64, c),     // symlinkat
+        316 => linux_rename_at(a as i64, b, c as i64, d, e), // renameat2
+        267 => linux_readlink_at(a as i64, b, c, d), // readlinkat
         269 => linux_access_at(a as i64, b),         // faccessat
         273 => 0, // set_robust_list: accepted; robust mutexes unsupported
         309 => {
@@ -8900,6 +9020,9 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_LSEEK => sys_lseek(f.rdi, f.rsi as i64, f.rdx),
         SYS_UNLINK => linux_unlink_at(AT_FDCWD, f.rdi, false),
         SYS_MKDIR => linux_mkdir_at(AT_FDCWD, f.rdi),
+        SYS_RENAME => linux_rename_at(AT_FDCWD, f.rdi, AT_FDCWD, f.rsi, 0),
+        SYS_SYMLINK => linux_symlink_at(f.rdi, AT_FDCWD, f.rsi),
+        SYS_READLINK => linux_readlink_at(AT_FDCWD, f.rdi, f.rsi, f.rdx),
         SYS_CHDIR => sys_chdir(f.rdi),
         SYS_GETCWD => sys_getcwd(f.rdi, f.rsi, false),
         SYS_FCHDIR => sys_fchdir(f.rdi),
@@ -9312,7 +9435,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.16",
+                "MUSEOS=0.17",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);

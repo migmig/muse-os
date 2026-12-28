@@ -8,7 +8,9 @@
 //!   sh$ echo hi > OUT.TXT
 //!   sh$ cat OUT.TXT
 //!
-//! Builtins: help echo exit ls cat cd pwd pid demo selftest true false.
+//! Builtins: help echo exit ls cat cd pwd pid mv ln demo selftest
+//! true false. `mv old new` renames, `ln -s target link` makes a
+//! symlink (0.17.0); ls shows links as `name -> target`.
 //! `cd`/`pwd` use the process cwd (0.16.0): relative paths in
 //! ls/cat/redirection and external commands resolve against it,
 //! and children inherit it across fork/exec.
@@ -19,7 +21,8 @@
 //!
 //! Syscalls: write 0, getpid 1, exit 4, open 10, read 11, close 12,
 //! getdents 18, fork 19, execve 20, waitpid 21, pipe 22, dup 23,
-//! dup2 24, getppid 25, chdir 37, getcwd 38.
+//! dup2 24, getppid 25, chdir 37, getcwd 38, rename 40,
+//! symlink 41, readlink 42.
 
 #![no_std]
 #![no_main]
@@ -45,6 +48,9 @@ const SYS_DUP2: u64 = 24;
 const SYS_GETPPID: u64 = 25;
 const SYS_CHDIR: u64 = 37;
 const SYS_GETCWD: u64 = 38;
+const SYS_RENAME: u64 = 40;
+const SYS_SYMLINK: u64 = 41;
+const SYS_READLINK: u64 = 42;
 
 #[inline]
 unsafe fn syscall3(num: u64, a: u64, b: u64, c: u64) -> i64 {
@@ -114,6 +120,33 @@ fn chdir(path: &str) -> i64 {
     }
     buf[..path.len()].copy_from_slice(path.as_bytes());
     unsafe { syscall3(SYS_CHDIR, buf.as_ptr() as u64, 0, 0) }
+}
+
+fn cstr2(num: u64, a: &str, b: &str) -> i64 {
+    let mut bufa = [0u8; 128];
+    let mut bufb = [0u8; 128];
+    if a.len() >= bufa.len() || b.len() >= bufb.len() {
+        return -36; // ENAMETOOLONG
+    }
+    bufa[..a.len()].copy_from_slice(a.as_bytes());
+    bufb[..b.len()].copy_from_slice(b.as_bytes());
+    unsafe { syscall3(num, bufa.as_ptr() as u64, bufb.as_ptr() as u64, 0) }
+}
+
+fn readlink(path: &str, buf: &mut [u8]) -> i64 {
+    let mut p = [0u8; 128];
+    if path.len() >= p.len() {
+        return -36;
+    }
+    p[..path.len()].copy_from_slice(path.as_bytes());
+    unsafe {
+        syscall3(
+            SYS_READLINK,
+            p.as_ptr() as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    }
 }
 
 /// Current working directory into `buf`; returns its length.
@@ -320,7 +353,7 @@ fn is_builtin(name: &str) -> bool {
     matches!(
         name,
         "help" | "echo" | "exit" | "ls" | "cat" | "cd" | "pwd" | "pid"
-            | "demo" | "selftest" | "true" | "false"
+            | "mv" | "ln" | "demo" | "selftest" | "true" | "false"
     )
 }
 
@@ -347,8 +380,35 @@ fn builtin_ls(path: &str) -> i64 {
             let name_len = rec[..48].iter().position(|&b| b == 0).unwrap_or(48);
             let name = core::str::from_utf8(&rec[..name_len]).unwrap_or("?");
             let size = u64::from_le_bytes(rec[48..56].try_into().unwrap());
-            let is_dir = u64::from_le_bytes(rec[56..64].try_into().unwrap()) != 0;
-            if is_dir {
+            let kind = u64::from_le_bytes(rec[56..64].try_into().unwrap());
+            if kind == 2 {
+                // Symlink: show the target (path is relative to
+                // the listed directory, which is where we are
+                // only when ls has no argument; use the listed
+                // path as the prefix either way).
+                let mut full = [0u8; 160];
+                let mut fl = 0usize;
+                if path != "." {
+                    full[..path.len()].copy_from_slice(path.as_bytes());
+                    fl = path.len();
+                    full[fl] = b'/';
+                    fl += 1;
+                }
+                full[fl..fl + name.len()].copy_from_slice(name.as_bytes());
+                fl += name.len();
+                let full = core::str::from_utf8(&full[..fl]).unwrap_or(name);
+                let mut tbuf = [0u8; 128];
+                let tn = readlink(full, &mut tbuf);
+                if tn > 0 {
+                    println!(
+                        "{} -> {}",
+                        name,
+                        core::str::from_utf8(&tbuf[..tn as usize]).unwrap_or("?")
+                    );
+                } else {
+                    println!("{} -> (bad link)", name);
+                }
+            } else if kind == 1 {
                 println!("{}/", name);
             } else {
                 println!("{}  {} bytes", name, size);
@@ -415,7 +475,8 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
     };
     let code = match name {
         "help" => {
-            println!("builtins: help echo exit ls cat cd pwd pid demo selftest true false");
+            println!("builtins: help echo exit ls cat cd pwd pid mv ln demo selftest true false");
+            println!("mv old new    ln -s target link    (rename / symlink)");
             println!("external: seq count cat echo upper (ELF files on the FAT disk)");
             println!("pipelines:  seq 20 | count    echo hello | upper | count");
             println!("redirect:   echo hi > OUT.TXT    count < README.TXT");
@@ -469,6 +530,34 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
             } else {
                 println!("{}", core::str::from_utf8(&buf[..n as usize]).unwrap_or("?"));
                 0
+            }
+        }
+        "mv" => {
+            if st.argc < 3 {
+                println!("usage: mv <old> <new>");
+                2
+            } else {
+                let rc = cstr2(SYS_RENAME, arg(1), arg(2));
+                if rc < 0 {
+                    println!("mv: {} -> {}: errno {}", arg(1), arg(2), rc);
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+        "ln" => {
+            if st.argc >= 4 && arg(1) == "-s" {
+                let rc = cstr2(SYS_SYMLINK, arg(2), arg(3));
+                if rc < 0 {
+                    println!("ln: {}: errno {}", arg(3), rc);
+                    1
+                } else {
+                    0
+                }
+            } else {
+                println!("usage: ln -s <target> <link>  (hard links unsupported)");
+                2
             }
         }
         "pid" => {
