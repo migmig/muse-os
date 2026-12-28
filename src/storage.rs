@@ -422,6 +422,7 @@ pub enum FsError {
     NotFound,
     IsDir,
     NotDir,
+    NotEmpty,
     NoSpace,
     Exists,
     Invalid,
@@ -436,6 +437,7 @@ impl FsError {
             FsError::NotFound => "no such file or directory",
             FsError::IsDir => "is a directory",
             FsError::NotDir => "not a directory",
+            FsError::NotEmpty => "directory not empty",
             FsError::NoSpace => "no space left on device",
             FsError::Exists => "file exists",
             FsError::Invalid => "invalid argument (names must be 8.3 for create)",
@@ -452,6 +454,7 @@ impl FsError {
             FsError::Exists => -17,    // EEXIST
             FsError::NotDir => -20,    // ENOTDIR
             FsError::IsDir => -21,     // EISDIR
+            FsError::NotEmpty => -39,  // ENOTEMPTY
             FsError::Invalid => -22,   // EINVAL
             FsError::TooLarge => -27,  // EFBIG
             FsError::NoSpace => -28,   // ENOSPC
@@ -1520,6 +1523,13 @@ pub struct FileHandle {
     pub readable: bool,
     pub writable: bool,
     pub append: bool,
+    /// Canonical absolute path the handle was opened with (the
+    /// syscall layer normalises against cwd/dirfd before calling
+    /// fs_open). This is what dirfd-relative opens and fchdir
+    /// resolve against (0.16.0); if the file is later renamed or
+    /// unlinked the stored path goes stale, exactly like a
+    /// path-based lookup would (documented).
+    pub path: String,
     first_cluster: u32,
     dir_cluster: u32,
     entry_off: usize,
@@ -1559,6 +1569,7 @@ pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
                         readable: flags.read,
                         writable: false,
                         append: false,
+                        path: String::from(path),
                         first_cluster: entry.first_cluster,
                         dir_cluster: entry.dir_cluster,
                         entry_off: entry.entry_off,
@@ -1570,6 +1581,7 @@ pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
                     readable: flags.read,
                     writable: flags.write,
                     append: flags.append,
+                    path: String::from(path),
                     first_cluster: entry.first_cluster,
                     dir_cluster: entry.dir_cluster,
                     entry_off: entry.entry_off,
@@ -1599,6 +1611,7 @@ pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
                     readable: flags.read,
                     writable: flags.write,
                     append: flags.append,
+                    path: String::from(path),
                     first_cluster: 0,
                     dir_cluster: parent.first_cluster,
                     entry_off,
@@ -1782,6 +1795,42 @@ pub fn fs_unlink(path: &str) -> FsResult<()> {
         fat.store_fat(blk, &fat_bytes)?;
         blk.flush().map_err(io_err)?;
         crate::klog!("[fat] unlink {} ({} bytes freed)", path, entry.size);
+        Ok(())
+    })
+}
+
+/// Remove an empty directory (rmdir / unlinkat AT_REMOVEDIR).
+/// The root and non-empty directories are refused; "." and ".."
+/// entries do not count as content.
+pub fn fs_rmdir(path: &str) -> FsResult<()> {
+    with_storage(|blk, fat| {
+        let entry = fat.resolve(blk, path)?;
+        if !entry.is_dir {
+            return Err(FsError::NotDir);
+        }
+        if entry.entry_off == usize::MAX {
+            return Err(FsError::Invalid); // the root
+        }
+        let children = fat.list_dir(blk, entry.first_cluster)?;
+        if children
+            .iter()
+            .any(|e| e.name != "." && e.name != "..")
+        {
+            return Err(FsError::NotEmpty);
+        }
+        let mut raw = fat.read_dir_raw(blk, entry.dir_cluster)?;
+        let start = entry.lfn_off.min(entry.entry_off);
+        let mut off = start;
+        while off <= entry.entry_off && off + 32 <= raw.len() {
+            raw[off] = 0xE5;
+            off += 32;
+        }
+        fat.write_dir_raw(blk, entry.dir_cluster, &raw)?;
+        let mut fat_bytes = fat.load_fat(blk)?;
+        fat.free_chain(&mut fat_bytes, entry.first_cluster);
+        fat.store_fat(blk, &fat_bytes)?;
+        blk.flush().map_err(io_err)?;
+        crate::klog!("[fat] rmdir {}", path);
         Ok(())
     })
 }

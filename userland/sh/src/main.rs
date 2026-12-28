@@ -8,7 +8,10 @@
 //!   sh$ echo hi > OUT.TXT
 //!   sh$ cat OUT.TXT
 //!
-//! Builtins: help echo exit ls cat pwd pid demo selftest true false.
+//! Builtins: help echo exit ls cat cd pwd pid demo selftest true false.
+//! `cd`/`pwd` use the process cwd (0.16.0): relative paths in
+//! ls/cat/redirection and external commands resolve against it,
+//! and children inherit it across fork/exec.
 //! Anything else is an external ELF from the FAT disk: `seq` runs
 //! SEQ.ELF (the ".ELF" suffix and case are forgiving). Pipelines up
 //! to 4 stages, `>`/`<` redirection, no quoting/globbing/job control.
@@ -16,7 +19,7 @@
 //!
 //! Syscalls: write 0, getpid 1, exit 4, open 10, read 11, close 12,
 //! getdents 18, fork 19, execve 20, waitpid 21, pipe 22, dup 23,
-//! dup2 24, getppid 25.
+//! dup2 24, getppid 25, chdir 37, getcwd 38.
 
 #![no_std]
 #![no_main]
@@ -40,6 +43,8 @@ const SYS_PIPE: u64 = 22;
 const SYS_DUP: u64 = 23;
 const SYS_DUP2: u64 = 24;
 const SYS_GETPPID: u64 = 25;
+const SYS_CHDIR: u64 = 37;
+const SYS_GETCWD: u64 = 38;
 
 #[inline]
 unsafe fn syscall3(num: u64, a: u64, b: u64, c: u64) -> i64 {
@@ -100,6 +105,20 @@ fn getpid() -> i64 {
 
 fn getppid() -> i64 {
     unsafe { syscall3(SYS_GETPPID, 0, 0, 0) }
+}
+
+fn chdir(path: &str) -> i64 {
+    let mut buf = [0u8; 128];
+    if path.len() >= buf.len() {
+        return -36; // ENAMETOOLONG
+    }
+    buf[..path.len()].copy_from_slice(path.as_bytes());
+    unsafe { syscall3(SYS_CHDIR, buf.as_ptr() as u64, 0, 0) }
+}
+
+/// Current working directory into `buf`; returns its length.
+fn getcwd(buf: &mut [u8]) -> i64 {
+    unsafe { syscall3(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0) }
 }
 
 fn fork() -> i64 {
@@ -300,8 +319,8 @@ enum Builtin {
 fn is_builtin(name: &str) -> bool {
     matches!(
         name,
-        "help" | "echo" | "exit" | "ls" | "cat" | "pwd" | "pid" | "demo"
-            | "selftest" | "true" | "false"
+        "help" | "echo" | "exit" | "ls" | "cat" | "cd" | "pwd" | "pid"
+            | "demo" | "selftest" | "true" | "false"
     )
 }
 
@@ -396,7 +415,7 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
     };
     let code = match name {
         "help" => {
-            println!("builtins: help echo exit ls cat pwd pid demo selftest true false");
+            println!("builtins: help echo exit ls cat cd pwd pid demo selftest true false");
             println!("external: seq count cat echo upper (ELF files on the FAT disk)");
             println!("pipelines:  seq 20 | count    echo hello | upper | count");
             println!("redirect:   echo hi > OUT.TXT    count < README.TXT");
@@ -422,7 +441,17 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
                 0
             }));
         }
-        "ls" => builtin_ls(if st.argc > 1 { arg(1) } else { "/" }),
+        "ls" => builtin_ls(if st.argc > 1 { arg(1) } else { "." }),
+        "cd" => {
+            let target = if st.argc > 1 { arg(1) } else { "/" };
+            let rc = chdir(target);
+            if rc < 0 {
+                println!("cd: {}: errno {}", target, rc);
+                1
+            } else {
+                0
+            }
+        }
         "cat" => {
             if st.argc > 1 {
                 builtin_cat(arg(1))
@@ -432,8 +461,15 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
             }
         }
         "pwd" => {
-            println!("/");
-            0
+            let mut buf = [0u8; 256];
+            let n = getcwd(&mut buf);
+            if n < 0 {
+                println!("pwd: errno {}", n);
+                1
+            } else {
+                println!("{}", core::str::from_utf8(&buf[..n as usize]).unwrap_or("?"));
+                0
+            }
         }
         "pid" => {
             println!("pid={} ppid={}", getpid(), getppid());

@@ -3393,6 +3393,10 @@ pub struct UserSpace {
     /// Blocked-signal mask the task starts with (clone/fork
     /// inherit the creator's; fresh exec starts empty).
     sigmask: u64,
+    /// Initial cwd for a fresh process (fork inherits the
+    /// parent's; kernel spawns start at "/"). Ignored for
+    /// thread spawns, which share the process (and its cwd).
+    cwd: alloc::string::String,
 }
 
 /// Saved ring-3 register state a fork child resumes with.
@@ -3502,6 +3506,10 @@ struct ProcData {
     brk_max: u64,
     mmap_next: u64,
     fds: [Option<OpenFd>; MAX_FDS],
+    /// Canonical absolute current working directory ("/" at
+    /// spawn). Shared by every thread (CLONE_FS), inherited by
+    /// fork, preserved across execve (0.16.0).
+    cwd: alloc::string::String,
     linux_abi: bool,
     /// Parent process tgid (0 = kernel-spawned / orphaned).
     parent: usize,
@@ -4079,6 +4087,7 @@ fn spawn_inner(
                                             None if u.cr3 != 0 => stdio_fds(),
                                             None => empty_fds(),
                                         },
+                                        cwd: core::mem::take(&mut u.cwd),
                                         linux_abi: u.linux_abi,
                                         parent: u.parent,
                                         live_threads: 1,
@@ -4833,6 +4842,9 @@ const SYS_SENDTO: u64 = 33;
 const SYS_RECVFROM: u64 = 34;
 const SYS_SHUTDOWN: u64 = 35;
 const SYS_GETSOCKNAME: u64 = 36;
+const SYS_CHDIR: u64 = 37;
+const SYS_GETCWD: u64 = 38;
+const SYS_FCHDIR: u64 = 39;
 
 const ERR_EBADF: i64 = -9;
 const ERR_ECHILD: i64 = -10;
@@ -5264,6 +5276,189 @@ fn copy_path_from_user(user_ptr: u64) -> Result<alloc::string::String, i64> {
     match core::str::from_utf8(&buf[..len]) {
         Ok(s) => Ok(alloc::string::String::from(s)),
         Err(_) => Err(ERR_EINVAL),
+    }
+}
+
+/// Copy a NUL-terminated string from user memory with a caller
+/// chosen cap (execve env entries may be longer than paths).
+fn copy_cstr_from_user(user_ptr: u64, max: usize) -> Result<alloc::string::String, i64> {
+    let mut buf = alloc::vec![0u8; max + 1];
+    let mut len = 0usize;
+    loop {
+        if len > max {
+            return Err(ERR_E2BIG);
+        }
+        let mut byte = [0u8; 1];
+        if !copy_from_user(&mut byte, user_ptr + len as u64, 1) {
+            return Err(ERR_EFAULT);
+        }
+        if byte[0] == 0 {
+            break;
+        }
+        buf[len] = byte[0];
+        len += 1;
+    }
+    match core::str::from_utf8(&buf[..len]) {
+        Ok(s) => Ok(alloc::string::String::from(s)),
+        Err(_) => Err(ERR_EINVAL),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths, cwd, dirfd (0.16.0).
+//
+// Every path a syscall receives is canonicalised to an absolute
+// path before it reaches the FAT layer: relative paths resolve
+// against the process cwd (shared by all threads, CLONE_FS) or
+// against a dirfd's stored canonical path (FileHandle::path).
+// Normalisation is purely lexical — "." and duplicate slashes
+// vanish, ".." pops one component and clamps at the root, so a
+// relative path can never escape above "/". There are no
+// symlinks, so lexical and physical resolution agree. Case is
+// preserved as typed; FAT lookup itself is case-insensitive, so
+// getcwd reports the spelling chdir used. Canonical paths are
+// capped at 255 bytes (ENAMETOOLONG).
+// ---------------------------------------------------------------------------
+
+const ERR_ENOTDIR: i64 = -20;
+const ERR_ERANGE: i64 = -34;
+const ERR_E2BIG: i64 = -7;
+const AT_FDCWD: i64 = -100;
+const MAX_PATH_LEN: usize = 255;
+
+fn normalize_path(base: &str, path: &str) -> Result<alloc::string::String, i64> {
+    let mut comps: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    if !path.starts_with('/') {
+        comps.extend(base.split('/').filter(|c| !c.is_empty()));
+    }
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                comps.pop(); // clamp: root has no parent
+            }
+            c => comps.push(c),
+        }
+    }
+    let mut out = alloc::string::String::from("/");
+    out.push_str(&comps.join("/"));
+    if out.len() > MAX_PATH_LEN {
+        return Err(ERR_ENAMETOOLONG);
+    }
+    Ok(out)
+}
+
+/// The calling process's cwd ("/" for kernel tasks).
+fn current_cwd() -> alloc::string::String {
+    match current_proc() {
+        Some(p) => p.with(|d| d.cwd.clone()),
+        None => alloc::string::String::from("/"),
+    }
+}
+
+/// Canonicalise a user path against the process cwd.
+fn resolve_cwd_path(path: &str) -> Result<alloc::string::String, i64> {
+    normalize_path(&current_cwd(), path)
+}
+
+/// Canonicalise a user path against a dirfd, AT_FDCWD, or the
+/// root for absolute paths (dirfd ignored entirely, as on Linux,
+/// even when it is not a valid fd).
+fn resolve_at_path(dirfd: i64, path: &str) -> Result<alloc::string::String, i64> {
+    if path.starts_with('/') {
+        return normalize_path("/", path);
+    }
+    if dirfd == AT_FDCWD {
+        return resolve_cwd_path(path);
+    }
+    if dirfd < 0 {
+        return Err(ERR_EBADF);
+    }
+    match current_fd(dirfd as u64) {
+        None => Err(ERR_EBADF),
+        Some(OpenFd::File { handle, .. }) => {
+            if handle.is_dir {
+                normalize_path(&handle.path, path)
+            } else {
+                Err(ERR_ENOTDIR)
+            }
+        }
+        Some(_) => Err(ERR_ENOTDIR),
+    }
+}
+
+/// chdir(path): the target must exist and be a directory. The
+/// virtual /dev and /etc are not chdir-able (they have no FAT
+/// directory behind them); relative opens of dev/null from "/"
+/// still hit the device nodes via canonicalisation.
+fn sys_chdir(path_ptr: u64) -> i64 {
+    let path = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let canon = match resolve_cwd_path(&path) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if canon != "/" {
+        match crate::storage::fs_stat(&canon) {
+            Ok((_, true, _)) => {}
+            Ok((_, false, _)) => return ERR_ENOTDIR,
+            Err(e) => return e.errno(),
+        }
+    }
+    match current_proc() {
+        Some(p) => {
+            p.with(|d| d.cwd = canon.clone());
+            crate::klog!("[proc] chdir -> {}", canon);
+            0
+        }
+        None => ERR_EINVAL,
+    }
+}
+
+/// fchdir(fd): cwd becomes the directory fd's stored path. The
+/// directory is not revalidated (Linux semantics): if it was
+/// unlinked after opening, later relative lookups fail ENOENT.
+fn sys_fchdir(fd: u64) -> i64 {
+    match current_fd(fd) {
+        None => ERR_EBADF,
+        Some(OpenFd::File { handle, .. }) => {
+            if !handle.is_dir {
+                return ERR_ENOTDIR;
+            }
+            match current_proc() {
+                Some(p) => {
+                    p.with(|d| d.cwd = handle.path.clone());
+                    crate::klog!("[proc] fchdir -> {}", handle.path);
+                    0
+                }
+                None => ERR_EINVAL,
+            }
+        }
+        Some(_) => ERR_ENOTDIR,
+    }
+}
+
+/// getcwd(buf, size): Linux returns the buffer pointer, the Muse
+/// ABI returns the byte length (without NUL). ERANGE when the
+/// buffer cannot hold cwd + NUL.
+fn sys_getcwd(buf_ptr: u64, size: u64, linux: bool) -> i64 {
+    let cwd = current_cwd();
+    if (size as usize) < cwd.len() + 1 {
+        return ERR_ERANGE;
+    }
+    let mut out = cwd.into_bytes();
+    let len = out.len();
+    out.push(0);
+    if copy_to_user(buf_ptr, &out) {
+        if linux {
+            buf_ptr as i64
+        } else {
+            len as i64
+        }
+    } else {
+        ERR_EFAULT
     }
 }
 
@@ -5736,6 +5931,17 @@ fn sys_open(path_ptr: u64, flags: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
+    let path = match resolve_cwd_path(&path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    sys_open_resolved(&path, flags)
+}
+
+/// Open an already-canonicalised absolute path. The handle
+/// remembers it, which is what later dirfd-relative opens and
+/// fchdir resolve against.
+fn sys_open_resolved(path: &str, flags: u64) -> i64 {
     let access = flags & 3;
     if access == 3 {
         return ERR_EINVAL;
@@ -5754,7 +5960,7 @@ fn sys_open(path_ptr: u64, flags: u64) -> i64 {
         Some(f) => f,
         None => return ERR_EMFILE,
     };
-    match crate::storage::fs_open(&path, open_flags) {
+    match crate::storage::fs_open(path, open_flags) {
         Ok(handle) => {
             crate::klog!("[file] open {} -> fd {}", path, fd);
             store_fd(fd, Some(OpenFd::File { handle, offset: 0 }));
@@ -6331,7 +6537,7 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
     // synchronised, exactly as on Linux.
     let mut frames = alloc::vec::Vec::new();
     let mut pages = 0usize;
-    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds) = {
+    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, child_cwd) = {
         let copied = proc.with(|d| {
             let parent_cr3 = d.cr3;
             let result = (|| -> Option<u64> {
@@ -6358,10 +6564,19 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
                 d.brk_max,
                 d.mmap_next,
                 d.fds.clone(),
+                d.cwd.clone(),
             )
         });
         match copied.0 {
-            Some(c) => (c, copied.1, copied.2, copied.3, copied.4, copied.5),
+            Some(c) => (
+                c,
+                copied.1,
+                copied.2,
+                copied.3,
+                copied.4,
+                copied.5,
+                copied.6,
+            ),
             None => {
                 free_user_frames(&frames);
                 return ERR_ENOMEM;
@@ -6420,6 +6635,7 @@ fn sys_fork(frame: &SyscallFrame) -> i64 {
         settid_ptr: 0,
         clear_tid: 0,
         sigmask,
+        cwd: child_cwd,
     };
     match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
         Some(id) => {
@@ -6544,6 +6760,7 @@ fn sys_clone_thread(
             0
         },
         sigmask,
+        cwd: alloc::string::String::from("/"), // shared proc: ignored
     };
     match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
         Some(id) => {
@@ -6560,21 +6777,33 @@ fn sys_clone_thread(
     }
 }
 
-/// execve(path, argv): replace the current image with an ELF from
-/// the FAT disk (embedded sh/hello as fallback when the disk has no
-/// such file). On success this never returns: the task drops into
-/// ring 3 at the new entry point with its fd table intact, which is
-/// what makes shell pipelines (dup2 then exec) work. On failure the
-/// old image is untouched and -errno is returned.
-fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
-    let path = match copy_path_from_user(path_ptr) {
+/// execve(path, argv, envp): replace the current image with an
+/// ELF from the FAT disk (embedded sh/hello as fallback when the
+/// disk has no such file). The path resolves against the cwd; a
+/// bare name (no '/') that is not in the cwd falls back to the
+/// root, which is the PATH=/ search the shell relies on after
+/// `cd`. envp is copied into kernel memory before anything
+/// changes (Linux ABI only; the Muse ABI passes has_envp=false
+/// and gets the kernel default environment). Caps: 16 argv
+/// entries, 32 env entries, 512 bytes per env entry, 8 KiB of
+/// argv+env strings total — beyond that, E2BIG and the old
+/// image is untouched. On success this never returns: the task
+/// drops into ring 3 at the new entry point with its fd table
+/// and cwd intact, which is what makes shell pipelines (dup2
+/// then exec) work. On failure -errno is returned.
+fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 {
+    let raw_path = match copy_path_from_user(path_ptr) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    // Copy argv strings into kernel memory before anything changes.
+    let path = match resolve_cwd_path(&raw_path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // Copy argv/envp strings into kernel memory first.
     let mut argv: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     if argv_ptr != 0 {
-        for i in 0..16u64 {
+        for i in 0..17u64 {
             let mut raw = [0u8; 8];
             if !copy_from_user(&mut raw, argv_ptr + i * 8, 8) {
                 return ERR_EFAULT;
@@ -6583,19 +6812,62 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
             if ptr == 0 {
                 break;
             }
+            if i == 16 {
+                return ERR_E2BIG;
+            }
             match copy_path_from_user(ptr) {
                 Ok(s) => argv.push(s),
                 Err(e) => return e,
             }
         }
     }
-    let base = path.rsplit('/').next().unwrap_or(&path);
+    let mut envp: Option<alloc::vec::Vec<alloc::string::String>> = None;
+    if has_envp {
+        let mut env: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+        if envp_ptr != 0 {
+            for i in 0..33u64 {
+                let mut raw = [0u8; 8];
+                if !copy_from_user(&mut raw, envp_ptr + i * 8, 8) {
+                    return ERR_EFAULT;
+                }
+                let ptr = u64::from_le_bytes(raw);
+                if ptr == 0 {
+                    break;
+                }
+                if i == 32 {
+                    return ERR_E2BIG;
+                }
+                match copy_cstr_from_user(ptr, 512) {
+                    Ok(s) => env.push(s),
+                    Err(e) => return e,
+                }
+            }
+        }
+        envp = Some(env);
+    }
+    let total: usize = argv.iter().map(|s| s.len() + 1).sum::<usize>()
+        + envp
+            .as_ref()
+            .map(|e| e.iter().map(|s| s.len() + 1).sum::<usize>())
+            .unwrap_or(0);
+    if total > 8192 {
+        return ERR_E2BIG;
+    }
+    let base = raw_path.rsplit('/').next().unwrap_or(&raw_path);
     if argv.is_empty() {
         argv.push(alloc::string::String::from(base));
     }
     const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
     // Frame-backed: a large ELF must not grow a heap Vec.
-    let disk_bytes = read_disk_file(&path, MAX_ELF_BYTES).ok();
+    let disk_bytes = read_disk_file(&path, MAX_ELF_BYTES).ok().or_else(|| {
+        // PATH=/ fallback for bare names after `cd` (documented
+        // deviation from Linux execve, which never searches).
+        if !raw_path.contains('/') && path != alloc::format!("/{}", raw_path) {
+            read_disk_file(&alloc::format!("/{}", raw_path), MAX_ELF_BYTES).ok()
+        } else {
+            None
+        }
+    });
     let embedded: Option<&'static [u8]> = if disk_bytes.is_none() {
         let upper: alloc::string::String =
             base.chars().map(|c| c.to_ascii_uppercase()).collect();
@@ -6613,7 +6885,7 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i64 {
         (None, None) => return ERR_ENOENT,
     };
     let argv_refs: alloc::vec::Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-    let mut space = match build_elf_space(bytes, &argv_refs) {
+    let mut space = match build_elf_space(bytes, &argv_refs, envp.as_deref()) {
         Ok(s) => s,
         Err(why) => {
             crate::klog!("[proc] exec {} failed: {}", path, why);
@@ -6814,9 +7086,9 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
 //
 // Honest limits: no signal delivery (rt_sigaction accepts and
 // ignores, rt_sigprocmask stores the mask), no MAP_SHARED file
-// mappings (ENODEV), no cwd (paths resolve from the FAT root),
-// execve ignores envp (fixed kernel-provided environment).
-// Unknown numbers return -ENOSYS and are logged once per call.
+// mappings (ENODEV), no symlinks (readlink is EINVAL/ENOENT),
+// no rename. cwd/dirfd-relative paths and execve envp landed
+// in 0.16.0. Unknown numbers return -ENOSYS and are logged.
 // ---------------------------------------------------------------------------
 
 fn linux_abi_current() -> bool {
@@ -6944,31 +7216,41 @@ fn linux_fd_mode(fd: &OpenFd) -> (u32, u64, bool, u64) {
 }
 
 fn linux_open(path_ptr: u64, flags: u64) -> i64 {
-    // /dev/null and /dev/zero are the only device nodes.
-    if let Ok(path) = copy_path_from_user(path_ptr) {
-        let dev = match path.as_str() {
-            "/dev/null" | "dev/null" => Some(OpenFd::DevNull),
-            "/dev/zero" | "dev/zero" => Some(OpenFd::DevZero),
-            "/etc/resolv.conf" | "etc/resolv.conf" => {
-                Some(OpenFd::Virtual { kind: 0, offset: 0 })
+    linux_open_at(AT_FDCWD, path_ptr, flags)
+}
+
+fn linux_open_at(dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
+    let raw = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let path = match resolve_at_path(dirfd, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    // /dev/null and /dev/zero are the only device nodes; the
+    // /etc files are virtual. Matched on the canonical path, so
+    // "dev/null" from "/" works and from elsewhere does not.
+    let dev = match path.as_str() {
+        "/dev/null" => Some(OpenFd::DevNull),
+        "/dev/zero" => Some(OpenFd::DevZero),
+        "/etc/resolv.conf" => Some(OpenFd::Virtual { kind: 0, offset: 0 }),
+        "/etc/hosts" => Some(OpenFd::Virtual { kind: 1, offset: 0 }),
+        _ => None,
+    };
+    if let Some(dev) = dev {
+        return match reserve_fd() {
+            Some(fd) => {
+                store_fd(fd, Some(dev));
+                fd as i64
             }
-            "/etc/hosts" | "etc/hosts" => Some(OpenFd::Virtual { kind: 1, offset: 0 }),
-            _ => None,
+            None => ERR_EMFILE,
         };
-        if let Some(dev) = dev {
-            return match reserve_fd() {
-                Some(fd) => {
-                    store_fd(fd, Some(dev));
-                    fd as i64
-                }
-                None => ERR_EMFILE,
-            };
-        }
     }
     // Muse open flags already use Linux values for the bits we
     // honour (acc/O_CREAT/O_EXCL/O_TRUNC/O_APPEND); O_CLOEXEC,
     // O_NONBLOCK, O_NOFOLLOW etc. are accepted and ignored.
-    let fd = sys_open(path_ptr, flags & (3 | 64 | 128 | 512 | 1024));
+    let fd = sys_open_resolved(&path, flags & (3 | 64 | 128 | 512 | 1024));
     if fd >= 0 && flags & 0o200000 != 0 {
         // O_DIRECTORY: fail if it is not a directory.
         let is_dir = matches!(
@@ -6984,16 +7266,24 @@ fn linux_open(path_ptr: u64, flags: u64) -> i64 {
 }
 
 fn linux_stat_path(path_ptr: u64, buf_ptr: u64) -> i64 {
-    let path = match copy_path_from_user(path_ptr) {
+    linux_stat_at(AT_FDCWD, path_ptr, buf_ptr)
+}
+
+fn linux_stat_at(dirfd: i64, path_ptr: u64, buf_ptr: u64) -> i64 {
+    let raw = match copy_path_from_user(path_ptr) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if path == "/dev/null" || path == "/dev/zero" || path == "dev/null" || path == "dev/zero" {
+    let path = match resolve_at_path(dirfd, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if path == "/dev/null" || path == "/dev/zero" {
         return linux_write_stat(buf_ptr, 0o020666, 0, false, 1);
     }
     let virtual_kind = match path.as_str() {
-        "/etc/resolv.conf" | "etc/resolv.conf" => Some(0u8),
-        "/etc/hosts" | "etc/hosts" => Some(1u8),
+        "/etc/resolv.conf" => Some(0u8),
+        "/etc/hosts" => Some(1u8),
         _ => None,
     };
     if let Some(kind) = virtual_kind {
@@ -7005,6 +7295,90 @@ fn linux_stat_path(path_ptr: u64, buf_ptr: u64) -> i64 {
             let mode = if is_dir { 0o040755 } else { 0o100644 };
             linux_write_stat(buf_ptr, mode, size as u64, is_dir, ino)
         }
+        Err(e) => e.errno(),
+    }
+}
+
+/// access/faccessat: existence via stat (mode bits are not
+/// modelled; everything on FAT is readable/writable).
+fn linux_access_at(dirfd: i64, path_ptr: u64) -> i64 {
+    let raw = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let path = match resolve_at_path(dirfd, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if matches!(
+        path.as_str(),
+        "/etc/resolv.conf" | "/etc/hosts" | "/dev/null" | "/dev/zero"
+    ) {
+        return 0;
+    }
+    match crate::storage::fs_stat(&path) {
+        Ok(_) => 0,
+        Err(e) => e.errno(),
+    }
+}
+
+fn linux_mkdir_at(dirfd: i64, path_ptr: u64) -> i64 {
+    let raw = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let path = match resolve_at_path(dirfd, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match crate::storage::fs_mkdir(&path) {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
+}
+
+/// unlink/unlinkat; `removedir` is AT_REMOVEDIR (rmdir semantics:
+/// empty directories only). Without it, directories get EISDIR
+/// from the FAT layer, matching Linux unlink.
+fn linux_unlink_at(dirfd: i64, path_ptr: u64, removedir: bool) -> i64 {
+    let raw = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let path = match resolve_at_path(dirfd, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let r = if removedir {
+        crate::storage::fs_rmdir(&path)
+    } else {
+        crate::storage::fs_unlink(&path)
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => e.errno(),
+    }
+}
+
+/// readlink/readlinkat: there are no symlinks, so an existing
+/// path is EINVAL and a missing one ENOENT, as on Linux.
+fn linux_readlink_at(dirfd: i64, path_ptr: u64) -> i64 {
+    let raw = match copy_path_from_user(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let path = match resolve_at_path(dirfd, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if matches!(
+        path.as_str(),
+        "/etc/resolv.conf" | "/etc/hosts" | "/dev/null" | "/dev/zero"
+    ) {
+        return ERR_EINVAL;
+    }
+    match crate::storage::fs_stat(&path) {
+        Ok(_) => ERR_EINVAL,
         Err(e) => e.errno(),
     }
 }
@@ -7936,30 +8310,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         }
         19 => linux_iov(a, b, c, false),             // readv
         20 => linux_iov(a, b, c, true),              // writev
-        21 => {
-            // access(path, mode): existence via stat.
-            match copy_path_from_user(a) {
-                Ok(path) => {
-                    if matches!(
-                        path.as_str(),
-                        "/etc/resolv.conf"
-                            | "etc/resolv.conf"
-                            | "/etc/hosts"
-                            | "etc/hosts"
-                            | "/dev/null"
-                            | "/dev/zero"
-                    ) {
-                        0
-                    } else {
-                        match crate::storage::fs_stat(&path) {
-                            Ok(_) => 0,
-                            Err(e) => e.errno(),
-                        }
-                    }
-                }
-                Err(e) => e,
-            }
-        }
+        21 => linux_access_at(AT_FDCWD, a),          // access
         22 => sys_pipe(a),                           // pipe
         23 => {
             // select(nfds, readfds, writefds, exceptfds, timeout):
@@ -8135,7 +8486,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         }
         57 => sys_fork(f),                           // fork
         58 => sys_fork(f),                           // vfork == fork here
-        59 => sys_exec(a, b),                        // execve (envp ignored)
+        59 => sys_exec(a, b, c, true),               // execve(path, argv, envp)
         60 => thread_terminate(a as i64, "exit", false), // exit: this thread
         231 => thread_terminate(a as i64, "exit_group", true),
         61 => {
@@ -8177,8 +8528,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.15.0",
-                "MuseOS 0.15.0 musl+net+smp+pthread+dynlink",
+                "0.16.0",
+                "MuseOS 0.16.0 musl+net+smp+pthread+dynlink+cwd",
                 "x86_64",
                 "(none)",
             ];
@@ -8236,42 +8587,13 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let _ = b;
             ERR_ENOSYS
         }
-        79 => {
-            // getcwd: no cwd concept, everything is the FAT root.
-            if b < 2 {
-                return ERR_EINVAL;
-            }
-            if copy_to_user(a, b"/\0") {
-                a as i64
-            } else {
-                ERR_EFAULT
-            }
-        }
-        80 => {
-            // chdir: only the root exists.
-            match copy_path_from_user(a) {
-                Ok(p) if p == "/" || p == "." || p.is_empty() => 0,
-                Ok(_) => ERR_ENOENT,
-                Err(e) => e,
-            }
-        }
-        83 => match copy_path_from_user(a) {
-            // mkdir(path, mode)
-            Ok(path) => match crate::storage::fs_mkdir(&path) {
-                Ok(()) => 0,
-                Err(e) => e.errno(),
-            },
-            Err(e) => e,
-        },
-        87 => match copy_path_from_user(a) {
-            // unlink
-            Ok(path) => match crate::storage::fs_unlink(&path) {
-                Ok(()) => 0,
-                Err(e) => e.errno(),
-            },
-            Err(e) => e,
-        },
-        89 => ERR_EINVAL, // readlink: no symlinks
+        79 => sys_getcwd(a, b, true),                // getcwd
+        80 => sys_chdir(a),                          // chdir
+        81 => sys_fchdir(a),                         // fchdir
+        83 => linux_mkdir_at(AT_FDCWD, a),           // mkdir
+        84 => linux_unlink_at(AT_FDCWD, a, true),    // rmdir
+        87 => linux_unlink_at(AT_FDCWD, a, false),   // unlink
+        89 => linux_readlink_at(AT_FDCWD, a),        // readlink (no symlinks)
         96 => {
             // gettimeofday(tv, tz)
             let (sec, nsec) = linux_realtime();
@@ -8460,59 +8782,12 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                 ERR_EFAULT
             }
         }
-        257 => {
-            // openat(dirfd, path, flags, mode): AT_FDCWD only.
-            if a as i64 != -100 {
-                return -20; // ENOTDIR: no dirfd-relative paths
-            }
-            linux_open(b, c)
-        }
-        258 => {
-            // mkdirat(dirfd, path, mode)
-            if a as i64 != -100 {
-                return -20;
-            }
-            match copy_path_from_user(b) {
-                Ok(path) => match crate::storage::fs_mkdir(&path) {
-                    Ok(()) => 0,
-                    Err(e) => e.errno(),
-                },
-                Err(e) => e,
-            }
-        }
-        262 => {
-            // newfstatat(dirfd, path, buf, flags)
-            if a as i64 != -100 {
-                return -20;
-            }
-            linux_stat_path(b, c)
-        }
-        263 => {
-            // unlinkat(dirfd, path, flags)
-            if a as i64 != -100 {
-                return -20;
-            }
-            match copy_path_from_user(b) {
-                Ok(path) => match crate::storage::fs_unlink(&path) {
-                    Ok(()) => 0,
-                    Err(e) => e.errno(),
-                },
-                Err(e) => e,
-            }
-        }
-        269 => {
-            // faccessat(dirfd, path, mode, flags)
-            if a as i64 != -100 {
-                return -20;
-            }
-            match copy_path_from_user(b) {
-                Ok(path) => match crate::storage::fs_stat(&path) {
-                    Ok(_) => 0,
-                    Err(e) => e.errno(),
-                },
-                Err(e) => e,
-            }
-        }
+        257 => linux_open_at(a as i64, b, c),        // openat
+        258 => linux_mkdir_at(a as i64, b),          // mkdirat
+        262 => linux_stat_at(a as i64, b, c),        // newfstatat
+        263 => linux_unlink_at(a as i64, b, c & 0x200 != 0), // unlinkat
+        267 => linux_readlink_at(a as i64, b),       // readlinkat
+        269 => linux_access_at(a as i64, b),         // faccessat
         273 => 0, // set_robust_list: accepted; robust mutexes unsupported
         309 => {
             // getcpu(cpu*, node*, cache): musl sched_getcpu.
@@ -8623,24 +8898,18 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_READ => sys_read(f.rdi, f.rsi, f.rdx),
         SYS_CLOSE => sys_close(f.rdi),
         SYS_LSEEK => sys_lseek(f.rdi, f.rsi as i64, f.rdx),
-        SYS_UNLINK => match copy_path_from_user(f.rdi) {
-            Ok(path) => match crate::storage::fs_unlink(&path) {
-                Ok(()) => 0,
-                Err(e) => e.errno(),
-            },
-            Err(e) => e,
-        },
-        SYS_MKDIR => match copy_path_from_user(f.rdi) {
-            Ok(path) => match crate::storage::fs_mkdir(&path) {
-                Ok(()) => 0,
-                Err(e) => e.errno(),
-            },
-            Err(e) => e,
-        },
+        SYS_UNLINK => linux_unlink_at(AT_FDCWD, f.rdi, false),
+        SYS_MKDIR => linux_mkdir_at(AT_FDCWD, f.rdi),
+        SYS_CHDIR => sys_chdir(f.rdi),
+        SYS_GETCWD => sys_getcwd(f.rdi, f.rsi, false),
+        SYS_FCHDIR => sys_fchdir(f.rdi),
         SYS_STAT => match copy_path_from_user(f.rdi) {
-            Ok(path) => match crate::storage::fs_stat(&path) {
-                Ok((size, is_dir, _ino)) => write_stat(f.rsi, size, is_dir),
-                Err(e) => e.errno(),
+            Ok(raw) => match resolve_cwd_path(&raw) {
+                Ok(path) => match crate::storage::fs_stat(&path) {
+                    Ok((size, is_dir, _ino)) => write_stat(f.rsi, size, is_dir),
+                    Err(e) => e.errno(),
+                },
+                Err(e) => e,
             },
             Err(e) => e,
         },
@@ -8668,7 +8937,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_MMAP => sys_mmap(f.rdi, f.rsi),
         SYS_MUNMAP => sys_munmap(f.rdi, f.rsi),
         SYS_FORK => sys_fork(f),
-        SYS_EXECVE => sys_exec(f.rdi, f.rsi),
+        SYS_EXECVE => sys_exec(f.rdi, f.rsi, 0, false),
         SYS_WAITPID => sys_waitpid(f.rdi as i64, f.rsi),
         SYS_PIPE => sys_pipe(f.rdi),
         SYS_DUP => sys_dup(f.rdi),
@@ -8862,6 +9131,7 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             settid_ptr: 0,
             clear_tid: 0,
             sigmask: 0,
+            cwd: alloc::string::String::from("/"),
         })
     };
     match build(&mut frames) {
@@ -8978,7 +9248,11 @@ fn map_elf_segments(
 /// pair the way Linux does; ld-musl then resolves DT_NEEDED
 /// libraries itself through file mmap. The initial stack carries
 /// argc/argv/envp/auxv (System V style).
-fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static str> {
+fn build_elf_space(
+    bytes: &[u8],
+    argv: &[&str],
+    env_user: Option<&[alloc::string::String]>,
+) -> Result<UserSpace, &'static str> {
     let img = crate::elf::parse(bytes, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)?;
     // The 8 MiB span cap keeps the main image below INTERP_BASE.
     let interp = match &img.interp {
@@ -9011,8 +9285,10 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         }
         let stack = map_user_stack(pml4, frames)?;
         // Initial stack: argv/envp strings near the top, then the
-        // argc/argv/envp/auxv block, 16-byte aligned. Everything
-        // must fit in the top stack page. The auxv carries what a
+        // argc/argv/envp/auxv block, 16-byte aligned. Strings may
+        // span the top stack pages (execve caps argv+env at
+        // 8 KiB); at least one page stays below the final rsp.
+        // The auxv carries what a
         // musl static PIE needs to self-relocate and initialise
         // TLS, and what ld-musl needs for a dynamic program:
         // AT_PHDR/PHENT/PHNUM (main program), AT_BASE (interpreter
@@ -9021,25 +9297,59 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         // AT_EXECFN, AT_SECURE=0, uid/gid (all zero; their mere
         // presence is what makes musl treat the process as
         // non-secure and honour LD_LIBRARY_PATH).
-        let env: &[&str] = if linux {
-            &["HOME=/", "PATH=/", "MUSEOS=0.15", "LD_LIBRARY_PATH=/lib"]
-        } else {
-            &[]
+        // Environment merge rule (0.16.0): the caller's envp wins
+        // per key; kernel defaults are appended only for keys the
+        // caller did not set. An explicitly empty value counts as
+        // set (LD_LIBRARY_PATH= makes ld-musl use its built-in
+        // search path). No envp at all (kernel spawn, Muse ABI
+        // execve) means defaults only for Linux programs, empty
+        // for Muse ABI programs, as before.
+        let mut env: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+        if let Some(user) = env_user {
+            env.extend(user.iter().cloned());
+        }
+        if linux || env_user.is_some() {
+            for default in [
+                "HOME=/",
+                "PATH=/",
+                "MUSEOS=0.16",
+                "LD_LIBRARY_PATH=/lib",
+            ] {
+                let key = default.split('=').next().unwrap_or(default);
+                let present = env.iter().any(|e| {
+                    e.split('=').next().unwrap_or(e) == key && e.contains('=')
+                });
+                if !present {
+                    env.push(alloc::string::String::from(default));
+                }
+            }
+        }
+        // Write bytes into the mapped stack frames by VA.
+        let stack_write = |va: u64, data: &[u8]| {
+            let mut done = 0usize;
+            while done < data.len() {
+                let cur = va + done as u64;
+                let frame = stack[((cur - USER_STACK_BASE) / FRAME_SIZE) as usize];
+                let off = (cur % FRAME_SIZE) as usize;
+                let n = (data.len() - done).min(FRAME_SIZE as usize - off);
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        data.as_ptr().add(done),
+                        (frame as *mut u8).add(off),
+                        n,
+                    );
+                }
+                done += n;
+            }
         };
-        let top_frame = stack[USER_STACK_PAGES as usize - 1];
         let mut cursor = USER_STACK_TOP;
         let put_str = |cursor: &mut u64, text: &str| -> Option<u64> {
-            let len = text.len().min(255);
-            *cursor -= (len + 1) as u64;
-            if *cursor < USER_STACK_TOP - FRAME_SIZE + 1024 {
-                return None; // strings too long for the top page
+            *cursor -= (text.len() + 1) as u64;
+            if *cursor < USER_STACK_BASE + 2 * FRAME_SIZE {
+                return None; // strings would eat the usable stack
             }
-            unsafe {
-                let dst =
-                    (top_frame + (*cursor - (USER_STACK_TOP - FRAME_SIZE))) as *mut u8;
-                ptr::copy_nonoverlapping(text.as_ptr(), dst, len);
-                *dst.add(len) = 0;
-            }
+            stack_write(*cursor, text.as_bytes());
+            stack_write(*cursor + text.len() as u64, &[0]);
             Some(*cursor)
         };
         // AT_RANDOM: 16 bytes from a xorshift seeded by the timer
@@ -9058,17 +9368,18 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
                 .fetch_add(0x2545_F491_4F6C_DD1D, Ordering::Relaxed)
                 ^ tsc
                 ^ (ticks() << 32);
-            let dst = (top_frame + (cursor - (USER_STACK_TOP - FRAME_SIZE))) as *mut u8;
+            let mut rnd = [0u8; 16];
             for i in 0..16 {
                 x ^= x << 13;
                 x ^= x >> 7;
                 x ^= x << 17;
-                unsafe { *dst.add(i) = (x >> 32) as u8 };
+                rnd[i] = (x >> 32) as u8;
             }
+            stack_write(cursor, &rnd);
         }
         let mut env_vas: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         for e in env.iter().rev() {
-            env_vas.push(put_str(&mut cursor, e)?);
+            env_vas.push(put_str(&mut cursor, e.as_str())?);
         }
         env_vas.reverse();
         let mut str_vas: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -9104,7 +9415,7 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         // Slots: argc, argv[..], NULL, envp[..], NULL, auxv, AT_NULL.
         let n_slots = 1 + str_vas.len() + 1 + env_vas.len() + 1 + auxv.len() * 2 + 2;
         let rsp = (cursor - (n_slots as u64) * 8) & !15;
-        if rsp < USER_STACK_TOP - FRAME_SIZE {
+        if rsp < USER_STACK_BASE + FRAME_SIZE {
             return None;
         }
         let mut slots: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -9119,11 +9430,8 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
         }
         slots.push(0); // AT_NULL
         slots.push(0);
-        unsafe {
-            let dst = (top_frame + (rsp - (USER_STACK_TOP - FRAME_SIZE))) as *mut u64;
-            for (i, v) in slots.iter().enumerate() {
-                *dst.add(i) = *v;
-            }
+        for (i, v) in slots.iter().enumerate() {
+            stack_write(rsp + (i as u64) * 8, &v.to_le_bytes());
         }
         // brk grows after the main image, but never into the
         // interpreter image (dynamic) or the mmap region.
@@ -9161,6 +9469,7 @@ fn build_elf_space(bytes: &[u8], argv: &[&str]) -> Result<UserSpace, &'static st
             settid_ptr: 0,
             clear_tid: 0,
             sigmask: 0,
+            cwd: alloc::string::String::from("/"),
         })
     };
     match build(&mut frames) {
@@ -9593,7 +9902,7 @@ pub fn spawn_user_sh() -> Result<usize, &'static str> {
     }
     reap_finished();
     crate::klog!("[elf] loading embedded sh.elf ({} bytes)", SH_ELF.len());
-    let space = build_elf_space(SH_ELF, &["sh"])?;
+    let space = build_elf_space(SH_ELF, &["sh"], None)?;
     spawn_user_space("sh", space).ok_or("task table full")
 }
 
@@ -9605,7 +9914,7 @@ pub fn spawn_user_elf() -> Result<usize, &'static str> {
     }
     reap_finished();
     crate::klog!("[elf] loading embedded hello.elf ({} bytes)", HELLO_ELF.len());
-    let space = build_elf_space(HELLO_ELF, &["hello"])?;
+    let space = build_elf_space(HELLO_ELF, &["hello"], None)?;
     spawn_user_space("hello", space).ok_or("task table full")
 }
 
@@ -9623,7 +9932,7 @@ pub fn exec_file(path: &str, args: &[&str]) -> Result<usize, &'static str> {
     let mut argv: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
     argv.push(base);
     argv.extend_from_slice(args);
-    let space = build_elf_space(bytes.as_slice(), &argv)?;
+    let space = build_elf_space(bytes.as_slice(), &argv, None)?;
     // Task names are &'static str; leak a short copy of the base
     // name (bounded, a few bytes per exec — acceptable for a shell).
     let short: alloc::string::String = base

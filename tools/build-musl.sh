@@ -5,7 +5,7 @@
 # it once into userland/c/.musl/ (gitignored cache), then compiles
 # the C demos in userland/c/ two ways:
 #
-#   * static PIEs (helloc/cfile/wc/netdemo/threads): linked by hand
+#   * static PIEs (helloc/cfile/wc/netdemo/threads/paths): linked by hand
 #     with rcrt1.o, self-relocating, no PT_INTERP. (musl-gcc
 #     -static-pie always adds -dynamic-linker, hence the manual
 #     link.)
@@ -13,9 +13,10 @@
 #     /lib/ld-musl-x86_64.so.1, DT_NEEDED libc.so (+ libfoo.so for
 #     dynfoo, libbar.so for dynbar). The kernel loads ld-musl
 #     (which is libc.so) as a second image; ld-musl then resolves
-#     the rest from /lib on the FAT disk. libbar.so is built into
-#     the cache only and deliberately kept off the disk, so dynbar
-#     demonstrates ld-musl's missing-library error path.
+#     the rest from /lib on the FAT disk. libbar.so goes on the
+#     disk under /ALT only (not /lib), so dynbar demonstrates
+#     both ld-musl's missing-library error path (default search)
+#     and LD_LIBRARY_PATH steering it to /alt (0.16.0 paths).
 #
 # Requirements: Linux x86_64, gcc, curl or wget, tar, make.
 # On other hosts (e.g. macOS) this script warns and skips, so a
@@ -87,7 +88,7 @@ CFLAGS="-nostdinc -isystem $PREFIX/include -Os -Wall -Wextra"
 LDFLAGS="-Wl,-z,max-page-size=4096 -Wl,-z,separate-code"
 
 # Static PIE demos (rcrt1 self-relocation, no interpreter).
-for prog in helloc cfile wc netdemo threads; do
+for prog in helloc cfile wc netdemo threads paths; do
     echo "build-musl: compiling userland/c/${prog}.c -> userland/c/${prog}.elf (static PIE)"
     "$CC" $CFLAGS -fPIE -c "$C_DIR/${prog}.c" -o "$CACHE/${prog}.o"
     "$CC" -nostdlib -static-pie $LDFLAGS \
@@ -97,14 +98,13 @@ for prog in helloc cfile wc netdemo threads; do
 done
 
 # Shared libraries for the dynamic demos. libfoo.so goes on the
-# disk (/lib/libfoo.so); libbar.so stays in the cache on purpose.
+# disk at /lib/libfoo.so; libbar.so at /ALT/libbar.so only, so
+# the default library search cannot find it.
 for lib in foo bar; do
     echo "build-musl: compiling userland/c/${lib}.c -> lib${lib}.so"
     "$CC" $CFLAGS -fPIC -c "$C_DIR/${lib}.c" -o "$CACHE/${lib}.o"
-    out="$C_DIR/lib${lib}.so"
-    [ "$lib" = bar ] && out="$CACHE/libbar.so"
     "$CC" -nostdlib -shared $LDFLAGS -Wl,-soname,lib${lib}.so \
-        -o "$out" "$CACHE/${lib}.o" -L"$PREFIX/lib" -lc -lgcc
+        -o "$C_DIR/lib${lib}.so" "$CACHE/${lib}.o" -L"$PREFIX/lib" -lc -lgcc
 done
 
 # Dynamic programs: PT_INTERP /lib/ld-musl-x86_64.so.1.
@@ -113,7 +113,7 @@ for prog in dynhello dynfoo dynbar; do
     "$CC" $CFLAGS -fPIE -c "$C_DIR/${prog}.c" -o "$CACHE/${prog}.o"
     extra=""
     [ "$prog" = dynfoo ] && extra="-L$C_DIR -lfoo"
-    [ "$prog" = dynbar ] && extra="-L$CACHE -lbar"
+    [ "$prog" = dynbar ] && extra="-L$C_DIR -lbar"
     "$CC" -nostdlib -pie $LDFLAGS \
         -Wl,-dynamic-linker,/lib/ld-musl-x86_64.so.1 \
         -o "$C_DIR/${prog}.elf" \

@@ -1,4 +1,4 @@
-# MuseOS 0.15.0 — Rust로 만든 진짜 커널
+# MuseOS 0.16.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -151,7 +151,8 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    `ld-musl-x86_64.so.1`과 `libc.so`(같은 musl 빌드 산출물,
    각각 약 780KiB)와 직접 만든 `libfoo.so`가 LFN으로 들어갑니다.
    ld-musl은 DT_NEEDED를 자기 자신(libc.so)과
-   LD_LIBRARY_PATH=/lib(커널이 주는 고정 환경) 및 기본 경로
+   LD_LIBRARY_PATH(기본값 /lib, execve envp로 변경 가능 — 14번)
+   및 기본 경로
    `/lib:/usr/local/lib:/usr/lib`에서 해결하고, 공유 라이브러리를
    파일 `mmap(MAP_PRIVATE)` + `MAP_FIXED` 세그먼트 재매핑으로
    올립니다. 그래서 Linux 레이어에 파일 mmap이 생겼습니다:
@@ -169,9 +170,40 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    printf/malloc + dlopen/dlsym/dlclose + 없는 라이브러리
    dlerror + 파일 mmap, 검사 16개), `dynfoo`(DT_NEEDED
    libfoo.so: PLT 호출·생성자·전역 변수 양방향·라이브러리 안
-   TLS, 검사 7개), `dynbar`(일부러 디스크에 없는 libbar.so
-   링크: ld-musl 오류 메시지와 종료 코드 127로 우아하게 실패,
-   셸은 생존).
+   TLS, 검사 7개), `dynbar`(기본 검색 경로 밖에 있는
+   /ALT/libbar.so 링크: 기본 환경에서는 ld-musl 오류 메시지와
+   종료 코드 127로 우아하게 실패하고 셸은 생존,
+   LD_LIBRARY_PATH=/alt면 실행됨 — 14번).
+14. **cwd/dirfd + execve envp**: 프로세스마다 현재 작업
+   디렉터리(cwd)가 있습니다. 열린 파일/디렉터리 핸들이 연
+   시점의 정규화된 절대 경로를 보유하므로 dirfd 상대 해석이
+   되고, 모든 경로 인자는 cwd(또는 dirfd) 기준으로
+   정규화됩니다(`.`/`..`/중복 슬래시 처리, 루트 위로는 못
+   올라감, 경로 상한 255바이트). Linux 레이어는
+   chdir/fchdir/getcwd와 openat/newfstatat/mkdirat/
+   unlinkat(AT_REMOVEDIR 포함)/readlinkat/faccessat의 dirfd
+   규칙(절대 경로는 dirfd 무시, AT_FDCWD는 cwd, 파일 fd는
+   ENOTDIR, 없는 fd는 EBADF)을 정확히 따르고, rmdir(빈
+   디렉터리만, 아니면 ENOTEMPTY)도 생겼습니다. cwd는 fork로
+   상속되고 exec에서 유지되며 스레드가 공유합니다(CLONE_FS).
+   execve의 envp는 실제로 전달됩니다: 호출자 변수가 키별로
+   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.16,
+   LD_LIBRARY_PATH=/lib로 채우는 병합 규칙입니다(빈 값도
+   "설정됨"으로 쳐서 LD_LIBRARY_PATH=면 ld-musl 기본 경로만
+   사용). 상한은 argv 16개, env 32개·개당 512바이트,
+   argv+env 합계 8KiB이며 넘으면 E2BIG로 거부하고 옛
+   이미지를 유지합니다. 그래서 LD_LIBRARY_PATH=/alt로
+   exec하면 /ALT/libbar.so를 찾아 dynbar가 실제로 돕니다.
+   유저 셸에 `cd`/`pwd` 빌트인이 생겼고 `ls` 기본값이
+   cwd(`.`)가 됐습니다. 데모 `paths`(musl 정적 PIE, 검사
+   20개)가 chdir/getcwd 왕복, `..` 정규화와 루트 클램프,
+   ENOENT/ENOTDIR/EBADF 음성 케이스, openat(dirfd)와
+   `../` 탈출, fchdir, mkdir+unlinkat(AT_REMOVEDIR) 왕복,
+   fork cwd 상속, envp 병합(자식 getenv 확인),
+   LD_LIBRARY_PATH 변경으로 dynbar 성공/실패 전환, E2BIG를
+   셉니다.
+
+![MuseOS paths 화면](boot-screenshot-paths.png)
 
 ## 명령어
 
@@ -288,7 +320,15 @@ ld-musl-x86_64.so.1/libc.so/libfoo.so를 확인하고, `dynhello`가
 `dynhello: PASS 16/16 checks passed`, `dynfoo`가
 `dynfoo: PASS 7/7 checks passed`를 찍는지 봅니다. `dynbar`는
 `Error loading shared library libbar.so: ...` 뒤에
-`[sh] exit code 127`로 끝나고 셸 프롬프트가 돌아와야 합니다.
+`[sh] exit code 127`로 끝나고 셸 프롬프트가 돌아와야 합니다
+(libbar.so는 /ALT에만 있어 기본 검색으로 못 찾음).
+
+cwd/envp 확인법: `sh` 안에서 `paths`가
+`paths: PASS 20/20 checks passed`를 찍는지 봅니다. 셸에서
+`cd LIB` 후 `pwd`가 `/LIB`, `ls`가 ld-musl/libc/libfoo를
+보여주고, `cd ..` 후 `pwd`가 `/`로 돌아오면 cwd가 동작하는
+것입니다. 없는 디렉터리 `cd`는 errno를 찍고 cwd를 바꾸지
+않습니다.
 
 ## 시스템 콜 ABI
 
@@ -335,6 +375,9 @@ ld-musl-x86_64.so.1/libc.so/libfoo.so를 확인하고, `dynhello`가
 | 34 | recvfrom | fd, buf, len, sockaddr_in*(r10), len*(r8) | 받은 바이트 수 / -errno |
 | 35 | shutdown | fd, how(0/1/2) | 0 / -errno |
 | 36 | getsockname | fd, sockaddr_in*, len* | 0 / -errno |
+| 37 | chdir | path | 0 / -2 ENOENT / -20 ENOTDIR (cwd 기준 상대 경로 가능) |
+| 38 | getcwd | buf, len | cwd 바이트 수(NUL 없음) / -34 ERANGE |
+| 39 | fchdir | fd(디렉터리) | 0 / -9 EBADF / -20 ENOTDIR |
 
 파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 stdin(키보드,
 블로킹 읽기; 셸과 키보드 링을 공유)/stdout/stderr로 시작합니다.
@@ -358,7 +401,11 @@ EOF/EPIPE가 전달됩니다. fork로 상속한 파일 fd는 오프셋이 복사
 부모·자식이 오프셋을 공유하지 않습니다(POSIX와 다름).
 부모가 먼저 종료한 자식은 커널로 재부모화되어 wait 없이 슬롯이
 재사용됩니다. execve는 디스크에 파일이 없을 때 내장 sh/hello로
-폴백합니다.
+폴백합니다. 모든 경로 인자는 프로세스 cwd 기준으로
+해석되고(커널 셸만 루트 기준 고정), 슬래시 없는 execve
+이름이 cwd에 없으면 루트에서도 찾아봅니다(PATH=/처럼
+동작하는 Linux와의 차이 — `cd` 후에도 셸 외부 명령이
+되게 하기 위함).
 
 Linux 호환 레이어 (musl 프로세스 전용): read/write, open/openat,
 close, stat/lstat/fstat/newfstatat(Linux struct stat 144바이트),
@@ -370,14 +417,16 @@ ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
 access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
 nanosleep, getpid(tgid)/getppid/gettid,
 clone(CLONE_THREAD = pthread 스레드, SIGCHLD 형태 = fork,
-CLONE_VM만 있는 형태는 ENOSYS)/fork/vfork/execve(envp 무시,
+CLONE_VM만 있는 형태는 ENOSYS)/fork/vfork/execve(envp 전달·병합,
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.15.0"),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.16.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
-fcntl(최소), fsync/fdatasync(write-through라 no-op), getcwd("/"),
-chdir(루트만), mkdir/mkdirat, unlink/unlinkat, readlink(EINVAL),
+fcntl(최소), fsync/fdatasync(write-through라 no-op),
+getcwd/chdir/fchdir(프로세스별 cwd), mkdir/mkdirat/rmdir,
+unlink/unlinkat(AT_REMOVEDIR), readlink/readlinkat(EINVAL —
+심볼릭 링크 없음), openat/newfstatat/faccessat(dirfd 상대),
 gettimeofday/time/clock_gettime/clock_getres(RTC+PIT, 10ms 입자),
 getuid 계열(전부 0), sigaltstack/prctl(무시), arch_prctl(FS),
 futex(실제 대기 큐: WAIT/WAIT_BITSET/WAKE/WAKE_BITSET/
@@ -388,8 +437,9 @@ prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
 암호용 아님), /dev/null·/dev/zero, 커널이 현재 네트워크 설정으로
 생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용).
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
-환경 변수는 HOME=/, PATH=/, MUSEOS=0.15, LD_LIBRARY_PATH=/lib가
-들어갑니다(execve의 envp는 여전히 무시 — 고정 환경).
+환경 변수는 execve envp가 키별로 우선하고, 없는 키만
+HOME=/, PATH=/, MUSEOS=0.16, LD_LIBRARY_PATH=/lib 기본값으로
+채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·파일 MAP_SHARED·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
 
@@ -475,8 +525,9 @@ C 프로그램(musl)은 `tools/build-musl.sh`가 빌드합니다: musl 1.2.5
 `-dynamic-linker /lib/ld-musl-x86_64.so.1`로 링크합니다.
 정적 PIE는 `musl-gcc -static-pie` 스펙이 항상 -dynamic-linker를
 붙여 PT_INTERP가 생기므로 rcrt1.o로 직접 링크합니다. 직접 만든
-`libfoo.so`도 함께 빌드해 `/LIB`에 넣고, `libbar.so`는 일부러
-디스크에 넣지 않아 `dynbar`의 누락 오류 경로를 만듭니다. Linux
+`libfoo.so`도 함께 빌드해 `/LIB`에 넣고, `libbar.so`는
+`/ALT`에만 넣어 기본 검색으로는 못 찾게 합니다(`dynbar`
+누락 오류 경로 + LD_LIBRARY_PATH=/alt 성공 경로). Linux
 x86_64 + gcc가 필요하고, 그 외 환경(macOS 등)에서는 경고 후
 건너뛰어 커널·Rust 유저랜드만 빌드되며 디스크에 C ELF가 빠집니다
 (macOS에서 C 빌드는 검증하지 못했습니다). musl 캐시를 지우려면
@@ -533,21 +584,22 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   내장되고 `SH.ELF`로 디스크에도 들어갑니다
 - `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
   argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
-- `userland/c/` — C 데모 8개: 정적 PIE 5개
-  (helloc/cfile/wc/netdemo/threads)와 동적 링크 3개
+- `userland/c/` — C 데모 9개: 정적 PIE 6개
+  (helloc/cfile/wc/netdemo/threads/paths)와 동적 링크 3개
   (dynhello/dynfoo/dynbar) + 공유 라이브러리 소스
-  (foo.c/foo.h → libfoo.so, bar.c → 디스크에 넣지 않는
+  (foo.c/foo.h → libfoo.so, bar.c → /ALT에만 넣는
   libbar.so). 디스크에 HELLOC/CFILE/WC/NETDEMO/THREADS/
-  DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
-  libc.so, libfoo.so)로 들어갑니다.
+  PATHS/DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
+  libc.so, libfoo.so), ALT/libbar.so로 들어갑니다.
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
   SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO/THREADS/
-  DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
-  README.TXT, long-name.txt, BIN/)를 만드는 Python 스크립트
+  PATHS/DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
+  ALT/libbar.so, README.TXT, long-name.txt, BIN/)를 만드는
+  Python 스크립트
 
 ## 한계 (아직 없는 것)
 
@@ -564,7 +616,7 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   한 태스크). GUI 상태 읽기의 일부(`mouse` 명령 등)는 셸 태스크
   전용이라는 전제로 락 없이 읽습니다
 - fork는 COW 없이 주소 공간 전체를 복사합니다(최대 32MiB 윈도우).
-  시그널·프로세스 그룹·작업 제어·cwd 없음.
+  시그널·프로세스 그룹·작업 제어 없음.
   ELF는 ET_EXEC/ET_DYN(정적 PIE + PT_INTERP 동적 링크),
   메인/인터프리터 이미지 span 각 8MiB 상한, 유저 힙은 brk
   최대 4MiB.
@@ -587,12 +639,15 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   시그널 전달이 없어 pthread_kill/pthread_cancel과 robust
   mutex, 우선순위/스케줄링 정책(pthread_setschedparam)은
   동작하지 않고, 파일 MAP_SHARED, posix_spawn(CLONE_VM
-  단독), cwd/dirfd 상대 경로가 없습니다. 파일 mmap은 eager
+  단독)가 없습니다. 심볼릭 링크와 rename이 없고, 가상
+  /dev·/etc로는 chdir할 수 없으며(ENOENT), dirfd가 보유한
+  경로는 그 디렉터리가 지워져도 갱신되지 않습니다. cwd
+  대소문자는 입력한 표기 그대로 보고됩니다(FAT 조회는
+  대소문자 무시). 파일 mmap은 eager
   copy라 페이지 캐시·수요 페이징·파일과의 일관성이 없고
   (EOF 뒤는 SIGBUS 대신 0), 매핑당 4MiB 상한과 힌트 주소
   무시, 실패한 MAP_FIXED는 교체된 옛 매핑을 복원하지
-  않습니다. execve envp를 무시해 LD_LIBRARY_PATH를 바꿀 수
-  없습니다(고정 /lib). futex는 private
+  않습니다. futex는 private
   전용이라 프로세스 간 공유 futex는 안 되고, 스레드 상한은
   태스크 테이블 32개를 셸·idle·netd와 나눠 쓰는 만큼입니다.
   비리더 스레드가 execve하면 tgid가 바뀌지 않습니다(Linux와
@@ -612,5 +667,5 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 ## 다음 단계 로드맵
 
 시그널 + 작업 제어 →
-cwd/dirfd + execve envp →
+posix_spawn / rename·심볼릭 링크 →
 커널 고위 주소 매핑 / 우선순위 스케줄링

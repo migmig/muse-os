@@ -15,6 +15,8 @@ FAT16 파일시스템 이미지를 직접 써서 macOS와 Linux에서 똑같이 
     /DYNHELLO.ELF 등  동적 링크 musl 데모 (PT_INTERP ld-musl)
     /LIB/ld-musl-x86_64.so.1, /LIB/libc.so, /LIB/libfoo.so
                       동적 링커 + 공유 라이브러리 (LFN)
+    /ALT/libbar.so    기본 검색 경로 밖에 둔 라이브러리
+                      (LD_LIBRARY_PATH=/alt 로만 찾힘, 0.16.0)
 
 사용법:
     python3 tools/mkdisk.py <hello.elf> [filedemo.elf] [sh.elf] [tools.elf] <출력 이미지> [--size-mib 16]
@@ -66,6 +68,8 @@ Try:
                       dynhello         dynamic musl + dlopen + file mmap
                       dynfoo           DT_NEEDED libfoo.so from /lib
                       dynbar           missing libbar.so: ld-musl error
+                      paths            cwd/dirfd/envp checks (20)
+                      cd LIB / pwd / ls   shell cwd (0.16.0)
   net / ping 10.0.2.2 / nslookup example.com / httpget example.com
 """
 
@@ -292,6 +296,8 @@ def main(argv):
     parser.add_argument("--wc", help="musl C wc ELF (WC.ELF)")
     parser.add_argument("--netdemo", help="musl C sockets demo ELF (NETDEMO.ELF)")
     parser.add_argument("--threads", help="musl pthread demo ELF (THREADS.ELF)")
+    parser.add_argument("--paths", help="musl cwd/dirfd/envp demo ELF (PATHS.ELF)")
+    parser.add_argument("--libbar", help="libbar.so for /ALT/libbar.so")
     parser.add_argument("--dynhello", help="dynamic musl demo ELF (DYNHELLO.ELF)")
     parser.add_argument("--dynfoo", help="dynamic libfoo demo ELF (DYNFOO.ELF)")
     parser.add_argument("--dynbar", help="missing-library demo ELF (DYNBAR.ELF)")
@@ -332,6 +338,8 @@ def main(argv):
         wc = read_input(args.wc) if args.wc else None
         netdemo = read_input(args.netdemo) if args.netdemo else None
         threads = read_input(args.threads) if args.threads else None
+        paths = read_input(args.paths) if args.paths else None
+        libbar = read_input(args.libbar) if args.libbar else None
         dynhello = read_input(args.dynhello) if args.dynhello else None
         dynfoo = read_input(args.dynfoo) if args.dynfoo else None
         dynbar = read_input(args.dynbar) if args.dynbar else None
@@ -372,6 +380,12 @@ def main(argv):
         tree.append(Node("DYNFOO.ELF", data=dynfoo))
     if dynbar is not None:
         tree.append(Node("DYNBAR.ELF", data=dynbar))
+    if paths is not None:
+        tree.append(Node("PATHS.ELF", data=paths))
+    if libbar is not None:
+        tree.append(Node("ALT", children=[
+            Node("libbar.so", data=libbar, long_name="libbar.so"),
+        ]))
     lib_children = []
     if ldmusl is not None:
         lib_children.append(Node("ld-musl-x86_64.so.1", data=ldmusl,
