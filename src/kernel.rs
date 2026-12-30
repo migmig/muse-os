@@ -19,6 +19,8 @@
 //!   * priority scheduling (0.18.0): nice-weighted virtual runtime
 //!     for SCHED_OTHER, strict SCHED_FIFO/RR real-time classes,
 //!     CPU affinity masks
+//!   * page cache + demand paging (0.19.0): VMAs, fault-driven
+//!     exec/mmap/brk/stack, COW fork, MAP_SHARED writeback
 //!
 //! No external crates. Interrupt entry stubs are written in global_asm
 //! because stable Rust has no x86-interrupt ABI; the stubs save all GPRs
@@ -690,83 +692,82 @@ pub fn free_frames_at(addr: u64, n: usize) -> bool {
     true
 }
 
-/// A zeroed byte buffer backed directly by contiguous frames,
-/// bypassing the 2 MiB kernel heap. Large transient kernel
-/// buffers live here: ELF images and the PT_INTERP interpreter
-/// (ld-musl is ~780 KiB; growing a heap Vec for it panicked with
-/// allocation failure), and the eager copy behind a file-backed
-/// MAP_PRIVATE mmap (up to MMAP_MAX_LEN). Allocation failure is
-/// reported to the caller (ENOMEM / exec error), never a panic.
-pub struct FrameBuf {
-    base: u64,
-    frames: usize,
-    len: usize,
+// ---------------------------------------------------------------------------
+// Frame reference counts (0.19.0, page cache / COW).
+//
+// User leaf frames and page-cache frames are reference counted:
+// every PTE that maps the frame and every cache entry that holds
+// it owns one reference, and the frame returns to the pool when
+// the count reaches zero. A count of 0 means "legacy unique
+// ownership" (page-table frames, kernel stacks, DMA buffers,
+// FrameBuf): those are freed directly with free_frames_at and
+// never pass through here. alloc_frame_ref creates a frame with
+// count 1; frame_ref_dec on a count-0 frame frees it directly,
+// so free_user_frames can take a mixed list (tables + leaves).
+// ---------------------------------------------------------------------------
+
+static mut FRAME_REF: [u16; MAX_FRAMES] = [0; MAX_FRAMES];
+
+fn frame_ref_inc(phys: u64) {
+    let idx = (phys / FRAME_SIZE) as usize;
+    if idx >= MAX_FRAMES {
+        return;
+    }
+    let flags = frame_lock();
+    unsafe {
+        let r = &mut (*ptr::addr_of_mut!(FRAME_REF))[idx];
+        *r = r.saturating_add(1);
+    }
+    frame_unlock(flags);
 }
 
-impl FrameBuf {
-    pub fn new_zeroed(len: usize) -> Option<FrameBuf> {
-        if len == 0 {
-            return Some(FrameBuf { base: 0, frames: 0, len: 0 });
-        }
-        let frames = (len + FRAME_SIZE as usize - 1) / FRAME_SIZE as usize;
-        let base = alloc_frames(frames)?;
-        unsafe {
-            ptr::write_bytes(phys_to_virt(base) as *mut u8, 0, frames * FRAME_SIZE as usize);
-        }
-        Some(FrameBuf { base, frames, len })
+/// Drop one reference; frees the frame when the last one goes.
+/// A legacy frame (count 0) is freed directly.
+fn frame_ref_dec(phys: u64) {
+    let idx = (phys / FRAME_SIZE) as usize;
+    if idx >= MAX_FRAMES {
+        return;
     }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        if self.len == 0 {
-            return &[];
+    let flags = frame_lock();
+    let last = unsafe {
+        let r = &mut (*ptr::addr_of_mut!(FRAME_REF))[idx];
+        if *r > 1 {
+            *r -= 1;
+            false
+        } else {
+            *r = 0;
+            true
         }
-        unsafe { core::slice::from_raw_parts(phys_to_virt(self.base) as *const u8, self.len) }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        if self.len == 0 {
-            return &mut [];
-        }
-        unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.base) as *mut u8, self.len) }
-    }
-
-    /// Shrink the logical length (file shrank between stat/read).
-    pub fn truncate(&mut self, len: usize) {
-        if len < self.len {
-            self.len = len;
-        }
-    }
-}
-
-impl Drop for FrameBuf {
-    fn drop(&mut self) {
-        if self.frames > 0 {
-            let _ = free_frames_at(self.base, self.frames);
-        }
+    };
+    frame_unlock(flags);
+    if last {
+        let _ = free_frames_at(phys, 1);
     }
 }
 
-/// Read a whole disk file (at most `max` bytes) into a
-/// frame-backed buffer. Used for ELF images and the interpreter
-/// so multi-hundred-KiB files never touch the kernel heap.
-fn read_disk_file(path: &str, max: usize) -> Result<FrameBuf, &'static str> {
-    let (size, is_dir, _ino) =
-        crate::storage::fs_stat(path).map_err(|e| e.message())?;
-    if is_dir {
-        return Err("is a directory");
+fn frame_ref_count(phys: u64) -> u16 {
+    let idx = (phys / FRAME_SIZE) as usize;
+    if idx >= MAX_FRAMES {
+        return 0;
     }
-    if size as usize > max {
-        return Err("file too large");
+    let flags = frame_lock();
+    let n = unsafe { (*ptr::addr_of!(FRAME_REF))[idx] };
+    frame_unlock(flags);
+    n
+}
+
+/// Allocate one zeroed frame with reference count 1 (the caller
+/// owns that reference: a PTE, a cache entry, or a transient
+/// copy source that must frame_ref_dec when done).
+fn alloc_frame_ref() -> Option<u64> {
+    let f = alloc_frames(1)?;
+    unsafe {
+        ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, FRAME_SIZE as usize);
+        let flags = frame_lock();
+        (*ptr::addr_of_mut!(FRAME_REF))[(f / FRAME_SIZE) as usize] = 1;
+        frame_unlock(flags);
     }
-    let mut buf = FrameBuf::new_zeroed(size as usize)
-        .ok_or("out of frames or conflicting segment pages")?;
-    let n = crate::storage::read_file_into(path, buf.as_mut_slice())?;
-    buf.truncate(n);
-    Ok(buf)
+    Some(f)
 }
 
 // ---------------------------------------------------------------------------
@@ -2911,6 +2912,27 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             );
             BP_HIT.store(true, Ordering::SeqCst);
         }
+        14 if f.cs & 3 == 3 => {
+            // Page fault in ring 3: demand paging / COW first
+            // (0.19.0); only an unresolvable fault kills.
+            let cr2: u64;
+            unsafe {
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
+            }
+            let access = if f.error_code & 0x10 != 0 {
+                Access::Exec
+            } else if f.error_code & 0x2 != 0 {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            match resolve_user_fault(cr2, access, f.rsp) {
+                FaultResult::Handled => {}
+                FaultResult::Kill(code, why) => {
+                    handle_user_fault_code(f, code, why);
+                }
+            }
+        }
         v if f.cs & 3 == 3 && v != 2 && v != 8 => {
             // Exception in ring 3: kill only the user task.
             handle_user_fault(f);
@@ -3847,6 +3869,9 @@ pub struct UserSpace {
     /// parent's; kernel spawns start at "/"). Ignored for
     /// thread spawns, which share the process (and its cwd).
     cwd: alloc::string::String,
+    /// VMA list describing the address space (0.19.0 demand
+    /// paging). Fork clones the parent's; exec replaces it.
+    vmas: alloc::vec::Vec<Vma>,
 }
 
 /// Saved ring-3 register state a fork child resumes with.
@@ -3897,7 +3922,8 @@ enum OpenFd {
     /// Network socket (net.rs table id). Refcounted like pipes:
     /// dup/fork add a reference, close/exit remove one.
     Socket(u32),
-    /// Virtual read-only file: 0 = /etc/resolv.conf, 1 = /etc/hosts.
+    /// Virtual read-only file: 0 = /etc/resolv.conf, 1 = /etc/hosts,
+    /// 2 = /proc/vmstat (page-cache / fault counters, 0.19.0).
     /// Content is generated from the live network configuration,
     /// which is what makes musl getaddrinfo() work unmodified.
     Virtual { kind: u8, offset: u64 },
@@ -3968,6 +3994,8 @@ struct ProcData {
     group: GroupState,
     /// Tid driving an execve (exempt from the ExecKill checkpoint).
     exec_owner: usize,
+    /// VMA list (0.19.0): every user region, demand-paged.
+    vmas: alloc::vec::Vec<Vma>,
 }
 
 struct ProcShared {
@@ -4468,7 +4496,7 @@ pub fn spawn(name: &'static str, entry: fn(u64), arg: u64) -> Option<usize> {
 fn free_user_frames(frames: &[u64]) {
     for f in frames {
         if *f != 0 {
-            let _ = free_frames_at(*f, 1);
+            frame_ref_dec(*f);
         }
     }
 }
@@ -4585,6 +4613,7 @@ fn spawn_inner(
                                         live_threads: 1,
                                         group: GroupState::Running,
                                         exec_owner: 0,
+                                        vmas: core::mem::take(&mut u.vmas),
                                     });
                                     (Some(proc), i, u.parent)
                                 }
@@ -5029,7 +5058,7 @@ pub fn reap_finished() {
         }
         for f in frames.iter() {
             if *f != 0 {
-                let _ = free_frames_at(*f, 1);
+                frame_ref_dec(*f);
             }
         }
     }
@@ -5374,7 +5403,7 @@ fn sched_tick(advance_global: bool, from_user: bool) {
 //  write(fd,...) is generalised: fd 1/2 console, file fds write to
 //  the FAT disk (write-through, flushed before returning).
 //  19 fork()                -> child pid in parent, 0 in child
-//                              (eager address-space copy, fds cloned)
+//                              (COW address-space share, fds cloned)
 //  20 execve(path, argv)    -> never returns on success; argv is a
 //                              NULL-terminated char* array (or 0).
 //                              ELF from FAT disk (embedded sh/hello
@@ -5400,9 +5429,11 @@ const USER_CODE_VA: u64 = USER_BASE;
 /// lives in [USER_BASE, USER_LIMIT); the stack top is the limit.
 const USER_LIMIT: u64 = USER_BASE + 0x200_0000; // 32 MiB window
 const USER_STACK_TOP: u64 = USER_LIMIT;
-// 8 pages: the user shell's nested demo/selftest frames overflowed
-// a 4-page stack (guard-page fault); 32 KiB matches kernel stacks.
-const USER_STACK_PAGES: u64 = 8;
+// Stack reservation (0.19.0): 64 pages (256 KiB) of VMA, demand
+// paged with a growth check against rsp; only the top
+// USER_STACK_EAGER pages are mapped at exec (argv/env/auxv).
+const USER_STACK_PAGES: u64 = 64;
+const USER_STACK_EAGER: u64 = 4;
 const USER_STACK_BASE: u64 = USER_STACK_TOP - USER_STACK_PAGES * FRAME_SIZE;
 const USER_STACK_GUARD: u64 = USER_STACK_BASE - FRAME_SIZE;
 /// ELF image footprint cap (segments only) and brk heap cap.
@@ -5786,6 +5817,11 @@ fn copy_from_user(dst: &mut [u8], user_ptr: u64, len: usize) -> bool {
     let mut done = 0usize;
     while done < len {
         let va = user_ptr + done as u64;
+        // Demand-page the buffer in (0.19.0): an untouched VMA
+        // page is a valid syscall buffer, not EFAULT.
+        if !ensure_user_page(va, false) {
+            return false;
+        }
         let phys = match translate_user(va) {
             Some(p) => p,
             None => return false,
@@ -5814,6 +5850,9 @@ fn copy_to_user(user_ptr: u64, src: &[u8]) -> bool {
     let mut done = 0usize;
     while done < len {
         let va = user_ptr + done as u64;
+        if !ensure_user_page(va, true) {
+            return false;
+        }
         let phys = match translate_user_perm(va, true) {
             Some(p) => p,
             None => return false,
@@ -5860,7 +5899,7 @@ fn validate_user_range(user_ptr: u64, len: usize, writable: bool) -> bool {
     }
     let mut va = user_ptr & !(FRAME_SIZE - 1);
     while va < end {
-        if translate_user_perm(va, writable).is_none() {
+        if !ensure_user_page(va, writable) {
             return false;
         }
         va += FRAME_SIZE;
@@ -6202,6 +6241,11 @@ fn futex_wait(addr: u64, val: u32, deadline: u64, bitset: u32) -> i64 {
     }
     let cur = current_task_id();
     let tgid = current_tgid();
+    // Fault the futex word in before taking FUTEX_LOCK (the
+    // copy under the lock then only walks present pages).
+    if !ensure_user_page(addr, false) {
+        return ERR_EFAULT;
+    }
     loop {
         // Clear the wake flag and arm the timeout BEFORE
         // enqueueing: a wake that lands after enqueue sets
@@ -6392,6 +6436,14 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
             kick_idle_cpus();
         }
         if last {
+            // Shared-mapping stores reach the disk before the
+            // address space goes away (exit is a writeback
+            // point, like msync). Disk polling is safe with
+            // interrupts off here.
+            let (wcr3, wvmas) = p.with(|d| (d.cr3, d.vmas.clone()));
+            if wcr3 != 0 {
+                writeback_shared(wcr3, &wvmas);
+            }
             // Process is dead: close fds now (pipe peers see EOF
             // promptly); frames are freed by reap_finished.
             p.with(|d| release_fds(&mut d.fds));
@@ -6465,6 +6517,1021 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
 /// Backwards-compatible name for single-threaded callers.
 fn user_task_terminate(code: i64, why: &str) -> ! {
     thread_terminate(code, why, false)
+}
+
+
+// ---------------------------------------------------------------------------
+// Virtual memory areas, page cache, demand paging (0.19.0).
+//
+// Every user region is described by a Vma in the process: ELF
+// segments, the stack reservation, brk, and mmap ranges. Pages
+// are materialised on fault (demand paging) instead of eagerly:
+//   * anonymous pages are zero-filled private frames;
+//   * file pages come from the page cache, keyed by
+//     (file ino, page index). A read/exec fault on a private
+//     file mapping maps the cache frame directly (shared with
+//     every other mapper and with read()); a write fault copies
+//     it first (COW). MAP_SHARED maps the cache frame writable,
+//     so stores are visible to other mappers and to read()
+//     immediately, and reach the disk on msync/fsync/close, at
+//     munmap/exec/exit, or when the cache evicts the page.
+//   * fork shares present pages copy-on-write (shared mappings
+//     stay shared); the child clones the VMA list, so untouched
+//     pages fault in independently in both processes.
+//
+// Ownership: a mapped leaf frame is one reference (see frame
+// refcounts); the process records one entry per mapped page in
+// ProcData::frames, page-table frames included as legacy
+// entries. munmap/exit drop exactly the references they remove.
+//
+// Locking: CACHE_LOCK guards the cache table and is held across
+// the disk read/writeback of a page (the virtio driver polls and
+// never sleeps, so the hold is bounded; other CPUs spin with
+// interrupts off meanwhile — a documented simplification).
+// Order: FUTEX -> SCHED -> PROC -> CACHE -> DISK, and PROC is
+// never held while taking CACHE (VMAs are cloned out first, the
+// page is fetched, then PROC is retaken to install the PTE and
+// re-validate the VMA). The fault handler runs with interrupts
+// off (interrupt gate) and never sleeps.
+// ---------------------------------------------------------------------------
+
+const PTE_COW: u64 = 1 << 9; // available bit: copy on write
+const PTE_DIRTY: u64 = 1 << 6;
+const PROT_R: u8 = 1;
+const PROT_W: u8 = 2;
+const PROT_X: u8 = 4;
+const MAX_VMAS: usize = 256;
+
+#[derive(Clone)]
+enum VmaKind {
+    /// Zero-filled pages. `shared` keeps the frame shared across
+    /// fork (MAP_SHARED|MAP_ANONYMOUS); private anon is COW.
+    Anon { shared: bool },
+    /// File-backed pages through the page cache. `off` is the
+    /// file offset corresponding to `start`. For ELF segments
+    /// `elf_valid_end` is the VA where file bytes end (bss past
+    /// it reads as zero, and the straddling page is a private
+    /// copy with a zeroed tail); for plain mmap it is u64::MAX
+    /// and the live file size decides (access to a page fully
+    /// past EOF is SIGBUS, the partial last page zero-fills).
+    File {
+        handle: crate::storage::FileHandle,
+        off: u64,
+        shared: bool,
+        elf_valid_end: u64,
+    },
+    /// Embedded ELF bytes in the kernel image (sh/hello fallback
+    /// when the disk has no copy). Faults copy out of the image;
+    /// the image page itself is never mapped into ring 3.
+    Embedded {
+        base: u64,
+        len: u64,
+        off: u64,
+        valid_end: u64,
+    },
+}
+
+impl VmaKind {
+    fn shared(&self) -> bool {
+        match self {
+            VmaKind::Anon { shared } => *shared,
+            VmaKind::File { shared, .. } => *shared,
+            VmaKind::Embedded { .. } => false,
+        }
+    }
+    /// Same backing, for VMA merging and fault re-validation.
+    fn same_backing(&self, other: &VmaKind) -> bool {
+        match (self, other) {
+            (VmaKind::Anon { shared: a }, VmaKind::Anon { shared: b }) => a == b,
+            (
+                VmaKind::File {
+                    handle: ha,
+                    shared: sa,
+                    ..
+                },
+                VmaKind::File {
+                    handle: hb,
+                    shared: sb,
+                    ..
+                },
+            ) => sa == sb && ha.ino() == hb.ino(),
+            (
+                VmaKind::Embedded {
+                    base: ba,
+                    len: la,
+                    off: oa,
+                    valid_end: va,
+                },
+                VmaKind::Embedded {
+                    base: bb,
+                    len: lb,
+                    off: ob,
+                    valid_end: vb,
+                },
+            ) => ba == bb && la == lb && oa == ob && va == vb,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Vma {
+    start: u64,
+    end: u64, // page-aligned, exclusive
+    prot: u8, // PROT_R/W/X; 0 = PROT_NONE (any access faults)
+    kind: VmaKind,
+    /// Stack reservation: faults are only honoured near the
+    /// current stack pointer (growth), not for wild pointers
+    /// that happen to land in the reservation.
+    grow_down: bool,
+}
+
+impl Vma {
+    fn contains(&self, va: u64) -> bool {
+        va >= self.start && va < self.end
+    }
+    /// File offset of the page at `va` (File kind only).
+    fn file_off_at(&self, va: u64) -> u64 {
+        match &self.kind {
+            VmaKind::File { off, .. } => off + (va - self.start),
+            _ => 0,
+        }
+    }
+}
+
+fn vma_find(vmas: &[Vma], va: u64) -> Option<usize> {
+    vmas.iter().position(|v| v.contains(va))
+}
+
+/// Insert keeping the list sorted and non-overlapping; merges
+/// with an adjacent compatible VMA (same prot/kind continuity)
+/// so brk growth and repeated anon mmaps stay one entry.
+/// Returns false on overlap or when the table is full.
+fn vma_insert(vmas: &mut alloc::vec::Vec<Vma>, vma: Vma) -> bool {
+    if vma.start >= vma.end {
+        return true; // empty range: nothing to record
+    }
+    for v in vmas.iter() {
+        if vma.start < v.end && v.start < vma.end {
+            return false; // overlap
+        }
+    }
+    // Merge with previous / next when contiguous and compatible.
+    let mut vma = vma;
+    if let Some(i) = vmas.iter().position(|v| v.end == vma.start) {
+        let prev = &vmas[i];
+        let mergeable = prev.prot == vma.prot
+            && prev.grow_down == vma.grow_down
+            && prev.kind.same_backing(&vma.kind)
+            && match (&prev.kind, &vma.kind) {
+                (VmaKind::Anon { .. }, VmaKind::Anon { .. }) => true,
+                (
+                    VmaKind::File { off: po, elf_valid_end: pe, .. },
+                    VmaKind::File { off: no, elf_valid_end: ne, .. },
+                ) => {
+                    *pe == u64::MAX
+                        && *ne == u64::MAX
+                        && *no == po + (prev.end - prev.start)
+                }
+                _ => false,
+            };
+        if mergeable {
+            vma.start = prev.start;
+            if let (VmaKind::File { off, .. }, VmaKind::File { off: po, .. }) =
+                (&mut vma.kind, &prev.kind)
+            {
+                *off = *po;
+            }
+            vmas.remove(i);
+        }
+    }
+    if let Some(i) = vmas.iter().position(|v| v.start == vma.end) {
+        let next = &vmas[i];
+        let mergeable = next.prot == vma.prot
+            && next.grow_down == vma.grow_down
+            && next.kind.same_backing(&vma.kind)
+            && match (&vma.kind, &next.kind) {
+                (VmaKind::Anon { .. }, VmaKind::Anon { .. }) => true,
+                (
+                    VmaKind::File { off: vo, elf_valid_end: ve, .. },
+                    VmaKind::File { off: no, elf_valid_end: ne, .. },
+                ) => {
+                    *ve == u64::MAX
+                        && *ne == u64::MAX
+                        && *no == vo + (vma.end - vma.start)
+                }
+                _ => false,
+            };
+        if mergeable {
+            vma.end = next.end;
+            vmas.remove(i);
+        }
+    }
+    if vmas.len() >= MAX_VMAS {
+        return false;
+    }
+    let pos = vmas
+        .iter()
+        .position(|v| v.start > vma.start)
+        .unwrap_or(vmas.len());
+    vmas.insert(pos, vma);
+    true
+}
+
+/// Ensure a VMA boundary exists at `addr` (split the containing
+/// VMA). No-op at an existing boundary or outside all VMAs.
+fn vma_split(vmas: &mut alloc::vec::Vec<Vma>, addr: u64) {
+    if let Some(i) = vma_find(vmas, addr) {
+        let v = &vmas[i];
+        if v.start == addr {
+            return;
+        }
+        let mut hi = v.clone();
+        hi.start = addr;
+        match &mut hi.kind {
+            VmaKind::File { off, .. } => *off += addr - v.start,
+            VmaKind::Embedded { off, .. } => *off += addr - v.start,
+            VmaKind::Anon { .. } => {}
+        }
+        vmas[i].end = addr;
+        vmas.insert(i + 1, hi);
+    }
+}
+
+/// Remove VMAs covering [start, end); returns the removed pieces
+/// (for dirty-marking shared file pages before unmapping).
+fn vma_remove_range(
+    vmas: &mut alloc::vec::Vec<Vma>,
+    start: u64,
+    end: u64,
+) -> alloc::vec::Vec<Vma> {
+    vma_split(vmas, start);
+    vma_split(vmas, end);
+    let mut removed = alloc::vec::Vec::new();
+    let mut i = 0;
+    while i < vmas.len() {
+        if vmas[i].start >= start && vmas[i].end <= end {
+            removed.push(vmas.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    removed
+}
+
+/// True when [start, end) is fully covered by VMAs.
+fn vma_covers(vmas: &[Vma], start: u64, end: u64) -> bool {
+    let mut cur = start;
+    while cur < end {
+        match vmas.iter().find(|v| v.contains(cur)) {
+            Some(v) => cur = v.end,
+            None => return false,
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Page cache: 256 pages (1 MiB) of file data, LRU-approximate
+// eviction (least recently used among pages no PTE maps; clean
+// victims first, dirty victims are written back). The cap is
+// soft: if every cached page is currently mapped, the cache
+// grows past it rather than breaking sharing coherence.
+// ---------------------------------------------------------------------------
+
+const CACHE_PAGES: usize = 256;
+
+struct CacheEntry {
+    ino: u64,
+    index: u64, // page index in the file
+    frame: u64, // cache owns one reference
+    dirty: bool,
+    last_used: u64,
+    handle: crate::storage::FileHandle, // for writeback
+}
+
+static CACHE_LOCK: SpinLock = SpinLock::new();
+static mut CACHE: Option<alloc::vec::Vec<CacheEntry>> = None;
+static CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static CACHE_WRITEBACKS: AtomicU64 = AtomicU64::new(0);
+static CACHE_DISK_READS: AtomicU64 = AtomicU64::new(0);
+static FAULT_DEMAND: AtomicU64 = AtomicU64::new(0);
+static FAULT_COW: AtomicU64 = AtomicU64::new(0);
+static FAULT_SIGBUS: AtomicU64 = AtomicU64::new(0);
+
+pub struct CacheStats {
+    pub entries: usize,
+    pub dirty: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub writebacks: u64,
+    pub disk_reads: u64,
+    pub demand_faults: u64,
+    pub cow_faults: u64,
+    pub sigbus_faults: u64,
+}
+
+pub fn cache_stats() -> CacheStats {
+    let flags = CACHE_LOCK.lock();
+    let (entries, dirty) = unsafe {
+        match &*ptr::addr_of!(CACHE) {
+            Some(c) => (c.len(), c.iter().filter(|e| e.dirty).count()),
+            None => (0, 0),
+        }
+    };
+    CACHE_LOCK.unlock(flags);
+    CacheStats {
+        entries,
+        dirty,
+        hits: CACHE_HITS.load(Ordering::Relaxed),
+        misses: CACHE_MISSES.load(Ordering::Relaxed),
+        evictions: CACHE_EVICTIONS.load(Ordering::Relaxed),
+        writebacks: CACHE_WRITEBACKS.load(Ordering::Relaxed),
+        disk_reads: CACHE_DISK_READS.load(Ordering::Relaxed),
+        demand_faults: FAULT_DEMAND.load(Ordering::Relaxed),
+        cow_faults: FAULT_COW.load(Ordering::Relaxed),
+        sigbus_faults: FAULT_SIGBUS.load(Ordering::Relaxed),
+    }
+}
+
+/// Caller holds CACHE_LOCK. Write one dirty entry back to disk
+/// (only the bytes inside the current file size; a shared store
+/// past EOF never extends the file). Clears dirty on success.
+fn cache_writeback_entry(entry: &mut CacheEntry) -> Result<(), i64> {
+    if !entry.dirty {
+        return Ok(());
+    }
+    let mut handle = entry.handle.clone();
+    let _ = crate::storage::fs_refresh(&mut handle);
+    entry.handle.size = handle.size;
+    let start = entry.index * FRAME_SIZE;
+    if start >= handle.size as u64 {
+        entry.dirty = false; // file shrank past this page: discard
+        return Ok(());
+    }
+    let n = ((handle.size as u64 - start) as usize).min(FRAME_SIZE as usize);
+    let mut buf = alloc::vec![0u8; n];
+    unsafe {
+        ptr::copy_nonoverlapping(
+            phys_to_virt(entry.frame) as *const u8,
+            buf.as_mut_ptr(),
+            n,
+        );
+    }
+    crate::storage::fs_write(&mut handle, start, &buf).map_err(|e| e.errno())?;
+    entry.handle.size = handle.size;
+    entry.dirty = false;
+    CACHE_WRITEBACKS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Write back every dirty cached page of one file (or all files
+/// when `ino` is None). Returns 0 or the first errno.
+fn cache_writeback(ino: Option<u64>) -> i64 {
+    let flags = CACHE_LOCK.lock();
+    let mut result = 0i64;
+    unsafe {
+        if let Some(cache) = &mut *ptr::addr_of_mut!(CACHE) {
+            for entry in cache.iter_mut() {
+                if ino.map_or(true, |i| i == entry.ino) && entry.dirty {
+                    if let Err(e) = cache_writeback_entry(entry) {
+                        if result == 0 {
+                            result = e;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CACHE_LOCK.unlock(flags);
+    result
+}
+
+fn cache_mark_dirty(ino: u64, index: u64) {
+    let flags = CACHE_LOCK.lock();
+    unsafe {
+        if let Some(cache) = &mut *ptr::addr_of_mut!(CACHE) {
+            for entry in cache.iter_mut() {
+                if entry.ino == ino && entry.index == index {
+                    entry.dirty = true;
+                }
+            }
+        }
+    }
+    CACHE_LOCK.unlock(flags);
+}
+
+/// Drop every cached page of a file (unlink/truncate): dirty
+/// data that was never written back is discarded, mapped frames
+/// survive on their PTE references. Documented deviation from
+/// POSIX keep-alive semantics, matching the FAT handle model.
+pub fn cache_invalidate_ino(ino: u64) {
+    let flags = CACHE_LOCK.lock();
+    let mut dropped = alloc::vec::Vec::new();
+    unsafe {
+        if let Some(cache) = &mut *ptr::addr_of_mut!(CACHE) {
+            let mut i = 0;
+            while i < cache.len() {
+                if cache[i].ino == ino {
+                    dropped.push(cache.remove(i).frame);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    CACHE_LOCK.unlock(flags);
+    for f in dropped {
+        frame_ref_dec(f);
+    }
+}
+
+/// Rename: the overwritten file's pages (new ino) are dropped,
+/// then the moved file's pages follow it to its new identity.
+pub fn cache_rename_ino(old_ino: u64, new_ino: u64, new_handle: &crate::storage::FileHandle) {
+    if old_ino == new_ino {
+        return;
+    }
+    cache_invalidate_ino(new_ino);
+    let flags = CACHE_LOCK.lock();
+    unsafe {
+        if let Some(cache) = &mut *ptr::addr_of_mut!(CACHE) {
+            for entry in cache.iter_mut() {
+                if entry.ino == old_ino {
+                    entry.ino = new_ino;
+                    entry.handle = new_handle.clone();
+                }
+            }
+        }
+    }
+    CACHE_LOCK.unlock(flags);
+}
+
+/// Coherence for fd write(): bytes just written through to disk
+/// are merged into the cached page when one exists, so mappers
+/// and later readers see them. Absent pages are not populated
+/// (a later fault reads them from disk).
+fn cache_update(ino: u64, offset: u64, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let flags = CACHE_LOCK.lock();
+    unsafe {
+        if let Some(cache) = &mut *ptr::addr_of_mut!(CACHE) {
+            let mut done = 0usize;
+            while done < data.len() {
+                let pos = offset + done as u64;
+                let index = pos / FRAME_SIZE;
+                let within = (pos % FRAME_SIZE) as usize;
+                let n = (FRAME_SIZE as usize - within).min(data.len() - done);
+                for entry in cache.iter_mut() {
+                    if entry.ino == ino && entry.index == index {
+                        ptr::copy_nonoverlapping(
+                            data.as_ptr().add(done),
+                            (phys_to_virt(entry.frame) as *mut u8).add(within),
+                            n,
+                        );
+                    }
+                }
+                done += n;
+            }
+        }
+    }
+    CACHE_LOCK.unlock(flags);
+}
+
+enum CacheGet {
+    /// Frame with one reference owned by the caller.
+    Page(u64),
+    /// Page is fully past the current EOF (SIGBUS territory).
+    PastEof,
+    Err(i64),
+}
+
+/// Fetch one file page through the cache, reading it from disk
+/// on a miss (the partial last page zero-fills past EOF).
+fn cache_get(handle: &crate::storage::FileHandle, index: u64) -> CacheGet {
+    let ino = handle.ino();
+    let flags = CACHE_LOCK.lock();
+    // Hit?
+    let hit = unsafe {
+        let cache = (*ptr::addr_of_mut!(CACHE)).get_or_insert_with(alloc::vec::Vec::new);
+        let mut found = None;
+        for entry in cache.iter_mut() {
+            if entry.ino == ino && entry.index == index {
+                entry.last_used = CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+                frame_ref_inc(entry.frame);
+                found = Some(entry.frame);
+                break;
+            }
+        }
+        found
+    };
+    if let Some(frame) = hit {
+        CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        CACHE_LOCK.unlock(flags);
+        return CacheGet::Page(frame);
+    }
+    CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    // Miss: check EOF against the live size, then read the page.
+    let mut handle = handle.clone();
+    if crate::storage::fs_refresh(&mut handle).is_err() {
+        CACHE_LOCK.unlock(flags);
+        return CacheGet::Err(-5); // EIO: entry gone (unlinked?)
+    }
+    if index * FRAME_SIZE >= handle.size as u64 {
+        CACHE_LOCK.unlock(flags);
+        return CacheGet::PastEof;
+    }
+    let frame = match alloc_frame_ref() {
+        Some(f) => f,
+        None => {
+            CACHE_LOCK.unlock(flags);
+            return CacheGet::Err(ERR_ENOMEM);
+        }
+    };
+    let buf = unsafe {
+        core::slice::from_raw_parts_mut(phys_to_virt(frame) as *mut u8, FRAME_SIZE as usize)
+    };
+    match crate::storage::fs_read(&mut handle, index * FRAME_SIZE, buf) {
+        Ok(_) => {
+            CACHE_DISK_READS.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            CACHE_LOCK.unlock(flags);
+            frame_ref_dec(frame);
+            return CacheGet::Err(e.errno());
+        }
+    }
+    // Insert, evicting LRU unmapped pages when over capacity.
+    // The new entry holds the allocation reference; the caller
+    // gets a second one.
+    frame_ref_inc(frame);
+    unsafe {
+        let cache = (*ptr::addr_of_mut!(CACHE)).get_or_insert_with(alloc::vec::Vec::new);
+        cache.push(CacheEntry {
+            ino,
+            index,
+            frame,
+            dirty: false,
+            last_used: CACHE_SEQ.fetch_add(1, Ordering::Relaxed),
+            handle,
+        });
+        while cache.len() > CACHE_PAGES {
+            // Victim: least recently used, not mapped anywhere
+            // (refcount 1 = cache only), clean preferred.
+            let mut victim: Option<usize> = None;
+            for pass in 0..2 {
+                let mut best_used = u64::MAX;
+                for (i, e) in cache.iter().enumerate() {
+                    if e.frame == frame {
+                        continue; // never evict the page just fetched
+                    }
+                    if pass == 0 && e.dirty {
+                        continue;
+                    }
+                    if frame_ref_count(e.frame) > 1 {
+                        continue; // mapped: eviction would break sharing
+                    }
+                    if e.last_used < best_used {
+                        best_used = e.last_used;
+                        victim = Some(i);
+                    }
+                }
+                if victim.is_some() {
+                    break;
+                }
+            }
+            match victim {
+                Some(i) => {
+                    if cache[i].dirty {
+                        let _ = cache_writeback_entry(&mut cache[i]);
+                    }
+                    let evicted = cache.remove(i);
+                    CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                    frame_ref_dec(evicted.frame);
+                }
+                None => break, // everything mapped: soft cap exceeded
+            }
+        }
+    }
+    CACHE_LOCK.unlock(flags);
+    CacheGet::Page(frame)
+}
+
+
+// ---------------------------------------------------------------------------
+// Demand paging fault path, shared by the ring-3 #PF handler and
+// by kernel copy_from/to_user (which faults syscall buffers in
+// instead of returning EFAULT for untouched VMA pages).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+    Exec,
+}
+
+enum FaultResult {
+    Handled,
+    /// Kill the process with this exit code (128+signal).
+    Kill(i64, &'static str),
+}
+
+/// Leaf PTE pointer for `va` in `cr3`, when the intermediate
+/// tables exist (present or not at the leaf).
+fn leaf_pte(cr3: u64, va: u64) -> Option<*mut u64> {
+    if va < USER_BASE || va >= USER_LIMIT {
+        return None;
+    }
+    let mut table = cr3;
+    for level in 0..3 {
+        let shift = 39 - level * 9;
+        let entry = unsafe { *(phys_to_virt(table) as *const u64).add(((va >> shift) & 511) as usize) };
+        if entry & PTE_P == 0 || entry & PTE_PS != 0 || entry & PTE_U == 0 {
+            return None;
+        }
+        table = entry & PTE_ADDR;
+    }
+    Some(unsafe { (phys_to_virt(table) as *mut u64).add(((va >> 12) & 511) as usize) })
+}
+
+fn invlpg(va: u64) {
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+    }
+}
+
+/// Remove one occurrence of `frame` from the owned-frames list
+/// (each entry is one reference; the same frame may legitimately
+/// appear several times when mapped at several VAs).
+fn remove_frame_ref(frames: &mut alloc::vec::Vec<u64>, frame: u64) {
+    if let Some(i) = frames.iter().position(|f| *f == frame) {
+        frames.swap_remove(i);
+    }
+}
+
+/// Mark dirty every present shared-file page in `vmas` whose PTE
+/// dirty bit is set, so cache writeback knows about stores that
+/// happened through the mapping. Caller then cache_writebacks.
+fn mark_shared_dirty(cr3: u64, vmas: &[Vma]) {
+    for vma in vmas {
+        if let VmaKind::File { handle, shared: true, .. } = &vma.kind {
+            let mut va = vma.start;
+            while va < vma.end {
+                if let Some(pte) = leaf_pte(cr3, va) {
+                    let entry = unsafe { *pte };
+                    if entry & PTE_P != 0 && entry & PTE_DIRTY != 0 {
+                        cache_mark_dirty(handle.ino(), vma.file_off_at(va) / FRAME_SIZE);
+                    }
+                }
+                va += FRAME_SIZE;
+            }
+        }
+    }
+}
+
+/// Write back shared-mapping stores of a whole address space
+/// (exit/exec path): dirty-mark from PTEs, then flush the cache
+/// pages of every file that was shared-mapped.
+fn writeback_shared(cr3: u64, vmas: &[Vma]) {
+    mark_shared_dirty(cr3, vmas);
+    let mut inos: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for vma in vmas {
+        if let VmaKind::File { handle, shared: true, .. } = &vma.kind {
+            if !inos.contains(&handle.ino()) {
+                inos.push(handle.ino());
+            }
+        }
+    }
+    for ino in inos {
+        let _ = cache_writeback(Some(ino));
+    }
+}
+
+/// Resolve one user page fault. `rsp` is the interrupted user
+/// stack pointer for stack-growth checks (0 from kernel copy
+/// paths, which skip the proximity check). Never sleeps; disk
+/// reads poll. On Kill the caller terminates the process (or
+/// returns EFAULT, for syscall buffers).
+fn resolve_user_fault(va: u64, access: Access, rsp: u64) -> FaultResult {
+    const SIGSEGV: i64 = 128 + 14; // historical #PF kill code
+    const SIGBUS: i64 = 128 + 7;
+    if va < USER_BASE || va >= USER_LIMIT {
+        return FaultResult::Kill(SIGSEGV, "address outside user window");
+    }
+    let page = va & !(FRAME_SIZE - 1);
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return FaultResult::Kill(SIGSEGV, "no process"),
+    };
+    // Two passes at most: a sibling thread may install the page
+    // (or COW it) while we fetch from disk.
+    for _ in 0..2 {
+        let (cr3, vma) = proc.with(|d| {
+            (
+                d.cr3,
+                vma_find(&d.vmas, va).map(|i| d.vmas[i].clone()),
+            )
+        });
+        if cr3 == 0 {
+            return FaultResult::Kill(SIGSEGV, "no address space");
+        }
+        let vma = match vma {
+            Some(v) => v,
+            None => return FaultResult::Kill(SIGSEGV, "no VMA for address"),
+        };
+        // Permission check against the VMA (PROT_NONE kills).
+        let allowed = match access {
+            Access::Read => vma.prot != 0,
+            Access::Write => vma.prot & PROT_W != 0,
+            Access::Exec => vma.prot & PROT_X != 0,
+        };
+        if !allowed {
+            return FaultResult::Kill(SIGSEGV, "VMA permission denied");
+        }
+        if vma.grow_down && rsp != 0 && va + 64 * 1024 < rsp {
+            return FaultResult::Kill(SIGSEGV, "stack growth too far from rsp");
+        }
+        // Present page: COW or stale-TLB cases.
+        if let Some(pte) = leaf_pte(cr3, page) {
+            let entry = unsafe { *pte };
+            if entry & PTE_P != 0 {
+                let frame = entry & PTE_ADDR;
+                if access == Access::Write && entry & PTE_W == 0 {
+                    if entry & PTE_COW == 0 {
+                        return FaultResult::Kill(SIGSEGV, "write to read-only page");
+                    }
+                    // COW: sole owner just flips writable; shared
+                    // frame gets a private copy.
+                    if frame_ref_count(frame) <= 1 {
+                        proc.with(|_| {
+                            unsafe { *pte = (entry | PTE_W) & !PTE_COW };
+                        });
+                        invlpg(page);
+                        FAULT_COW.fetch_add(1, Ordering::Relaxed);
+                        return FaultResult::Handled;
+                    }
+                    let copy = match alloc_frame_ref() {
+                        Some(f) => f,
+                        None => return FaultResult::Kill(SIGSEGV, "COW out of frames"),
+                    };
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            phys_to_virt(frame) as *const u8,
+                            phys_to_virt(copy) as *mut u8,
+                            FRAME_SIZE as usize,
+                        );
+                    }
+                    let installed = proc.with(|d| {
+                        // Re-validate under the lock: VMA still
+                        // there, PTE still the COW page we copied.
+                        let still = vma_find(&d.vmas, va)
+                            .map(|i| d.vmas[i].kind.same_backing(&vma.kind))
+                            .unwrap_or(false);
+                        if !still {
+                            return false;
+                        }
+                        let cur = unsafe { *pte };
+                        if cur & PTE_P == 0 || cur & PTE_ADDR != frame {
+                            return false;
+                        }
+                        if cur & PTE_W != 0 {
+                            return true; // sibling already COWed it
+                        }
+                        unsafe {
+                            *pte = (copy & PTE_ADDR)
+                                | (cur & (PTE_P | PTE_U | PTE_NX))
+                                | PTE_W;
+                        }
+                        remove_frame_ref(&mut d.frames, frame);
+                        d.frames.push(copy);
+                        true
+                    });
+                    if installed {
+                        // If a sibling beat us, our copy is spare.
+                        let cur = unsafe { *pte };
+                        if cur & PTE_ADDR != copy {
+                            frame_ref_dec(copy);
+                        } else {
+                            frame_ref_dec(frame);
+                        }
+                        invlpg(page);
+                        FAULT_COW.fetch_add(1, Ordering::Relaxed);
+                        return FaultResult::Handled;
+                    }
+                    frame_ref_dec(copy);
+                    continue; // state changed: re-evaluate once
+                }
+                // Present and access is permitted by the PTE
+                // itself (stale TLB after a sibling's COW or
+                // mprotect): drop the stale entry and retry.
+                let pte_allows = match access {
+                    Access::Read => entry & PTE_U != 0,
+                    Access::Write => entry & PTE_W != 0,
+                    Access::Exec => entry & PTE_NX == 0,
+                };
+                if pte_allows {
+                    invlpg(page);
+                    return FaultResult::Handled;
+                }
+                return FaultResult::Kill(SIGSEGV, "page protection denied");
+            }
+        }
+        // Not present: demand-page it in.
+        let (frame, leaf_flags) = match demand_frame(&vma, page, access) {
+            Ok(v) => v,
+            Err(FaultResult::Kill(code, why)) => {
+                if code == SIGBUS {
+                    FAULT_SIGBUS.fetch_add(1, Ordering::Relaxed);
+                }
+                return FaultResult::Kill(code, why);
+            }
+            Err(_) => unreachable!(),
+        };
+        // Install under the process lock, re-validating the VMA
+        // (a sibling munmap/mprotect may have raced the fetch).
+        let mut table_frames = alloc::vec::Vec::new();
+        let installed = proc.with(|d| {
+            let still = vma_find(&d.vmas, va)
+                .map(|i| {
+                    let cur = &d.vmas[i];
+                    cur.kind.same_backing(&vma.kind)
+                        && match access {
+                            Access::Read => cur.prot != 0,
+                            Access::Write => cur.prot & PROT_W != 0,
+                            Access::Exec => cur.prot & PROT_X != 0,
+                        }
+                })
+                .unwrap_or(false);
+            if !still || d.cr3 != cr3 {
+                return false;
+            }
+            if let Some(pte) = leaf_pte(cr3, page) {
+                if unsafe { *pte } & PTE_P != 0 {
+                    return false; // sibling installed it first
+                }
+            }
+            match map_user_page_flags(cr3, page, frame, leaf_flags, &mut table_frames) {
+                Some(()) => {
+                    d.frames.push(frame);
+                    d.frames.extend_from_slice(&table_frames);
+                    true
+                }
+                None => false,
+            }
+        });
+        if installed {
+            invlpg(page);
+            FAULT_DEMAND.fetch_add(1, Ordering::Relaxed);
+            return FaultResult::Handled;
+        }
+        frame_ref_dec(frame);
+        // Table frames stay linked from the PML4 if any were
+        // created; keep them owned by the process.
+        if !table_frames.is_empty() {
+            proc.with(|d| d.frames.extend_from_slice(&table_frames));
+        }
+        // Loop once more: the page may now be present (sibling)
+        // or the VMA gone (then we kill with SIGSEGV).
+    }
+    FaultResult::Kill(SIGSEGV, "fault did not resolve")
+}
+
+/// Produce the frame + leaf flags for a not-present page in
+/// `vma`. The returned frame carries one caller reference,
+/// consumed by installing the PTE.
+fn demand_frame(vma: &Vma, page: u64, access: Access) -> Result<(u64, u64), FaultResult> {
+    const SIGBUS: i64 = 128 + 7;
+    const SIGSEGV: i64 = 128 + 14; // historical #PF kill code
+    let nx = if vma.prot & PROT_X != 0 { 0 } else { PTE_NX };
+    match &vma.kind {
+        VmaKind::Anon { .. } => {
+            let frame = alloc_frame_ref()
+                .ok_or(FaultResult::Kill(SIGSEGV, "demand out of frames"))?;
+            let w = if vma.prot & PROT_W != 0 { PTE_W } else { 0 };
+            Ok((frame, PTE_U | w | nx))
+        }
+        VmaKind::Embedded {
+            base,
+            len,
+            off,
+            valid_end,
+        } => {
+            let frame = alloc_frame_ref()
+                .ok_or(FaultResult::Kill(SIGSEGV, "demand out of frames"))?;
+            // Copy the file bytes that fall into this page; the
+            // rest (bss tail / past valid_end) stays zero.
+            let src_off = off + (page - vma.start);
+            let valid_here = if *valid_end > page {
+                (*valid_end - page).min(FRAME_SIZE)
+            } else {
+                0
+            };
+            let avail = len.saturating_sub(src_off).min(valid_here);
+            if avail > 0 {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        (base + src_off) as *const u8,
+                        phys_to_virt(frame) as *mut u8,
+                        avail as usize,
+                    );
+                }
+            }
+            let w = if vma.prot & PROT_W != 0 { PTE_W } else { 0 };
+            Ok((frame, PTE_U | w | nx))
+        }
+        VmaKind::File {
+            handle,
+            shared,
+            elf_valid_end,
+            ..
+        } => {
+            let file_off = vma.file_off_at(page);
+            let index = file_off / FRAME_SIZE;
+            // ELF bss: page fully past the file bytes is anon.
+            if *elf_valid_end != u64::MAX && page >= *elf_valid_end {
+                let frame = alloc_frame_ref()
+                    .ok_or(FaultResult::Kill(SIGSEGV, "demand out of frames"))?;
+                let w = if vma.prot & PROT_W != 0 { PTE_W } else { 0 };
+                return Ok((frame, PTE_U | w | nx));
+            }
+            let cache_frame = match cache_get(handle, index) {
+                CacheGet::Page(f) => f,
+                CacheGet::PastEof => {
+                    return Err(FaultResult::Kill(SIGBUS, "file page past EOF"));
+                }
+                CacheGet::Err(_) => {
+                    return Err(FaultResult::Kill(SIGBUS, "file page read failed"));
+                }
+            };
+            // ELF straddle page: private copy, zero the tail
+            // past the segment's file bytes.
+            let straddle = *elf_valid_end != u64::MAX
+                && *elf_valid_end > page
+                && *elf_valid_end < page + FRAME_SIZE;
+            if *shared {
+                let w = if vma.prot & PROT_W != 0 { PTE_W } else { 0 };
+                return Ok((cache_frame, PTE_U | w | nx));
+            }
+            if access == Access::Write || straddle {
+                // Private copy (COW materialised immediately).
+                let copy = match alloc_frame_ref() {
+                    Some(f) => f,
+                    None => {
+                        frame_ref_dec(cache_frame);
+                        return Err(FaultResult::Kill(SIGSEGV, "demand out of frames"));
+                    }
+                };
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        phys_to_virt(cache_frame) as *const u8,
+                        phys_to_virt(copy) as *mut u8,
+                        FRAME_SIZE as usize,
+                    );
+                    if straddle {
+                        let tail = (*elf_valid_end - page) as usize;
+                        ptr::write_bytes(
+                            (phys_to_virt(copy) as *mut u8).add(tail),
+                            0,
+                            FRAME_SIZE as usize - tail,
+                        );
+                    }
+                }
+                frame_ref_dec(cache_frame);
+                let w = if vma.prot & PROT_W != 0 { PTE_W } else { 0 };
+                return Ok((copy, PTE_U | w | nx));
+            }
+            // Read/exec on a private mapping: share the cache
+            // frame read-only; COW bit arms the write copy.
+            let cow = if vma.prot & PROT_W != 0 { PTE_COW } else { 0 };
+            Ok((cache_frame, PTE_U | cow | nx))
+        }
+    }
+}
+
+/// Fault a user page in for a kernel copy (syscall buffer).
+/// Returns false when the address is not legitimately accessible
+/// (the caller reports EFAULT; the process is not killed).
+fn ensure_user_page(va: u64, write: bool) -> bool {
+    if translate_user_perm(va, write).is_some() {
+        return true;
+    }
+    // A present COW page also needs resolving for write copies:
+    // translate fails on the missing W bit, resolve copies it.
+    matches!(
+        resolve_user_fault(
+            va,
+            if write { Access::Write } else { Access::Read },
+            0
+        ),
+        FaultResult::Handled
+    ) && translate_user_perm(va, write).is_some()
 }
 
 
@@ -6732,19 +7799,47 @@ fn sys_read_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
             if !validate_user_range(buf_ptr, len, true) {
                 return ERR_EFAULT;
             }
-            let mut buf = alloc::vec![0u8; len];
-            match crate::storage::fs_read(&mut handle, at.unwrap_or(offset), &mut buf) {
-                Ok(n) => {
-                    if !copy_to_user(buf_ptr, &buf[..n]) {
-                        return ERR_EFAULT;
-                    }
-                    if at.is_none() {
-                        fd_advance_offset(fd, n as u64);
-                    }
-                    n as i64
-                }
-                Err(e) => e.errno(),
+            // Read through the page cache (0.19.0): coherent
+            // with MAP_SHARED stores that have not reached the
+            // disk yet, and populates the cache for later
+            // faults/execs of the same file.
+            let start = at.unwrap_or(offset);
+            let _ = crate::storage::fs_refresh(&mut handle);
+            if start >= handle.size as u64 {
+                return 0;
             }
+            let want = len.min((handle.size as u64 - start) as usize);
+            let mut buf = alloc::vec![0u8; want];
+            let mut done = 0usize;
+            while done < want {
+                let pos = start + done as u64;
+                match cache_get(&handle, pos / FRAME_SIZE) {
+                    CacheGet::Page(frame) => {
+                        let within = (pos % FRAME_SIZE) as usize;
+                        let n = (FRAME_SIZE as usize - within).min(want - done);
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                (phys_to_virt(frame) as *const u8).add(within),
+                                buf.as_mut_ptr().add(done),
+                                n,
+                            );
+                        }
+                        frame_ref_dec(frame);
+                        done += n;
+                    }
+                    CacheGet::PastEof => break, // shrank under us
+                    CacheGet::Err(e) => {
+                        return if done > 0 { done as i64 } else { e };
+                    }
+                }
+            }
+            if !copy_to_user(buf_ptr, &buf[..done]) {
+                return ERR_EFAULT;
+            }
+            if at.is_none() {
+                fd_advance_offset(fd, done as u64);
+            }
+            done as i64
         }
     }
 }
@@ -6867,6 +7962,10 @@ fn sys_write_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
             };
             match crate::storage::fs_write(&mut handle, pos, &buf) {
                 Ok(n) => {
+                    // Merge into cached pages so mappers and
+                    // later readers see the new bytes (the disk
+                    // copy is already write-through).
+                    cache_update(handle.ino(), pos, &buf[..n]);
                     // Write back the refreshed size so fstat and
                     // later appends see it; move the shared offset
                     // by delta (absolute for append landing).
@@ -6898,6 +7997,15 @@ fn sys_close(fd: u64) -> i64 {
     match take_fd(fd) {
         None => ERR_EBADF,
         Some(f) => {
+            if let OpenFd::File { handle, .. } = &f {
+                // close is a writeback point for MAP_SHARED
+                // stores of this file (0.19.0).
+                if let Some(p) = current_proc() {
+                    let (cr3, vmas) = p.with(|d| (d.cr3, d.vmas.clone()));
+                    mark_shared_dirty(cr3, &vmas);
+                }
+                let _ = cache_writeback(Some(handle.ino()));
+            }
             pipe_unref(&f);
             0
         }
@@ -7069,46 +8177,58 @@ fn sys_getdents(fd: u64, buf_ptr: u64, len: u64) -> i64 {
 // Process syscalls: fork / execve / waitpid.
 // ---------------------------------------------------------------------------
 
-/// Eagerly copy the user subtree of a page table into a fresh PML4:
-/// every present user leaf gets a new frame with identical contents
-/// and W/NX permissions (no COW: simpler, and the copy is bounded by
-/// the 32 MiB user window). `level` 1 = PDPT, 3 = PT (leaves).
-/// Returns false on frame exhaustion / unexpected huge pages; the
-/// caller frees `frames` (which owns every frame allocated here).
-fn copy_user_subtree(
+/// Share the user subtree of a page table into a fresh PML4
+/// copy-on-write (0.19.0): every present user leaf is mapped in
+/// the child with a new frame reference; writable private pages
+/// are downgraded to read-only+COW in both parent and child, so
+/// the first writer copies. Shared mappings (MAP_SHARED file or
+/// anon) stay writable and truly shared. Untouched demand pages
+/// have no PTE to copy — the cloned VMA list faults them in
+/// independently in each process. `level` 1 = PDPT, 3 = PT
+/// (leaves). Returns false on frame exhaustion / unexpected
+/// huge pages; the caller frees `frames` (which owns every
+/// reference taken here). Caller holds the process lock.
+fn cow_user_subtree(
     table: u64,
     level: u32,
     va_base: u64,
     new_pml4: u64,
     frames: &mut alloc::vec::Vec<u64>,
     pages: &mut usize,
+    vmas: &[Vma],
+    downgraded: &mut bool,
 ) -> bool {
     let shift = 39 - level * 9;
     for idx in 0..512u64 {
-        let entry = unsafe { *(phys_to_virt(table) as *const u64).add(idx as usize) };
+        let entry_ptr =
+            unsafe { (phys_to_virt(table) as *mut u64).add(idx as usize) };
+        let entry = unsafe { *entry_ptr };
         if entry & PTE_P == 0 {
             continue;
         }
-        if entry & PTE_U == 0 {
+        if level < 3 && entry & PTE_U == 0 {
             continue; // supervisor subtree: not user memory
         }
         let va = va_base + (idx << shift);
         if level == 3 {
-            let src = entry & PTE_ADDR;
-            let dst = match user_alloc_frame(frames) {
-                Some(f) => f,
-                None => return false,
-            };
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    phys_to_virt(src) as *const u8,
-                    phys_to_virt(dst) as *mut u8,
-                    FRAME_SIZE as usize,
-                );
+            // Leaf: U may be clear for PROT_NONE pages; those are
+            // still user pages and must be inherited.
+            let frame = entry & PTE_ADDR;
+            let shared = vma_find(vmas, va)
+                .map(|i| vmas[i].kind.shared())
+                .unwrap_or(false);
+            let mut leaf_flags = entry & (PTE_U | PTE_W | PTE_NX | PTE_COW);
+            if entry & PTE_W != 0 && !shared {
+                leaf_flags = (leaf_flags & !PTE_W) | PTE_COW;
+                // Downgrade the parent's PTE too; the caller
+                // shoots down stale writable TLB entries after
+                // releasing the process lock.
+                unsafe { *entry_ptr = (entry & !PTE_W) | PTE_COW };
+                *downgraded = true;
             }
-            if map_user_page(new_pml4, va, dst, entry & (PTE_W | PTE_NX), frames)
-                .is_none()
-            {
+            frame_ref_inc(frame);
+            frames.push(frame);
+            if map_user_page_flags(new_pml4, va, frame, leaf_flags, frames).is_none() {
                 return false;
             }
             *pages += 1;
@@ -7116,13 +8236,15 @@ fn copy_user_subtree(
             if entry & PTE_PS != 0 {
                 return false; // no huge user pages in our layout
             }
-            if !copy_user_subtree(
+            if !cow_user_subtree(
                 entry & PTE_ADDR,
                 level + 1,
                 va,
                 new_pml4,
                 frames,
                 pages,
+                vmas,
+                downgraded,
             ) {
                 return false;
             }
@@ -7132,12 +8254,12 @@ fn copy_user_subtree(
 }
 
 /// fork(), and the child half of clone(CLONE_VM|CLONE_VFORK)
-/// when `child_rsp` is set: the address space is still copied
-/// (no shared VM, parent not suspended — safer than real
-/// vfork, and musl's posix_spawn child only touches its own
-/// stack/args before execve, so the deviation is invisible;
-/// documented). The child resumes at the clone return address
-/// with rax=0 on the stack musl prepared.
+/// when `child_rsp` is set: the address space is shared
+/// copy-on-write (no shared VM, parent not suspended — safer
+/// than real vfork, and musl's posix_spawn child only touches
+/// its own stack/args before execve, so the deviation is
+/// invisible; documented). The child resumes at the clone
+/// return address with rax=0 on the stack musl prepared.
 fn sys_fork(frame: &SyscallFrame) -> i64 {
     sys_fork_rsp(frame, None)
 }
@@ -7164,27 +8286,35 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
             _ => return ERR_EINVAL,
         }
     };
-    // Copy the address space under the process lock, so a sibling
-    // thread cannot mmap/munmap pages out from under the walk.
-    // Only the calling thread exists in the child (Linux fork);
-    // sibling threads' concurrent writes to memory are not
-    // synchronised, exactly as on Linux.
+    // Share the address space copy-on-write under the process
+    // lock, so a sibling thread cannot mmap/munmap pages out
+    // from under the walk. Only the calling thread exists in
+    // the child (Linux fork); sibling threads' concurrent
+    // writes to memory are not synchronised, exactly as on
+    // Linux. One documented race: a sibling writing through a
+    // stale writable TLB entry in the window between the COW
+    // downgrade and the shootdown below can leak its store
+    // into the child's snapshot.
     let mut frames = alloc::vec::Vec::new();
     let mut pages = 0usize;
-    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, child_cwd) = {
+    let mut downgraded = false;
+    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, child_cwd, child_vmas) = {
         let copied = proc.with(|d| {
             let parent_cr3 = d.cr3;
+            let child_vmas = d.vmas.clone();
             let result = (|| -> Option<u64> {
                 let pml4 = new_user_pml4(&mut frames)?;
                 let pdpt_entry = unsafe { *(phys_to_virt(parent_cr3) as *const u64).add(1) };
                 if pdpt_entry & PTE_P != 0
-                    && !copy_user_subtree(
+                    && !cow_user_subtree(
                         pdpt_entry & PTE_ADDR,
                         1,
                         USER_BASE,
                         pml4,
                         &mut frames,
                         &mut pages,
+                        &d.vmas,
+                        &mut downgraded,
                     )
                 {
                     return None;
@@ -7199,6 +8329,7 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
                 d.mmap_next,
                 d.fds.clone(),
                 d.cwd.clone(),
+                child_vmas,
             )
         });
         match copied.0 {
@@ -7210,13 +8341,22 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
                 copied.4,
                 copied.5,
                 copied.6,
+                copied.7,
             ),
             None => {
                 free_user_frames(&frames);
+                if downgraded {
+                    tlb_shootdown(u64::MAX);
+                }
                 return ERR_ENOMEM;
             }
         }
     };
+    if downgraded {
+        // Parent PTEs went read-only+COW: drop stale writable
+        // TLB entries on every CPU before anyone writes again.
+        tlb_shootdown(u64::MAX);
+    }
     // The child inherits the fd table: pipe ends gain a reference.
     // Record them so a spawn failure can roll the counts back.
     let mut inherited_pipes: alloc::vec::Vec<OpenFd> = alloc::vec::Vec::new();
@@ -7270,11 +8410,12 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
         clear_tid: 0,
         sigmask,
         cwd: child_cwd,
+        vmas: child_vmas,
     };
     match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
         Some(id) => {
             crate::klog!(
-                "[proc] fork: task {} -> child {} ({} user pages copied)",
+                "[proc] fork: task {} -> child {} ({} user pages shared COW)",
                 cur, id, pages
             );
             id as i64
@@ -7395,6 +8536,7 @@ fn sys_clone_thread(
         },
         sigmask,
         cwd: alloc::string::String::from("/"), // shared proc: ignored
+        vmas: alloc::vec::Vec::new(), // shared proc: ignored
     };
     match spawn_inner(name, user_task_entry, 0, Some(space), -1, false) {
         Some(id) => {
@@ -7491,35 +8633,32 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
     if argv.is_empty() {
         argv.push(alloc::string::String::from(base));
     }
-    const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
-    // Frame-backed: a large ELF must not grow a heap Vec.
-    let disk_bytes = read_disk_file(&path, MAX_ELF_BYTES).ok().or_else(|| {
+    // Demand-paged exec (0.19.0): open the file and fault its
+    // segment pages in through the page cache; the embedded
+    // sh/hello images are the no-disk fallback.
+    let disk_src = open_elf_disk(&path).ok().or_else(|| {
         // PATH=/ fallback for bare names after `cd` (documented
         // deviation from Linux execve, which never searches).
         if !raw_path.contains('/') && path != alloc::format!("/{}", raw_path) {
-            read_disk_file(&alloc::format!("/{}", raw_path), MAX_ELF_BYTES).ok()
+            open_elf_disk(&alloc::format!("/{}", raw_path)).ok()
         } else {
             None
         }
     });
-    let embedded: Option<&'static [u8]> = if disk_bytes.is_none() {
-        let upper: alloc::string::String =
-            base.chars().map(|c| c.to_ascii_uppercase()).collect();
-        match upper.as_str() {
-            "SH" | "SH.ELF" => Some(SH_ELF),
-            "HELLO" | "HELLO.ELF" => Some(HELLO_ELF),
-            _ => None,
+    let source: ElfSource = match disk_src {
+        Some(s) => s,
+        None => {
+            let upper: alloc::string::String =
+                base.chars().map(|c| c.to_ascii_uppercase()).collect();
+            match upper.as_str() {
+                "SH" | "SH.ELF" => ElfSource::Embedded(SH_ELF),
+                "HELLO" | "HELLO.ELF" => ElfSource::Embedded(HELLO_ELF),
+                _ => return ERR_ENOENT,
+            }
         }
-    } else {
-        None
-    };
-    let bytes: &[u8] = match (&disk_bytes, embedded) {
-        (Some(b), _) => b.as_slice(),
-        (None, Some(e)) => e,
-        (None, None) => return ERR_ENOENT,
     };
     let argv_refs: alloc::vec::Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-    let mut space = match build_elf_space(bytes, &argv_refs, envp.as_deref()) {
+    let mut space = match build_elf_space(&source, &argv_refs, envp.as_deref()) {
         Ok(s) => s,
         Err(why) => {
             crate::klog!("[proc] exec {} failed: {}", path, why);
@@ -7572,16 +8711,21 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let name: &'static str = alloc::boxed::Box::leak(short.into_boxed_str());
-    let (entry, rsp, old_frames) = {
+    let (entry, rsp, old_frames, old_cr3, old_vmas) = {
         let flags = SCHED_LOCK.lock();
         let out = unsafe {
             match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
                 Some(t) => {
-                    let old = match &t.proc {
+                    let (old, old_cr3, old_vmas) = match &t.proc {
                         Some(p) => p.with(|d| {
                             let old = core::mem::replace(
                                 &mut d.frames,
                                 core::mem::take(&mut space.frames),
+                            );
+                            let old_cr3 = d.cr3;
+                            let old_vmas = core::mem::replace(
+                                &mut d.vmas,
+                                core::mem::take(&mut space.vmas),
                             );
                             d.cr3 = space.cr3;
                             d.brk_base = space.brk_base;
@@ -7589,9 +8733,9 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
                             d.brk_max = space.brk_max;
                             d.mmap_next = space.mmap_next;
                             d.linux_abi = space.linux_abi;
-                            old
+                            (old, old_cr3, old_vmas)
                         }),
-                        None => alloc::vec::Vec::new(),
+                        None => (alloc::vec::Vec::new(), 0, alloc::vec::Vec::new()),
                     };
                     t.cr3 = space.cr3;
                     t.entry = space.entry;
@@ -7601,9 +8745,9 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
                     t.fs_base = 0;
                     t.clear_tid = 0;
                     t.linux_abi = space.linux_abi;
-                    (space.entry, space.rsp, old)
+                    (space.entry, space.rsp, old, old_cr3, old_vmas)
                 }
-                None => (0, 0, alloc::vec::Vec::new()),
+                None => (0, 0, alloc::vec::Vec::new(), 0, alloc::vec::Vec::new()),
             }
         };
         // Switch CR3 while interrupts are still off.
@@ -7613,13 +8757,18 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
         SCHED_LOCK.unlock(flags);
         out
     };
+    // Shared-mapping stores of the old image reach the disk
+    // before its frames go back (exec is a writeback point).
+    if old_cr3 != 0 {
+        writeback_shared(old_cr3, &old_vmas);
+    }
     free_user_frames(&old_frames);
     wrmsr(0xC000_0100, 0); // new image starts with no TLS base
     crate::klog!(
         "[proc] exec: task {} now {} ({} bytes, entry {:#x})",
         cur,
         path,
-        bytes.len(),
+        source.size(),
         entry
     );
     unsafe {
@@ -7714,15 +8863,17 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
 // writev/readv/ioctl(TCGETS/TIOCGWINSZ), fork/execve/wait4,
 // clone(CLONE_THREAD) pthreads on a real futex, sockets,
 // openat/newfstatat with the Linux struct stat layout,
-// getdents64, clock_gettime, getrandom, uname, and file-backed
-// MAP_PRIVATE mmap (eager copy; ld-musl maps shared libraries
-// with it, MAP_FIXED remaps included).
+// getdents64, clock_gettime, getrandom, uname, and demand-paged
+// file mmap (MAP_PRIVATE is COW, MAP_SHARED maps page-cache
+// frames; ld-musl maps shared libraries with MAP_PRIVATE +
+// MAP_FIXED remaps, faulting pages in as it touches them).
 //
 // Honest limits: no signal delivery (rt_sigaction accepts and
-// ignores, rt_sigprocmask stores the mask), no MAP_SHARED file
-// mappings (ENODEV), no symlinks (readlink is EINVAL/ENOENT),
-// no rename. cwd/dirfd-relative paths and execve envp landed
-// in 0.16.0. Unknown numbers return -ENOSYS and are logged.
+// ignores, rt_sigprocmask stores the mask; a fatal fault kills
+// with exit code 142, a past-EOF file page with 135 = SIGBUS).
+// cwd/dirfd-relative paths and execve envp landed in 0.16.0,
+// rename/symlinks in 0.17.0. Unknown numbers return -ENOSYS
+// and are logged.
 // ---------------------------------------------------------------------------
 
 fn linux_abi_current() -> bool {
@@ -7870,6 +9021,7 @@ fn linux_open_at(dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
         "/dev/zero" => Some(OpenFd::DevZero),
         "/etc/resolv.conf" => Some(OpenFd::Virtual { kind: 0, offset: 0 }),
         "/etc/hosts" => Some(OpenFd::Virtual { kind: 1, offset: 0 }),
+        "/proc/vmstat" => Some(OpenFd::Virtual { kind: 2, offset: 0 }),
         _ => None,
     };
     if let Some(dev) = dev {
@@ -7918,6 +9070,7 @@ fn linux_stat_at(dirfd: i64, path_ptr: u64, buf_ptr: u64, follow: bool) -> i64 {
     let virtual_kind = match path.as_str() {
         "/etc/resolv.conf" => Some(0u8),
         "/etc/hosts" => Some(1u8),
+        "/proc/vmstat" => Some(2u8),
         _ => None,
     };
     if let Some(kind) = virtual_kind {
@@ -7962,7 +9115,7 @@ fn linux_access_at(dirfd: i64, path_ptr: u64) -> i64 {
     };
     if matches!(
         path.as_str(),
-        "/etc/resolv.conf" | "/etc/hosts" | "/dev/null" | "/dev/zero"
+        "/etc/resolv.conf" | "/etc/hosts" | "/proc/vmstat" | "/dev/null" | "/dev/zero"
     ) {
         return 0;
     }
@@ -8216,13 +9369,30 @@ fn virtual_file_content(kind: u8) -> alloc::vec::Vec<u8> {
             text.push_str(&crate::net::ip_str(dns));
             text.push_str("\noptions timeout:2 attempts:2\n");
         }
-        _ => {
+        1 => {
             // /etc/hosts
             text.push_str("127.0.0.1 localhost\n");
             if info.configured {
                 text.push_str(&crate::net::ip_str(info.ip));
                 text.push_str(" museos\n");
             }
+        }
+        _ => {
+            // /proc/vmstat: page cache + demand paging counters.
+            let s = cache_stats();
+            text.push_str(&alloc::format!(
+                "cache_entries {}\ncache_dirty {}\ncache_hits {}\ncache_misses {}\ncache_evictions {}\ncache_writebacks {}\ncache_disk_reads {}\ndemand_faults {}\ncow_faults {}\nsigbus_faults {}\n",
+                s.entries,
+                s.dirty,
+                s.hits,
+                s.misses,
+                s.evictions,
+                s.writebacks,
+                s.disk_reads,
+                s.demand_faults,
+                s.cow_faults,
+                s.sigbus_faults
+            ));
         }
     }
     text.into_bytes()
@@ -9293,12 +10463,14 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         8 => sys_lseek(a, b as i64, c),              // lseek
         9 => {
             // mmap(addr, len, prot, flags, fd, offset).
-            // MAP_PRIVATE anonymous and file mappings work (file
-            // contents are copied eagerly; ld-musl maps shared
-            // libraries this way, including MAP_FIXED segment
-            // remaps over its reservation). MAP_SHARED file
-            // mappings are ENODEV (no coherent shared pages;
-            // documented). The addr hint is ignored unless
+            // Demand-paged since 0.19.0: only a VMA is created;
+            // file pages fault in through the page cache.
+            // MAP_PRIVATE is COW, MAP_SHARED maps the cache
+            // frames writable (stores reach disk on msync /
+            // fsync / close / munmap / exit / eviction).
+            // ld-musl maps shared libraries MAP_PRIVATE,
+            // including MAP_FIXED segment remaps over its
+            // reservation. The addr hint is ignored unless
             // MAP_FIXED, and fixed ranges must lie in the mmap
             // region.
             let flags = d;
@@ -9311,11 +10483,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             }
             if anon {
                 // fd/offset ignored, as on Linux. MAP_SHARED|ANON
-                // is not shared with fork children (documented).
-                return sys_mmap_at(a, b, c, fixed, None);
-            }
-            if shared {
-                return -19; // ENODEV: no MAP_SHARED file mappings
+                // frames stay shared across fork.
+                return sys_mmap_at(a, b, c, fixed, MmapBacking::Anon { shared });
             }
             if b == 0 || b > MMAP_MAX_LEN {
                 return ERR_EINVAL;
@@ -9323,7 +10492,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             if g % FRAME_SIZE != 0 {
                 return ERR_EINVAL; // offset must be page-aligned
             }
-            let mut handle = match current_fd(e) {
+            let handle = match current_fd(e) {
                 Some(OpenFd::File { handle, .. }) if !handle.is_dir => handle,
                 Some(_) => return -19, // ENODEV: not a regular file
                 None => return ERR_EBADF,
@@ -9331,27 +10500,22 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             if c & 1 != 0 && !handle.readable {
                 return -13; // EACCES: PROT_READ needs a readable fd
             }
-            // Eager copy: read the file slice now (zero past
-            // EOF) into a frame-backed buffer — a shared library
-            // is far too large for the kernel heap.
-            let mut data = match FrameBuf::new_zeroed(b as usize) {
-                Some(d) => d,
-                None => return ERR_ENOMEM,
-            };
-            match crate::storage::fs_read(&mut handle, g, data.as_mut_slice()) {
-                Ok(_) => sys_mmap_at(a, b, c, fixed, Some(data.as_slice())),
-                Err(err) => err.errno(),
+            if shared && c & 2 != 0 && !handle.writable {
+                return -13; // EACCES: shared write needs a writable fd
             }
+            sys_mmap_at(
+                a,
+                b,
+                c,
+                fixed,
+                MmapBacking::File {
+                    handle,
+                    off: g,
+                    shared,
+                },
+            )
         }
-        26 => {
-            // msync(addr, len, flags): private mappings are never
-            // written back, so this is a range check + no-op.
-            if a >= USER_MMAP_BASE && a < USER_STACK_GUARD {
-                0
-            } else {
-                ERR_EINVAL
-            }
-        }
+        26 => sys_msync(a, b), // msync(addr, len, flags)
         10 => sys_mprotect(a, b, c),                 // mprotect
         11 => sys_munmap(a, b),                      // munmap
         12 => sys_brk(a),                            // brk
@@ -9697,8 +10861,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.18.0",
-                "MuseOS 0.18.0 higher-half+priority musl+net+smp+pthread+dynlink",
+                "0.19.0",
+                "MuseOS 0.19.0 page-cache+demand-paging musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -9741,11 +10905,19 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             }
         }
         74 | 75 => {
-            // fsync/fdatasync: writes are write-through already.
-            if current_fd(a).is_none() {
-                ERR_EBADF
-            } else {
-                0
+            // fsync/fdatasync: fd writes are write-through, but
+            // MAP_SHARED stores live in the page cache until a
+            // writeback point — this is one.
+            match current_fd(a) {
+                None => ERR_EBADF,
+                Some(OpenFd::File { handle, .. }) => {
+                    if let Some(p) = current_proc() {
+                        let (cr3, vmas) = p.with(|d| (d.cr3, d.vmas.clone()));
+                        mark_shared_dirty(cr3, &vmas);
+                    }
+                    cache_writeback(Some(handle.ino()))
+                }
+                Some(_) => 0,
             }
         }
         77 => {
@@ -10188,8 +11360,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
 
 /// Allocate one zeroed frame and record ownership in `frames`.
 fn user_alloc_frame(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
-    let f = alloc_frames(1)?;
-    unsafe { ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, FRAME_SIZE as usize) };
+    let f = alloc_frame_ref()?;
     frames.push(f);
     Some(f)
 }
@@ -10200,6 +11371,18 @@ fn user_alloc_frame(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
 /// Fails if the leaf is already present (overlap) or out of frames.
 /// Intermediate tables are recorded in `frames` for reaping.
 fn map_user_page(
+    pml4: u64,
+    va: u64,
+    frame: u64,
+    flags: u64,
+    frames: &mut alloc::vec::Vec<u64>,
+) -> Option<()> {
+    map_user_page_flags(pml4, va, frame, PTE_U | flags, frames)
+}
+
+/// map_user_page with explicit leaf flags (PTE_U/W/NX/COW as
+/// given; PTE_P is added). Used by demand paging and fork COW.
+fn map_user_page_flags(
     pml4: u64,
     va: u64,
     frame: u64,
@@ -10229,7 +11412,7 @@ fn map_user_page(
     if *leaf & PTE_P != 0 {
         return None; // already mapped
     }
-    *leaf = (frame & PTE_ADDR) | PTE_P | PTE_U | flags;
+    *leaf = (frame & PTE_ADDR) | PTE_P | flags;
     Some(())
 }
 
@@ -10285,16 +11468,28 @@ fn new_user_pml4(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
     Some(pml4)
 }
 
-/// Map the 8-page user stack (RW, NX) below USER_STACK_TOP; the page
-/// below it stays unmapped as a guard. Returns the stack frames.
+/// The stack VMA: the whole reservation, grow-down checked.
+fn stack_vma() -> Vma {
+    Vma {
+        start: USER_STACK_BASE,
+        end: USER_STACK_TOP,
+        prot: PROT_R | PROT_W,
+        kind: VmaKind::Anon { shared: false },
+        grow_down: true,
+    }
+}
+
+/// Map the top USER_STACK_EAGER stack pages (RW, NX) eagerly —
+/// argv/env/auxv live there; the rest of the reservation faults
+/// in on growth. Returns the eager frames, lowest first.
 fn map_user_stack(
     pml4: u64,
     frames: &mut alloc::vec::Vec<u64>,
-) -> Option<[u64; USER_STACK_PAGES as usize]> {
-    let mut stack = [0u64; USER_STACK_PAGES as usize];
+) -> Option<[u64; USER_STACK_EAGER as usize]> {
+    let mut stack = [0u64; USER_STACK_EAGER as usize];
     for (i, sf) in stack.iter_mut().enumerate() {
         *sf = user_alloc_frame(frames)?;
-        let va = USER_STACK_BASE + i as u64 * FRAME_SIZE;
+        let va = USER_STACK_TOP - USER_STACK_EAGER * FRAME_SIZE + i as u64 * FRAME_SIZE;
         map_user_page(pml4, va, *sf, PTE_W | PTE_NX, frames)?;
     }
     Some(stack)
@@ -10317,7 +11512,7 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             ptr::copy_nonoverlapping(code.as_ptr(), phys_to_virt(code_frame) as *mut u8, code.len());
             // Sentinel return address at the very top of the stack:
             // a stray `ret` jumps to 0 and faults in ring 3.
-            *(phys_to_virt(stack[USER_STACK_PAGES as usize - 1] + FRAME_SIZE - 8) as *mut u64) = 0;
+            *(phys_to_virt(stack[USER_STACK_EAGER as usize - 1] + FRAME_SIZE - 8) as *mut u64) = 0;
         }
         Some(UserSpace {
             cr3: pml4,
@@ -10338,6 +11533,16 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             clear_tid: 0,
             sigmask: 0,
             cwd: alloc::string::String::from("/"),
+            vmas: alloc::vec![
+                Vma {
+                    start: USER_CODE_VA,
+                    end: USER_CODE_VA + FRAME_SIZE,
+                    prot: PROT_R | PROT_X,
+                    kind: VmaKind::Anon { shared: false },
+                    grow_down: false,
+                },
+                stack_vma(),
+            ],
         })
     };
     match build(&mut frames) {
@@ -10349,13 +11554,123 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
     }
 }
 
+/// Where an ELF image's bytes live for demand paging (0.19.0):
+/// a FAT file (segment pages fault in through the page cache,
+/// so re-exec of the same program hits the cache) or the
+/// embedded kernel-image copy (faults copy out of the image).
+enum ElfSource {
+    Disk(crate::storage::FileHandle),
+    Embedded(&'static [u8]),
+}
+
+const MAX_ELF_BYTES: u64 = 4 * 1024 * 1024;
+/// Header bytes read up front for parsing (ELF header + phdrs +
+/// PT_INTERP). Real linkers put these in the first page; 16 KiB
+/// is generous. Read through the page cache for disk images.
+const ELF_HEADER_BYTES: usize = 16 * 1024;
+
+impl ElfSource {
+    fn size(&self) -> u64 {
+        match self {
+            ElfSource::Disk(h) => h.size as u64,
+            ElfSource::Embedded(b) => b.len() as u64,
+        }
+    }
+
+    fn header(&self) -> Result<alloc::vec::Vec<u8>, &'static str> {
+        let n = (self.size() as usize).min(ELF_HEADER_BYTES);
+        let mut buf = alloc::vec![0u8; n];
+        self.read_at(0, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Read file bytes at `off` (short at EOF, zero-filled past
+    /// it). Disk reads go through the page cache.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        match self {
+            ElfSource::Embedded(b) => {
+                let start = (off as usize).min(b.len());
+                let n = buf.len().min(b.len() - start);
+                buf[..n].copy_from_slice(&b[start..start + n]);
+                Ok(())
+            }
+            ElfSource::Disk(handle) => {
+                let mut done = 0usize;
+                while done < buf.len() {
+                    let pos = off + done as u64;
+                    match cache_get(handle, pos / FRAME_SIZE) {
+                        CacheGet::Page(frame) => {
+                            let within = (pos % FRAME_SIZE) as usize;
+                            let n = (FRAME_SIZE as usize - within).min(buf.len() - done);
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    (phys_to_virt(frame) as *const u8).add(within),
+                                    buf.as_mut_ptr().add(done),
+                                    n,
+                                );
+                            }
+                            frame_ref_dec(frame);
+                            done += n;
+                        }
+                        CacheGet::PastEof => break,
+                        CacheGet::Err(_) => return Err("ELF read failed"),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// VMA backing for one segment page range.
+    fn segment_kind(&self, seg: &crate::elf::Segment, page_start: u64) -> VmaKind {
+        let off = seg.offset - (seg.vaddr - page_start);
+        match self {
+            ElfSource::Disk(handle) => VmaKind::File {
+                handle: handle.clone(),
+                off,
+                shared: false,
+                elf_valid_end: seg.vaddr + seg.filesz,
+            },
+            ElfSource::Embedded(b) => VmaKind::Embedded {
+                base: b.as_ptr() as u64,
+                len: b.len() as u64,
+                off,
+                valid_end: seg.vaddr + seg.filesz,
+            },
+        }
+    }
+}
+
+/// Open an ELF file on the FAT disk for demand-paged exec.
+fn open_elf_disk(path: &str) -> Result<ElfSource, &'static str> {
+    let handle = crate::storage::fs_open(
+        path,
+        crate::storage::OpenFlags {
+            read: true,
+            write: false,
+            create: false,
+            trunc: false,
+            append: false,
+            excl: false,
+            nofollow: false,
+        },
+    )
+    .map_err(|e| e.message())?;
+    if handle.is_dir {
+        return Err("is a directory");
+    }
+    if handle.size as u64 > MAX_ELF_BYTES {
+        return Err("file too large");
+    }
+    Ok(ElfSource::Disk(handle))
+}
+
 /// Resolve a PT_INTERP path on the FAT disk. The path is tried
 /// as-is first ("/lib/ld-musl-x86_64.so.1" -> LIB/ld-musl-...,
 /// case-insensitive LFN match), then the basename under /lib and
 /// at the root, so a disk with the interpreter in either place
 /// boots dynamic programs.
-fn load_interpreter(path: &str) -> Result<FrameBuf, &'static str> {
-    const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
+fn open_interpreter(path: &str) -> Result<ElfSource, &'static str> {
     let base = path.rsplit('/').next().unwrap_or(path);
     let candidates = [
         alloc::string::String::from(path),
@@ -10363,109 +11678,201 @@ fn load_interpreter(path: &str) -> Result<FrameBuf, &'static str> {
         alloc::string::String::from(base),
     ];
     for cand in candidates.iter() {
-        if let Ok(bytes) = read_disk_file(cand, MAX_ELF_BYTES) {
+        if let Ok(src) = open_elf_disk(cand) {
             crate::klog!(
                 "[elf] interpreter {} -> {} ({} bytes)",
                 path,
                 cand,
-                bytes.len()
+                src.size()
             );
-            return Ok(bytes);
+            return Ok(src);
         }
     }
     crate::klog!("[elf] interpreter {} not found on disk", path);
     Err("interpreter not found")
 }
 
-/// Map one validated ELF image's segments into `pml4`. Segments
-/// are mapped page by page with their own W^X permissions; bss
-/// (memsz > filesz) is zero-filled because frames start zeroed.
-/// `mapped` tracks pages shared between segments (or images):
-/// (va, frame, flags); a permission mismatch on a shared page is
-/// rejected rather than silently widened.
-fn map_elf_segments(
+/// Turn one validated ELF image's segments into VMAs appended to
+/// `vmas`. Pages fault in on demand with the segment's W^X
+/// permissions; bss reads as zero. The rare page shared by two
+/// segments (same permissions, merged contents) is mapped
+/// eagerly as an anonymous page and carved out of the segment
+/// VMAs; a permission conflict on a shared page is rejected.
+fn elf_segment_vmas(
     pml4: u64,
     frames: &mut alloc::vec::Vec<u64>,
-    bytes: &[u8],
+    src: &ElfSource,
     img: &crate::elf::ElfImage,
-    mapped: &mut alloc::vec::Vec<(u64, u64, u64)>,
+    vmas: &mut alloc::vec::Vec<Vma>,
 ) -> Option<()> {
+    // Segment VMAs first, in a scratch list.
+    let mut segs: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
     for seg in img.segments[..img.count].iter() {
-            let mut flags = 0u64;
-            if seg.flags & 2 != 0 {
-                flags |= PTE_W;
+        let first_page = seg.vaddr & !(FRAME_SIZE - 1);
+        let end_page = (seg.vaddr + seg.memsz + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
+        // ELF p_flags are R=4,W=2,X=1; our PROT bits are
+        // R=1,W=2,X=4 (only W coincides) — convert explicitly.
+        let prot = (if seg.flags & 4 != 0 { PROT_R } else { 0 })
+            | (if seg.flags & 2 != 0 { PROT_W } else { 0 })
+            | (if seg.flags & 1 != 0 { PROT_X } else { 0 });
+        if !vma_insert(
+            &mut segs,
+            Vma {
+                start: first_page,
+                end: end_page,
+                prot,
+                kind: src.segment_kind(seg, first_page),
+                grow_down: false,
+            },
+        ) {
+            // Overlap with an earlier segment: only the shared
+            // page(s) may overlap; handle below by carving.
+            // Insert the non-overlapping parts piece by piece.
+            let mut cur = first_page;
+            while cur < end_page {
+                if vma_find(&segs, cur).is_some() {
+                    // Shared page: permissions must agree.
+                    let other = &segs[vma_find(&segs, cur).unwrap()];
+                    if other.prot != prot {
+                        return None;
+                    }
+                    cur += FRAME_SIZE;
+                    continue;
+                }
+                let mut run_end = cur + FRAME_SIZE;
+                while run_end < end_page && vma_find(&segs, run_end).is_none() {
+                    run_end += FRAME_SIZE;
+                }
+                let mut kind = src.segment_kind(seg, first_page);
+                match &mut kind {
+                    VmaKind::File { off, .. } => *off += cur - first_page,
+                    VmaKind::Embedded { off, .. } => *off += cur - first_page,
+                    VmaKind::Anon { .. } => {}
+                }
+                if !vma_insert(
+                    &mut segs,
+                    Vma {
+                        start: cur,
+                        end: run_end,
+                        prot,
+                        kind,
+                        grow_down: false,
+                    },
+                ) {
+                    return None;
+                }
+                cur = run_end;
             }
-            if seg.flags & 1 == 0 {
-                flags |= PTE_NX;
-            }
-            let first_page = seg.vaddr & !(FRAME_SIZE - 1);
-            let last_page = (seg.vaddr + seg.memsz - 1) & !(FRAME_SIZE - 1);
-            let mut va = first_page;
-            while va <= last_page {
-                let frame = match mapped.iter().find(|(v, _, _)| *v == va) {
-                    Some((_, f, fl)) => {
-                        if *fl != flags {
-                            return None; // shared page, conflicting perms
-                        }
-                        *f
-                    }
-                    None => {
-                        let f = user_alloc_frame(frames)?;
-                        map_user_page(pml4, va, f, flags, frames)?;
-                        mapped.push((va, f, flags));
-                        f
-                    }
-                };
-                // Copy the file bytes that fall into this page.
-                let seg_file_end = seg.vaddr + seg.filesz;
-                let copy_start = seg.vaddr.max(va);
-                let copy_end = seg_file_end.min(va + FRAME_SIZE);
-                if copy_start < copy_end {
-                    let src = (seg.offset + (copy_start - seg.vaddr)) as usize;
-                    let dst = frame + (copy_start - va);
-                    let len = (copy_end - copy_start) as usize;
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            bytes.as_ptr().add(src),
-                            phys_to_virt(dst) as *mut u8,
-                            len,
-                        );
-                    }
+        }
+        crate::klog!(
+            "[elf] segment {:#x}..{:#x} filesz={} flags={}{}{} (demand)",
+            seg.vaddr,
+            seg.vaddr + seg.memsz,
+            seg.filesz,
+            if seg.flags & 4 != 0 { "R" } else { "-" },
+            if seg.flags & 2 != 0 { "W" } else { "-" },
+            if seg.flags & 1 != 0 { "X" } else { "-" }
+        );
+    }
+    // Pages claimed by two segments: the scratch list kept the
+    // first segment's backing, which would lose the second
+    // segment's bytes in that page. Detect them from the
+    // segment list and eager-map merged contents instead.
+    let mut conflict: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for i in 0..img.count {
+        for j in i + 1..img.count {
+            let (a, b) = (&img.segments[i], &img.segments[j]);
+            let lo = (a.vaddr & !(FRAME_SIZE - 1)).max(b.vaddr & !(FRAME_SIZE - 1));
+            let hi = ((a.vaddr + a.memsz + FRAME_SIZE - 1) & !(FRAME_SIZE - 1))
+                .min((b.vaddr + b.memsz + FRAME_SIZE - 1) & !(FRAME_SIZE - 1));
+            let mut va = lo;
+            while va < hi {
+                if !conflict.contains(&va) {
+                    conflict.push(va);
                 }
                 va += FRAME_SIZE;
             }
-            crate::klog!(
-                "[elf] segment {:#x}..{:#x} filesz={} flags={}{}{}",
-                seg.vaddr,
-                seg.vaddr + seg.memsz,
-                seg.filesz,
-                if seg.flags & 4 != 0 { "R" } else { "-" },
-                if seg.flags & 2 != 0 { "W" } else { "-" },
-                if seg.flags & 1 != 0 { "X" } else { "-" }
-            );
+        }
+    }
+    for va in conflict {
+        let prot = segs[vma_find(&segs, va)?].prot;
+        let frame = user_alloc_frame(frames)?;
+        // Merge every segment's file bytes in this page.
+        for seg in img.segments[..img.count].iter() {
+            let copy_start = seg.vaddr.max(va);
+            let copy_end = (seg.vaddr + seg.filesz).min(va + FRAME_SIZE);
+            if copy_start < copy_end {
+                let len = (copy_end - copy_start) as usize;
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (phys_to_virt(frame) as *mut u8).add((copy_start - va) as usize),
+                        len,
+                    )
+                };
+                src.read_at(seg.offset + (copy_start - seg.vaddr), dst)
+                    .ok()?;
+            }
+        }
+        let mut flags = 0u64;
+        if prot & PROT_W != 0 {
+            flags |= PTE_W;
+        }
+        if prot & PROT_X == 0 {
+            flags |= PTE_NX;
+        }
+        map_user_page(pml4, va, frame, flags, frames)?;
+        let _ = vma_remove_range(&mut segs, va, va + FRAME_SIZE);
+        if !vma_insert(
+            &mut segs,
+            Vma {
+                start: va,
+                end: va + FRAME_SIZE,
+                prot,
+                kind: VmaKind::Anon { shared: false },
+                grow_down: false,
+            },
+        ) {
+            return None;
+        }
+    }
+    for vma in segs {
+        if !vma_insert(vmas, vma) {
+            return None;
+        }
     }
     Some(())
 }
 
 /// Load a validated ELF image into a fresh user address space.
-/// With PT_INTERP (dynamic linking, 0.15.0) the interpreter
-/// (ld-musl) is loaded as a second image at INTERP_BASE and
-/// entered first, with AT_BASE/AT_ENTRY/AT_PHDR describing the
-/// pair the way Linux does; ld-musl then resolves DT_NEEDED
-/// libraries itself through file mmap. The initial stack carries
-/// argc/argv/envp/auxv (System V style).
+/// Segments become demand-paged VMAs (0.19.0): nothing is copied
+/// at exec; text/data pages fault in through the page cache (or
+/// out of the embedded image). With PT_INTERP (dynamic linking,
+/// 0.15.0) the interpreter (ld-musl) is loaded as a second image
+/// at INTERP_BASE and entered first, with AT_BASE/AT_ENTRY/
+/// AT_PHDR describing the pair the way Linux does; ld-musl then
+/// resolves DT_NEEDED libraries itself through file mmap. The
+/// initial stack carries argc/argv/envp/auxv (System V style).
 fn build_elf_space(
-    bytes: &[u8],
+    src: &ElfSource,
     argv: &[&str],
     env_user: Option<&[alloc::string::String]>,
 ) -> Result<UserSpace, &'static str> {
-    let img = crate::elf::parse(bytes, USER_BASE, USER_STACK_GUARD, ELF_MAX_SPAN)?;
+    let header = src.header()?;
+    let img = crate::elf::parse_with_size(
+        &header,
+        src.size(),
+        USER_BASE,
+        USER_STACK_GUARD,
+        ELF_MAX_SPAN,
+    )?;
     // The 8 MiB span cap keeps the main image below INTERP_BASE.
     let interp = match &img.interp {
         Some(interp) => {
-            let ibytes = load_interpreter(interp.as_str())?;
-            let iimg = crate::elf::parse(
-                ibytes.as_slice(),
+            let isrc = open_interpreter(interp.as_str())?;
+            let iheader = isrc.header()?;
+            let iimg = crate::elf::parse_with_size(
+                &iheader,
+                isrc.size(),
                 INTERP_BASE,
                 USER_MMAP_BASE,
                 ELF_MAX_SPAN,
@@ -10476,7 +11883,7 @@ fn build_elf_space(
             if !iimg.is_dyn || !iimg.has_dynamic {
                 return Err("interpreter is not a dynamic PIE");
             }
-            Some((ibytes, iimg))
+            Some((isrc, iimg))
         }
         None => None,
     };
@@ -10484,10 +11891,13 @@ fn build_elf_space(
     let mut frames = alloc::vec::Vec::new();
     let build = |frames: &mut alloc::vec::Vec<u64>| -> Option<UserSpace> {
         let pml4 = new_user_pml4(frames)?;
-        let mut mapped: alloc::vec::Vec<(u64, u64, u64)> = alloc::vec::Vec::new();
-        map_elf_segments(pml4, frames, bytes, &img, &mut mapped)?;
-        if let Some((ibytes, iimg)) = &interp {
-            map_elf_segments(pml4, frames, ibytes.as_slice(), iimg, &mut mapped)?;
+        let mut vmas: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+        elf_segment_vmas(pml4, frames, src, &img, &mut vmas)?;
+        if let Some((isrc, iimg)) = &interp {
+            elf_segment_vmas(pml4, frames, isrc, iimg, &mut vmas)?;
+        }
+        if !vma_insert(&mut vmas, stack_vma()) {
+            return None;
         }
         let stack = map_user_stack(pml4, frames)?;
         // Initial stack: argv/envp strings near the top, then the
@@ -10518,7 +11928,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.18",
+                "MUSEOS=0.19",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
@@ -10535,7 +11945,7 @@ fn build_elf_space(
             let mut done = 0usize;
             while done < data.len() {
                 let cur = va + done as u64;
-                let frame = stack[((cur - USER_STACK_BASE) / FRAME_SIZE) as usize];
+                let frame = stack[((cur - (USER_STACK_TOP - USER_STACK_EAGER * FRAME_SIZE)) / FRAME_SIZE) as usize];
                 let off = (cur % FRAME_SIZE) as usize;
                 let n = (data.len() - done).min(FRAME_SIZE as usize - off);
                 unsafe {
@@ -10551,7 +11961,7 @@ fn build_elf_space(
         let mut cursor = USER_STACK_TOP;
         let put_str = |cursor: &mut u64, text: &str| -> Option<u64> {
             *cursor -= (text.len() + 1) as u64;
-            if *cursor < USER_STACK_BASE + 2 * FRAME_SIZE {
+            if *cursor < USER_STACK_TOP - 3 * FRAME_SIZE {
                 return None; // strings would eat the usable stack
             }
             stack_write(*cursor, text.as_bytes());
@@ -10621,7 +12031,7 @@ fn build_elf_space(
         // Slots: argc, argv[..], NULL, envp[..], NULL, auxv, AT_NULL.
         let n_slots = 1 + str_vas.len() + 1 + env_vas.len() + 1 + auxv.len() * 2 + 2;
         let rsp = (cursor - (n_slots as u64) * 8) & !15;
-        if rsp < USER_STACK_BASE + FRAME_SIZE {
+        if rsp < USER_STACK_TOP - USER_STACK_EAGER * FRAME_SIZE + FRAME_SIZE {
             return None;
         }
         let mut slots: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -10676,6 +12086,7 @@ fn build_elf_space(
             clear_tid: 0,
             sigmask: 0,
             cwd: alloc::string::String::from("/"),
+            vmas,
         })
     };
     match build(&mut frames) {
@@ -10687,17 +12098,20 @@ fn build_elf_space(
     }
 }
 
-/// brk syscall: query/grow/shrink the heap region after the ELF image.
-/// Linux semantics: returns the new break, or the unchanged break on
-/// failure. New pages are zeroed RW+NX; shrinking unmaps and frees.
+/// brk syscall: query/grow/shrink the heap region after the ELF
+/// image. Linux semantics: returns the new break, or the
+/// unchanged break on failure. Growth only extends the brk VMA
+/// (pages fault in zero-filled on first touch, 0.19.0);
+/// shrinking removes the VMA tail and unmaps present pages.
 fn sys_brk(new_brk: u64) -> i64 {
-    // Serialised by the process lock: brk state, page mapping and
-    // frame ownership change atomically w.r.t. sibling threads.
     let proc = match current_proc() {
         Some(p) => p,
         None => return ERR_EINVAL,
     };
-    proc.with(|d| {
+    // Present pages to unmap on shrink, collected under the
+    // process lock and released after it (shootdown + decref).
+    let mut freed: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let result = proc.with(|d| {
         let (cr3, base, cur_brk, max) = (d.cr3, d.brk_base, d.brk_cur, d.brk_max);
         if base == 0 || cr3 == 0 {
             return ERR_EINVAL; // embedded blob: no heap region
@@ -10711,62 +12125,51 @@ fn sys_brk(new_brk: u64) -> i64 {
         let align = |v: u64| (v + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
         let (old_top, new_top) = (align(cur_brk), align(new_brk));
         if new_top > old_top {
-            // Grow: map fresh zeroed pages. Leaf and intermediate
-            // table frames are tracked separately: on rollback the
-            // leaves are freed, but tables stay linked from the
-            // PML4, so they must stay owned for the process life.
-            let mut leaf_frames = alloc::vec::Vec::new();
-            let mut table_frames = alloc::vec::Vec::new();
-            let mut va = old_top;
-            let mut ok = true;
-            while va < new_top {
-                match user_alloc_frame(&mut leaf_frames) {
-                    Some(f) => {
-                        if map_user_page(cr3, va, f, PTE_W | PTE_NX, &mut table_frames)
-                            .is_none()
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-                va += FRAME_SIZE;
-            }
-            if !ok {
-                let mut va = old_top;
-                while va < new_top {
-                    let _ = unmap_user_page(cr3, va);
-                    va += FRAME_SIZE;
-                }
-                free_user_frames(&leaf_frames);
-                d.frames.extend_from_slice(&table_frames);
+            // Grow the brk VMA [base, new_top). It merges with
+            // the existing brk VMA when adjacent.
+            if !vma_insert(
+                &mut d.vmas,
+                Vma {
+                    start: old_top.max(base),
+                    end: new_top,
+                    prot: PROT_R | PROT_W,
+                    kind: VmaKind::Anon { shared: false },
+                    grow_down: false,
+                },
+            ) {
                 return cur_brk as i64;
             }
-            d.frames.extend_from_slice(&leaf_frames);
-            d.frames.extend_from_slice(&table_frames);
             d.brk_cur = new_brk;
             crate::klog!(
-                "[user] brk grow {:#x} -> {:#x} ({} pages)",
+                "[user] brk grow {:#x} -> {:#x} ({} pages, demand)",
                 cur_brk,
                 new_brk,
                 (new_top - old_top) / FRAME_SIZE
             );
         } else if new_top < old_top {
-            let mut freed = alloc::vec::Vec::new();
+            let _ = vma_remove_range(&mut d.vmas, new_top, old_top);
             let mut va = new_top;
             while va < old_top {
                 if let Some(f) = unmap_user_page(cr3, va) {
                     freed.push(f);
+                    remove_frame_ref(&mut d.frames, f);
                 }
                 va += FRAME_SIZE;
             }
-            d.frames.retain(|f| !freed.contains(f));
+            // Zero the tail of the retained last page so a
+            // later regrow sees fresh zero bytes (Linux).
+            if new_brk < new_top {
+                if let Some(phys) = translate_cr3(cr3, new_brk, true) {
+                    unsafe {
+                        ptr::write_bytes(
+                            phys_to_virt(phys) as *mut u8,
+                            0,
+                            (new_top - new_brk) as usize,
+                        );
+                    }
+                }
+            }
             d.brk_cur = new_brk;
-            free_user_frames(&freed);
             crate::klog!(
                 "[user] brk shrink {:#x} -> {:#x} ({} pages freed)",
                 cur_brk,
@@ -10777,39 +12180,45 @@ fn sys_brk(new_brk: u64) -> i64 {
             d.brk_cur = new_brk;
         }
         new_brk as i64
-    })
+    });
+    if !freed.is_empty() {
+        tlb_shootdown(u64::MAX);
+        free_user_frames(&freed);
+    }
+    result
 }
 
-/// mmap syscall: anonymous mapping from the bump region below the
-/// stack guard. prot: 1=R, 2=W, 4=X (0 = PROT_NONE reservation,
-/// still present/readable — x86 has no read bit; mprotect can
-/// raise it later, which is how musl's mallocng reserves groups);
-/// W+X rejected (W^X).
+/// What backs an mmap range.
+enum MmapBacking {
+    Anon { shared: bool },
+    File {
+        handle: crate::storage::FileHandle,
+        off: u64,
+        shared: bool,
+    },
+}
+
+/// mmap syscall (Muse ABI): anonymous private mapping from the
+/// bump region below the stack guard. prot: 1=R, 2=W, 4=X
+/// (0 = PROT_NONE reservation: any access faults until
+/// mprotect raises it, which is how musl's mallocng reserves
+/// groups); W+X rejected (W^X).
 fn sys_mmap(len: u64, prot: u64) -> i64 {
-    sys_mmap_at(0, len, prot, false, None)
+    sys_mmap_at(0, len, prot, false, MmapBacking::Anon { shared: false })
 }
 
 /// mmap with an optional fixed address (Linux MAP_FIXED) and
-/// optional file contents (MAP_PRIVATE file mapping: `file` holds
-/// the bytes starting at the mapping offset, already read from
-/// disk by the caller; short reads and the tail past EOF stay
-/// zero — eager copy, no page cache or demand paging, which is
-/// exactly what ld-musl needs to map shared libraries).
-/// MAP_FIXED replaces any existing mapping in the range, like
-/// Linux; ld-musl relies on this to remap each PT_LOAD segment
-/// over its initial whole-file reservation. The VA range is
-/// reserved under the process lock (bump advance is atomic
-/// across threads); pages are mapped outside the lock and frame
-/// ownership is recorded under it again. A failed mapping leaks
-/// the reserved VA range (bump allocator, documented), and a
-/// failed MAP_FIXED does not restore the replaced mapping.
-fn sys_mmap_at(
-    addr: u64,
-    len: u64,
-    prot: u64,
-    fixed: bool,
-    file: Option<&[u8]>,
-) -> i64 {
+/// file backing (0.19.0 demand paging): only a VMA is created;
+/// pages fault in through the page cache on first touch.
+/// MAP_PRIVATE file pages are COW, MAP_SHARED pages are the
+/// cache frames themselves. MAP_FIXED replaces any existing
+/// mapping in the range, like Linux; ld-musl relies on this to
+/// remap each PT_LOAD segment over its initial whole-file
+/// reservation. The VA range is reserved under the process
+/// lock (bump advance is atomic across threads). A failed
+/// MAP_FIXED does not restore the replaced mapping, and the
+/// bump allocator never reuses VA space (documented).
+fn sys_mmap_at(addr: u64, len: u64, prot: u64, fixed: bool, backing: MmapBacking) -> i64 {
     if len == 0 || len > MMAP_MAX_LEN || prot & !0b111 != 0 {
         return ERR_EINVAL;
     }
@@ -10821,13 +12230,29 @@ fn sys_mmap_at(
         None => return ERR_EINVAL,
     };
     let pages = (len + FRAME_SIZE - 1) / FRAME_SIZE;
-    let (cr3, next, end) = match proc.with(|d| {
+    let kind = match backing {
+        MmapBacking::Anon { shared } => VmaKind::Anon { shared },
+        MmapBacking::File {
+            handle,
+            off,
+            shared,
+        } => VmaKind::File {
+            handle,
+            off,
+            shared,
+            elf_valid_end: u64::MAX,
+        },
+    };
+    // Pages replaced by MAP_FIXED, released after the lock.
+    let mut replaced: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut replaced_dirty: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    let result = proc.with(|d| {
         if d.cr3 == 0 {
-            return None;
+            return ERR_ENOMEM;
         }
         let next = if fixed {
             if addr % FRAME_SIZE != 0 || addr < USER_MMAP_BASE {
-                return None;
+                return ERR_EINVAL;
             }
             addr
         } else {
@@ -10835,106 +12260,126 @@ fn sys_mmap_at(
         };
         let end = match next.checked_add(pages * FRAME_SIZE) {
             Some(e) if e <= USER_STACK_GUARD => e,
-            _ => return None,
+            _ => return ERR_ENOMEM,
         };
+        if fixed {
+            // Drop whatever was mapped in the range first
+            // (ld-musl remaps segments over its reservation),
+            // remembering shared pages with stores pending.
+            let removed = vma_remove_range(&mut d.vmas, next, end);
+            let mut va = next;
+            while va < end {
+                if let Some(pte) = leaf_pte(d.cr3, va) {
+                    let entry = unsafe { *pte };
+                    if entry & PTE_P != 0 && entry & PTE_DIRTY != 0 {
+                        for vma in &removed {
+                            if vma.contains(va) {
+                                if let VmaKind::File {
+                                    handle,
+                                    shared: true,
+                                    ..
+                                } = &vma.kind
+                                {
+                                    replaced_dirty.push((
+                                        handle.ino(),
+                                        vma.file_off_at(va) / FRAME_SIZE,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(f) = unmap_user_page(d.cr3, va) {
+                    replaced.push(f);
+                    remove_frame_ref(&mut d.frames, f);
+                }
+                va += FRAME_SIZE;
+            }
+        }
+        if !vma_insert(
+            &mut d.vmas,
+            Vma {
+                start: next,
+                end,
+                prot: prot as u8,
+                kind,
+                grow_down: false,
+            },
+        ) {
+            return ERR_ENOMEM;
+        }
         if !fixed {
             d.mmap_next = end; // reserve atomically
         }
-        Some((d.cr3, next, end))
-    }) {
-        Some(v) => v,
-        None => {
-            return if fixed && (addr % FRAME_SIZE != 0 || addr < USER_MMAP_BASE) {
-                ERR_EINVAL
-            } else {
-                ERR_ENOMEM
-            }
-        }
-    };
-    let mut flags = 0u64;
-    if prot & 2 != 0 {
-        flags |= PTE_W;
+        crate::klog!(
+            "[user] mmap {:#x} len={} prot={} ({} pages, demand)",
+            next,
+            len,
+            prot,
+            pages
+        );
+        next as i64
+    });
+    for (ino, index) in replaced_dirty {
+        cache_mark_dirty(ino, index);
     }
-    if prot & 4 == 0 {
-        flags |= PTE_NX;
+    if !replaced.is_empty() {
+        tlb_shootdown(u64::MAX);
+        free_user_frames(&replaced);
     }
-    if fixed {
-        // MAP_FIXED: drop whatever was mapped in the range first
-        // (ld-musl remaps segments over its reservation this way).
-        let mut replaced = alloc::vec::Vec::new();
-        let mut va = next;
+    result
+}
+
+/// Unmap present pages in [start, end) of the current process,
+/// dirty-marking shared file pages first. Returns the frames
+/// whose references the caller must drop after shootdown.
+fn unmap_range(
+    proc: &alloc::sync::Arc<ProcShared>,
+    start: u64,
+    end: u64,
+) -> alloc::vec::Vec<u64> {
+    let mut freed = alloc::vec::Vec::new();
+    let mut dirty: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    proc.with(|d| {
+        let removed = vma_remove_range(&mut d.vmas, start, end);
+        let mut va = start;
         while va < end {
-            if let Some(f) = unmap_user_page(cr3, va) {
-                replaced.push(f);
-            }
-            va += FRAME_SIZE;
-        }
-        if !replaced.is_empty() {
-            proc.with(|d| d.frames.retain(|f| !replaced.contains(f)));
-            // Sibling threads may hold stale TLB entries.
-            tlb_shootdown(u64::MAX);
-            free_user_frames(&replaced);
-        }
-    }
-    let mut leaf_frames = alloc::vec::Vec::new();
-    let mut table_frames = alloc::vec::Vec::new();
-    let mut va = next;
-    let mut ok = true;
-    while va < end {
-        match user_alloc_frame(&mut leaf_frames) {
-            Some(f) => {
-                if map_user_page(cr3, va, f, flags, &mut table_frames).is_none() {
-                    ok = false;
-                    break;
-                }
-                if let Some(data) = file {
-                    let off = (va - next) as usize;
-                    if off < data.len() {
-                        let n = (data.len() - off).min(FRAME_SIZE as usize);
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                data.as_ptr().add(off),
-                                phys_to_virt(f) as *mut u8,
-                                n,
-                            );
+            if let Some(pte) = leaf_pte(d.cr3, va) {
+                let entry = unsafe { *pte };
+                if entry & PTE_P != 0 && entry & PTE_DIRTY != 0 {
+                    for vma in &removed {
+                        if vma.contains(va) {
+                            if let VmaKind::File {
+                                handle,
+                                shared: true,
+                                ..
+                            } = &vma.kind
+                            {
+                                dirty.push((
+                                    handle.ino(),
+                                    vma.file_off_at(va) / FRAME_SIZE,
+                                ));
+                            }
                         }
                     }
                 }
             }
-            None => {
-                ok = false;
-                break;
+            if let Some(f) = unmap_user_page(d.cr3, va) {
+                freed.push(f);
+                remove_frame_ref(&mut d.frames, f);
             }
-        }
-        va += FRAME_SIZE;
-    }
-    if !ok {
-        let mut va = next;
-        while va < end {
-            let _ = unmap_user_page(cr3, va);
             va += FRAME_SIZE;
         }
-        free_user_frames(&leaf_frames);
-        // Intermediate tables stay linked; keep them owned.
-        proc.with(|d| d.frames.extend_from_slice(&table_frames));
-        return ERR_ENOMEM;
-    }
-    proc.with(|d| {
-        d.frames.extend_from_slice(&leaf_frames);
-        d.frames.extend_from_slice(&table_frames);
     });
-    crate::klog!(
-        "[user] mmap {:#x} len={} prot={} ({} pages{})",
-        next,
-        len,
-        prot,
-        pages,
-        if file.is_some() { ", file" } else { "" }
-    );
-    next as i64
+    for (ino, index) in dirty {
+        cache_mark_dirty(ino, index);
+    }
+    freed
 }
 
 /// munmap syscall: only inside the mmap region, page granular.
+/// Succeeds when the range is valid, mapped or not (Linux);
+/// shared stores are marked for writeback.
 fn sys_munmap(addr: u64, len: u64) -> i64 {
     if len == 0 || addr % FRAME_SIZE != 0 {
         return ERR_EINVAL;
@@ -10950,33 +12395,29 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
         Some(p) => p,
         None => return ERR_EINVAL,
     };
-    let cr3 = proc.with(|d| d.cr3);
-    if cr3 == 0 {
+    if proc.with(|d| d.cr3) == 0 {
         return ERR_EINVAL;
     }
-    let mut freed = alloc::vec::Vec::new();
-    let mut va = addr;
-    while va < end {
-        if let Some(f) = unmap_user_page(cr3, va) {
-            freed.push(f);
-        }
-        va += FRAME_SIZE;
+    let freed = unmap_range(&proc, addr, end);
+    if !freed.is_empty() {
+        tlb_shootdown(u64::MAX);
+        free_user_frames(&freed);
     }
-    if freed.is_empty() {
-        return ERR_EINVAL;
-    }
-    proc.with(|d| d.frames.retain(|f| !freed.contains(f)));
-    // Sibling threads may hold stale TLB entries for these pages
-    // on other CPUs; shoot down before the frames are reused.
-    tlb_shootdown(u64::MAX);
-    free_user_frames(&freed);
-    crate::klog!("[user] munmap {:#x} len={} ({} pages freed)", addr, len, freed.len());
+    crate::klog!(
+        "[user] munmap {:#x} len={} ({} pages freed)",
+        addr,
+        len,
+        freed.len()
+    );
     0
 }
 
-/// mprotect: change W/NX on already-mapped user pages (musl
-/// mallocng reserves PROT_NONE then raises to RW). W+X rejected;
-/// unmapped page in range -> ENOMEM like Linux.
+/// mprotect: change VMA permissions (splitting at the range
+/// boundaries) and update present PTEs to match. Raising write
+/// on a private file page arms COW instead of making the cache
+/// frame writable; PROT_NONE clears the user bit so accesses
+/// fault. W+X rejected; a range not fully VMA-covered is
+/// ENOMEM like Linux, and changes nothing.
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if len == 0 || prot & !0b111 != 0 {
         return ERR_EINVAL;
@@ -10995,43 +12436,111 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if start < USER_BASE || end > USER_LIMIT {
         return ERR_EINVAL;
     }
-    let cr3 = match current_task_field(|t| t.cr3) {
-        Some(c) if c != 0 => c,
-        _ => return ERR_EINVAL,
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EINVAL,
     };
-    // Validate the whole range first so a bad page changes nothing.
-    let mut va = start;
-    while va < end {
-        if translate_user(va).is_none() {
+    let result = proc.with(|d| {
+        if d.cr3 == 0 || !vma_covers(&d.vmas, start, end) {
             return ERR_ENOMEM;
         }
-        va += FRAME_SIZE;
+        vma_split(&mut d.vmas, start);
+        vma_split(&mut d.vmas, end);
+        for vma in d.vmas.iter_mut() {
+            if vma.start >= start && vma.end <= end {
+                vma.prot = prot as u8;
+            }
+        }
+        // Update present PTEs in range.
+        let mut va = start;
+        while va < end {
+            if let Some(pte) = leaf_pte(d.cr3, va) {
+                let entry = unsafe { *pte };
+                if entry & PTE_P != 0 {
+                    let shared = vma_find(&d.vmas, va)
+                        .map(|i| d.vmas[i].kind.shared())
+                        .unwrap_or(false);
+                    let private_file = matches!(
+                        vma_find(&d.vmas, va).map(|i| &d.vmas[i].kind),
+                        Some(VmaKind::File { shared: false, .. })
+                    );
+                    let mut new = entry & !(PTE_W | PTE_NX | PTE_U);
+                    if prot != 0 {
+                        new |= PTE_U;
+                    }
+                    if prot & 4 == 0 {
+                        new |= PTE_NX;
+                    }
+                    if prot & 2 != 0 {
+                        if shared {
+                            new = (new | PTE_W) & !PTE_COW;
+                        } else if entry & PTE_COW != 0 || private_file {
+                            // Keep read-only + COW: the write
+                            // fault materialises a private copy.
+                            new |= PTE_COW;
+                        } else {
+                            new |= PTE_W;
+                        }
+                    }
+                    unsafe { *pte = new };
+                    invlpg(va);
+                }
+            }
+            va += FRAME_SIZE;
+        }
+        0
+    });
+    if result == 0 {
+        tlb_shootdown(u64::MAX);
     }
-    let mut va = start;
-    while va < end {
-        let mut table = cr3;
-        for level in 0..3 {
-            let shift = 39 - level * 9;
-            let entry = unsafe {
-                *(phys_to_virt(table) as *const u64).add(((va >> shift) & 511) as usize)
-            };
-            table = entry & PTE_ADDR;
-        }
-        let leaf = unsafe { &mut *(phys_to_virt(table) as *mut u64).add(((va >> 12) & 511) as usize) };
-        *leaf &= !(PTE_W | PTE_NX);
-        if prot & 2 != 0 {
-            *leaf |= PTE_W;
-        }
-        if prot & 4 == 0 {
-            *leaf |= PTE_NX;
-        }
-        unsafe {
-            core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
-        }
-        va += FRAME_SIZE;
+    result
+}
+
+/// msync: write back shared-mapping stores in [addr, addr+len).
+/// Private mappings are a no-op. Always synchronous (MS_ASYNC
+/// is accepted and treated as MS_SYNC, documented). A range
+/// with no VMA coverage is ENOMEM.
+fn sys_msync(addr: u64, len: u64) -> i64 {
+    if addr % FRAME_SIZE != 0 {
+        return ERR_EINVAL;
     }
-    tlb_shootdown(u64::MAX);
-    0
+    let end = match addr.checked_add((len + FRAME_SIZE - 1) & !(FRAME_SIZE - 1)) {
+        Some(e) => e,
+        None => return ERR_EINVAL,
+    };
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EINVAL,
+    };
+    let (cr3, vmas) = proc.with(|d| (d.cr3, d.vmas.clone()));
+    if cr3 == 0 || !vma_covers(&vmas, addr, end) {
+        return ERR_ENOMEM;
+    }
+    mark_shared_dirty(cr3, &vmas);
+    let mut inos: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for vma in &vmas {
+        if vma.end <= addr || vma.start >= end {
+            continue;
+        }
+        if let VmaKind::File {
+            handle,
+            shared: true,
+            ..
+        } = &vma.kind
+        {
+            if !inos.contains(&handle.ino()) {
+                inos.push(handle.ino());
+            }
+        }
+    }
+    let mut result = 0;
+    for ino in inos {
+        let r = cache_writeback(Some(ino));
+        if r != 0 && result == 0 {
+            result = r;
+        }
+    }
+    result
 }
 
 /// First run of a user task: still in ring 0 on its kernel stack
@@ -11109,7 +12618,7 @@ pub fn spawn_user_sh() -> Result<usize, &'static str> {
     }
     reap_finished();
     crate::klog!("[elf] loading embedded sh.elf ({} bytes)", SH_ELF.len());
-    let space = build_elf_space(SH_ELF, &["sh"], None)?;
+    let space = build_elf_space(&ElfSource::Embedded(SH_ELF), &["sh"], None)?;
     spawn_user_space("sh", space).ok_or("task table full")
 }
 
@@ -11121,7 +12630,7 @@ pub fn spawn_user_elf() -> Result<usize, &'static str> {
     }
     reap_finished();
     crate::klog!("[elf] loading embedded hello.elf ({} bytes)", HELLO_ELF.len());
-    let space = build_elf_space(HELLO_ELF, &["hello"], None)?;
+    let space = build_elf_space(&ElfSource::Embedded(HELLO_ELF), &["hello"], None)?;
     spawn_user_space("hello", space).ok_or("task table full")
 }
 
@@ -11132,14 +12641,13 @@ pub fn exec_file(path: &str, args: &[&str]) -> Result<usize, &'static str> {
         return Err("user mode not ready");
     }
     reap_finished();
-    const MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
-    let bytes = read_disk_file(path, MAX_ELF_BYTES)?;
-    crate::klog!("[exec] {} ({} bytes) from FAT disk", path, bytes.len());
+    let source = open_elf_disk(path)?;
+    crate::klog!("[exec] {} ({} bytes) from FAT disk", path, source.size());
     let base = path.rsplit('/').next().unwrap_or(path);
     let mut argv: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
     argv.push(base);
     argv.extend_from_slice(args);
-    let space = build_elf_space(bytes.as_slice(), &argv, None)?;
+    let space = build_elf_space(&source, &argv, None)?;
     // Task names are &'static str; leak a short copy of the base
     // name (bounded, a few bytes per exec — acceptable for a shell).
     let short: alloc::string::String = base
@@ -11214,22 +12722,33 @@ pub fn spawn_user_busy() -> Option<usize> {
 /// signal handler to run), but the kernel and shell keep running.
 /// Called from the IRQ dispatcher.
 fn handle_user_fault(frame: &InterruptFrame) -> ! {
+    handle_user_fault_code(frame, 128 + frame.vector as i64, "killed by fault")
+}
+
+/// Fatal ring-3 fault with an explicit exit code: 142 (128+14)
+/// for a generic #PF / bad address / permission (the historical
+/// code selftest collects), 135 (128+7, SIGBUS) for a
+/// file page past EOF. No signal is delivered (none exist yet);
+/// the code is how the death surfaces to waitpid.
+fn handle_user_fault_code(frame: &InterruptFrame, code: i64, why: &str) -> ! {
     let cr2: u64;
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
     }
     let cur = current_task_id();
     crate::klog!(
-        "[user] task {} fault in ring 3: {} vector={} error={:#x} rip={:#x} cr2={:#x} - killing process",
+        "[user] task {} fault in ring 3: {} vector={} error={:#x} rip={:#x} cr2={:#x} ({}) - killing process, exit {}",
         cur,
         exception_name(frame.vector),
         frame.vector,
         frame.error_code,
         frame.rip,
-        cr2
+        cr2,
+        why,
+        code
     );
     crate::user_fault_notice(cur, exception_name(frame.vector), cr2);
-    thread_terminate(128 + frame.vector as i64, "killed by fault", true);
+    thread_terminate(code, "killed by fault", true);
 }
 
 // Embedded ring-3 programs. Position-independent hand-written asm;

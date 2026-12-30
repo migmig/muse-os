@@ -60,7 +60,7 @@ int main(int argc, char **argv)
     printf("dynhello: dlerror: %s\n", err ? err : "(null)");
     CHECK(err != NULL, "dlerror reports missing library");
 
-    /* File-backed mmap (MAP_PRIVATE, eager copy in the kernel). */
+    /* File-backed mmap (demand-paged through the page cache). */
     int fd = open("/README.TXT", O_RDONLY);
     CHECK(fd >= 0, "open /README.TXT");
     if (fd >= 0) {
@@ -73,11 +73,12 @@ int main(int argc, char **argv)
                   "file mmap contents match");
             CHECK(munmap(p, 4096) == 0, "munmap file mapping");
         }
-        /* MAP_SHARED file mappings are a documented limit. */
-        errno = 0;
-        void *s = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
-        CHECK(s == MAP_FAILED && errno == ENODEV,
-              "mmap file MAP_SHARED -> ENODEV (documented)");
+        /* MAP_SHARED file mappings work since 0.19.0. */
+        char *s = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        CHECK(s != MAP_FAILED && memcmp(s, "MuseOS data disk", 16) == 0,
+              "mmap file MAP_SHARED reads through page cache");
+        if (s != MAP_FAILED)
+            munmap(s, 4096);
         close(fd);
     }
 

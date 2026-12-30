@@ -99,6 +99,21 @@ pub fn parse(
     user_limit: u64,
     max_span: u64,
 ) -> Result<ElfImage, &'static str> {
+    parse_with_size(bytes, bytes.len() as u64, user_base, user_limit, max_span)
+}
+
+/// Like `parse`, but `bytes` is only the head of the file (the
+/// demand-paging loader reads the first pages through the page
+/// cache and faults the rest in). The ELF header, program
+/// headers and PT_INTERP string must lie inside `bytes`; segment
+/// file ranges are validated against the true `file_size`.
+pub fn parse_with_size(
+    bytes: &[u8],
+    file_size: u64,
+    user_base: u64,
+    user_limit: u64,
+    max_span: u64,
+) -> Result<ElfImage, &'static str> {
     // ---- ELF header (64 bytes) ----
     if bytes.len() < 64 {
         return Err("file too small for ELF header");
@@ -172,7 +187,7 @@ pub fn parse(
             let end = offset
                 .checked_add(filesz)
                 .ok_or("PT_INTERP range overflow")?;
-            if filesz < 2 || filesz > 128 || end > bytes.len() as u64 {
+            if filesz < 2 || filesz > 128 || end > file_size || end > bytes.len() as u64 {
                 return Err("PT_INTERP outside file or too long");
             }
             let raw = &bytes[offset as usize..end as usize];
@@ -216,7 +231,7 @@ pub fn parse(
             return Err("segment filesz > memsz");
         }
         let file_end = offset.checked_add(filesz).ok_or("segment file overflow")?;
-        if file_end > bytes.len() as u64 {
+        if file_end > file_size {
             return Err("segment file range outside image");
         }
         if align > 1 {

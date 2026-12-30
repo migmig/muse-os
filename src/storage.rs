@@ -698,70 +698,6 @@ impl Fat {
         Err(FsError::Corrupt("cluster out of range"))
     }
 
-    /// Read exactly `out.len()` bytes from a cluster chain into a
-    /// caller-owned buffer. This is the large-file path: the
-    /// caller can back `out` with frames instead of growing a Vec
-    /// on the small kernel heap (ld-musl alone is ~780 KiB).
-    fn read_chain_into(
-        &self,
-        blk: &mut VirtioBlk,
-        first: u32,
-        out: &mut [u8],
-    ) -> FsResult<()> {
-        if out.is_empty() {
-            return Ok(());
-        }
-        let clus_bytes = self.sec_per_clus as usize * 512;
-        let mut cluster = first;
-        let mut offset = 0usize;
-        let mut hops = 0u32;
-        while offset < out.len() {
-            if !self.valid_cluster(cluster) {
-                return Err(FsError::Corrupt("cluster out of range"));
-            }
-            hops += 1;
-            if hops > self.clusters + 2 {
-                return Err(FsError::Corrupt("cluster chain loops"));
-            }
-            let want = clus_bytes.min(out.len() - offset);
-            let full_sectors = want / 512;
-            if full_sectors > 0 {
-                blk.read_sectors(
-                    self.cluster_lba(cluster),
-                    full_sectors,
-                    &mut out[offset..offset + full_sectors * 512],
-                )
-                .map_err(io_err)?;
-            }
-            let rem = want % 512;
-            if rem > 0 {
-                // Final partial sector: bounce through a stack
-                // buffer so we never write past `out`.
-                let mut sector = [0u8; 512];
-                blk.read_sectors(
-                    self.cluster_lba(cluster) + full_sectors as u64,
-                    1,
-                    &mut sector,
-                )
-                .map_err(io_err)?;
-                let dst = offset + full_sectors * 512;
-                out[dst..dst + rem].copy_from_slice(&sector[..rem]);
-            }
-            offset += want;
-            if offset >= out.len() {
-                break;
-            }
-            let next = self.next_cluster(blk, cluster)?;
-            if next >= self.kind.eoc() {
-                return Err(FsError::Corrupt("cluster chain shorter than file size"));
-            }
-            if next < 2 {
-                return Err(FsError::Corrupt("cluster chain hits free/reserved cluster"));
-            }
-            cluster = next;
-        }
-        Ok(())
-    }
 
     /// Raw directory bytes for root (cluster 0) or a subdirectory.
     fn read_dir_raw(
@@ -1585,36 +1521,6 @@ pub fn read_file(path: &str, max: usize) -> Result<Vec<u8>, &'static str> {
     .map_err(|e| e.message())
 }
 
-/// Read a whole file into a caller-owned buffer; returns the
-/// file size. Fails with TooLarge when the file does not fit.
-/// Pair with a frame-backed buffer for large files (ELF images,
-/// the dynamic linker) so they never touch the kernel heap.
-pub fn read_file_into(path: &str, buf: &mut [u8]) -> Result<usize, &'static str> {
-    with_storage(|blk, fat| {
-        let entry = fat.resolve(blk, path)?;
-        if entry.is_dir {
-            return Err(FsError::IsDir);
-        }
-        let size = entry.size as usize;
-        if size > buf.len() {
-            return Err(FsError::TooLarge);
-        }
-        if size == 0 {
-            return Ok(0);
-        }
-        if !fat.valid_cluster(entry.first_cluster) {
-            return Err(FsError::Corrupt("file has invalid first cluster"));
-        }
-        fat.read_chain_into(blk, entry.first_cluster, &mut buf[..size])?;
-        crate::klog!(
-            "[fat] read {} ({} bytes, first cluster {})",
-            path, entry.size, entry.first_cluster
-        );
-        Ok(size)
-    })
-    .map_err(|e| e.message())
-}
-
 // ---------------------------------------------------------------------------
 // File API for the syscall layer (open/read/write/unlink/mkdir/stat)
 // ---------------------------------------------------------------------------
@@ -1692,6 +1598,14 @@ pub struct FileHandle {
     entry_off: usize,
 }
 
+/// Page-cache identity of a directory entry: same formula as
+/// FileHandle::ino, so cache hooks in unlink/rename agree with
+/// the handles mappers hold.
+fn entry_ino(entry: &DirEntry) -> u64 {
+    let off = (entry.entry_off as u64) & 0xFFFF_FFFF;
+    ((entry.dir_cluster as u64) << 32) | off.wrapping_add(1)
+}
+
 impl FileHandle {
     /// Stable-ish inode number for struct stat: the directory
     /// entry location. ld-musl compares (st_dev, st_ino) to tell
@@ -1710,7 +1624,14 @@ impl FileHandle {
 const MAX_FILE_SIZE: u64 = 32 * 1024 * 1024;
 
 pub fn fs_open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
-    fs_open_depth(path, flags, 0)
+    let trunc = flags.trunc && flags.write;
+    let handle = fs_open_depth(path, flags, 0)?;
+    if trunc {
+        // Truncation invalidates cached pages (dirty shared
+        // stores past the new EOF are discarded, documented).
+        crate::kernel::cache_invalidate_ino(handle.ino());
+    }
+    Ok(handle)
 }
 
 fn fs_open_depth(path: &str, flags: OpenFlags, depth: usize) -> FsResult<FileHandle> {
@@ -1995,7 +1916,7 @@ pub fn fs_write(handle: &mut FileHandle, offset: u64, data: &[u8]) -> FsResult<u
 }
 
 pub fn fs_unlink(path: &str) -> FsResult<()> {
-    with_storage(|blk, fat| {
+    let ino = with_storage(|blk, fat| {
         // Final component not followed: unlinking a symlink
         // removes the link, never its target (Linux).
         let entry = fat.resolve_nofollow(blk, path)?;
@@ -2011,8 +1932,12 @@ pub fn fs_unlink(path: &str) -> FsResult<()> {
         fat.store_fat(blk, &fat_bytes)?;
         blk.flush().map_err(io_err)?;
         crate::klog!("[fat] unlink {} ({} bytes freed)", path, entry.size);
-        Ok(())
-    })
+        Ok(entry_ino(&entry))
+    })?;
+    // Cached pages of the unlinked file are dropped (dirty
+    // shared stores not yet written back are discarded).
+    crate::kernel::cache_invalidate_ino(ino);
+    Ok(())
 }
 
 /// Remove an empty directory (rmdir / unlinkat AT_REMOVEDIR).
@@ -2208,7 +2133,7 @@ pub fn fs_symlink(target: &str, linkpath: &str) -> FsResult<()> {
 /// The new name must be 8.3; renaming an LFN file drops its
 /// LFN entries (the file keeps its data under the new name).
 pub fn fs_rename(old: &str, new: &str, noreplace: bool) -> FsResult<()> {
-    with_storage(|blk, fat| {
+    let (old_ino, dest_ino, is_dir) = with_storage(|blk, fat| {
         let old_entry = fat.resolve_nofollow(blk, old)?;
         if old_entry.entry_off == usize::MAX {
             return Err(FsError::Invalid); // the root
@@ -2247,7 +2172,8 @@ pub fn fs_rename(old: &str, new: &str, noreplace: bool) -> FsResult<()> {
                 return if noreplace {
                     Err(FsError::Exists)
                 } else {
-                    Ok(()) // rename onto itself: no-op success
+                    // rename onto itself: no-op success
+                    Ok((entry_ino(&old_entry), None, old_entry.is_dir))
                 };
             }
             if noreplace {
@@ -2287,7 +2213,11 @@ pub fn fs_rename(old: &str, new: &str, noreplace: bool) -> FsResult<()> {
             fat.write_dir_raw(blk, old_entry.dir_cluster, &raw)?;
             blk.flush().map_err(io_err)?;
             crate::klog!("[fat] rename {} -> {} (in place)", old, new);
-            return Ok(());
+            return Ok((
+                entry_ino(&old_entry),
+                dest.as_ref().map(entry_ino),
+                old_entry.is_dir,
+            ));
         }
         // Cross-directory: fresh entry in the new parent, then
         // delete the old entry (chain ownership moves with the
@@ -2315,8 +2245,37 @@ pub fn fs_rename(old: &str, new: &str, noreplace: bool) -> FsResult<()> {
         }
         blk.flush().map_err(io_err)?;
         crate::klog!("[fat] rename {} -> {}", old, new);
-        Ok(())
-    })
+        Ok((
+            entry_ino(&old_entry),
+            dest.as_ref().map(entry_ino),
+            old_entry.is_dir,
+        ))
+    })?;
+    // Page-cache identity follows the file: the overwritten
+    // destination's pages are dropped, the moved file's pages
+    // are rekeyed to its new directory-entry identity.
+    if let Some(dest) = dest_ino {
+        if dest != old_ino {
+            crate::kernel::cache_invalidate_ino(dest);
+        }
+    }
+    if !is_dir {
+        if let Ok(handle) = fs_open(
+            new,
+            OpenFlags {
+                read: true,
+                write: false,
+                create: false,
+                trunc: false,
+                append: false,
+                excl: false,
+                nofollow: true,
+            },
+        ) {
+            crate::kernel::cache_rename_ino(old_ino, handle.ino(), &handle);
+        }
+    }
+    Ok(())
 }
 
 /// Directory entries for getdents on an open directory handle.

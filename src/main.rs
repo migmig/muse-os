@@ -1,4 +1,4 @@
-//! MuseOS 0.18.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.19.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -737,7 +737,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.18.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.19.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -754,7 +754,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.18.0", COL_CYAN),
+        ("MuseOS 0.19.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1652,7 +1652,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.18.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.19.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -1732,6 +1732,7 @@ fn print_help() {
     print("  version         print version\n");
     print("  info            graphics / kernel information\n");
     print("  mem             memory map + frame allocator stats\n");
+    print("  cache           page cache + demand paging counters\n");
     print("  heap            heap stats + alloc demo (Vec/Box/String)\n");
     print("  uptime          ticks + uptime (APIC timer, PIT fallback)\n");
     print("  int3            trigger breakpoint exception (handler recovers)\n");
@@ -1943,6 +1944,40 @@ fn print_mem() {
             None => break,
         }
     }
+    print_cache();
+}
+
+fn print_cache() {
+    let s = kernel::cache_stats();
+    klog!(
+        "[cache] entries={} dirty={} hits={} misses={} disk_reads={} evictions={} writebacks={} demand={} cow={} sigbus={}",
+        s.entries, s.dirty, s.hits, s.misses, s.disk_reads,
+        s.evictions, s.writebacks, s.demand_faults, s.cow_faults,
+        s.sigbus_faults
+    );
+    print("Page cache: ");
+    print_u64(s.entries as u64);
+    print(" pages resident (");
+    print_u64(s.dirty as u64);
+    print(" dirty), cap 256\n");
+    print("  hits ");
+    print_u64(s.hits);
+    print("  misses ");
+    print_u64(s.misses);
+    print("  disk reads ");
+    print_u64(s.disk_reads);
+    print("  evictions ");
+    print_u64(s.evictions);
+    print("  writebacks ");
+    print_u64(s.writebacks);
+    print("\n");
+    print("Faults: demand ");
+    print_u64(s.demand_faults);
+    print("  cow ");
+    print_u64(s.cow_faults);
+    print("  sigbus ");
+    print_u64(s.sigbus_faults);
+    print("\n");
 }
 
 fn print_heap() {
@@ -2486,9 +2521,10 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.18.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.19.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
+        "cache" => print_cache(),
         "heap" => print_heap(),
         "uptime" => {
             let t = kernel::ticks();
@@ -3015,7 +3051,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.18.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.19.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

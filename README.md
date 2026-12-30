@@ -1,4 +1,4 @@
-# MuseOS 0.18.0 — Rust로 만든 진짜 커널
+# MuseOS 0.19.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -59,7 +59,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    커널 이미지에 내장되며, `brk` 위에 free-list malloc/free 힙을
    구현해 힙 성장·병합·축소와 익명 `mmap`/`munmap`을 시연합니다.
 8. **프로세스 (fork/exec/파이프) + 유저 셸**: `fork`는 주소 공간을
-   통째로 복사(eager copy, COW 없음)하고 fd 테이블을 상속하며,
+   COW로 공유하고(17번) fd 테이블을 상속하며,
    자식은 부모 레지스터 상태 그대로 `fork` 반환값 0으로 재개합니다.
    `execve`는 디스크의 ELF로 이미지를 교체하되 fd는 유지하고,
    실패하면 옛 이미지가 그대로 남습니다. `waitpid`는 좀비 슬롯에서
@@ -156,15 +156,11 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    및 기본 경로
    `/lib:/usr/local/lib:/usr/lib`에서 해결하고, 공유 라이브러리를
    파일 `mmap(MAP_PRIVATE)` + `MAP_FIXED` 세그먼트 재매핑으로
-   올립니다. 그래서 Linux 레이어에 파일 mmap이 생겼습니다:
-   내용을 즉시 복사하는 eager copy(페이지 캐시·수요 페이징
-   없음, EOF 뒤는 0으로 읽힘 — SIGBUS 없음, 쓰기는 파일로
-   돌아가지 않음), MAP_FIXED는 기존 매핑을 교체, 힌트 주소는
-   무시(bump 할당), 매핑당 상한 4MiB, W^X 유지, `msync`는
-   범위 검사 후 no-op입니다. 파일 MAP_SHARED는 ENODEV로
-   명시적으로 거부합니다. 큰 파일(ELF/인터프리터/mmap 복사본)은
-   2MiB 커널 힙이 아니라 프레임 버퍼에 읽어 힙 고갈 패닉을
-   막고, 실패하면 ENOMEM/exec 오류로 돌아갑니다. st_ino는
+   올립니다. 0.19.0부터 이 매핑은 페이지 캐시를 거치는
+   수요 페이징입니다(17번): ld-musl이 실제로 만지는 페이지만
+   폴트로 들어오고, 두 번째 실행은 캐시 히트로 디스크 읽기가
+   줄어듭니다. 힌트 주소는 무시(bump 할당), 매핑당 상한
+   4MiB, W^X 유지. st_ino는
    디렉터리 엔트리 위치에서 만들어 파일마다 다릅니다
    (ld-musl이 (st_dev, st_ino)로 이미 로드한 라이브러리를
    구분하므로 필수). 데모: `dynhello`(libc.so만 링크,
@@ -188,7 +184,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    디렉터리만, 아니면 ENOTEMPTY)도 생겼습니다. cwd는 fork로
    상속되고 exec에서 유지되며 스레드가 공유합니다(CLONE_FS).
    execve의 envp는 실제로 전달됩니다: 호출자 변수가 키별로
-   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.18,
+   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.19,
    LD_LIBRARY_PATH=/lib로 채우는 병합 규칙입니다(빈 값도
    "설정됨"으로 쳐서 LD_LIBRARY_PATH=면 ld-musl 기본 경로만
    사용). 상한은 argv 16개, env 32개·개당 512바이트,
@@ -327,9 +323,67 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 ![MuseOS prio 화면](boot-screenshot-prio.png)
 
+17. **페이지 캐시 + 수요 페이징**: 파일 데이터가 페이지 캐시를
+   거쳐 폴트 기반으로 공급됩니다. 주소 공간은 VMA(매핑 영역
+   기술자: 구간·권한·백킹) 목록으로 기술되고, exec는 ELF
+   세그먼트(메인+인터프리터)를 복사하지 않고 VMA만 만듭니다.
+   헤더 파싱용 첫 16KiB만 캐시를 통해 읽고, 텍스트/데이터/
+   bss 페이지는 링 3이 만질 때 폴트 핸들러가 채웁니다
+   (bss와 파일 끝을 걸치는 페이지는 0으로 채운 사본).
+   익명 mmap/brk도 VMA만 만들고 페이지는 폴트 때 0으로
+   채워지며, 메인 스택은 256KiB 예약 중 위쪽 4페이지만
+   미리 매핑하고 나머지는 rsp 근처 폴트로 자랍니다.
+   **페이지 캐시**는 (파일 식별자=디렉터리 엔트리 위치,
+   페이지 인덱스) 키의 256페이지(1MiB) 캐시입니다. 프레임
+   참조 카운트로 매핑과 공유하고, 축출은 매핑되지 않은
+   페이지 중 LRU 근사(가장 오래 안 쓴 것, 깨끗한 페이지
+   우선, 더티면 먼저 writeback)이며 전부 매핑 중이면
+   상한을 넘겨 자랍니다(공유를 깨지 않음). `read`는 캐시를
+   거쳐 읽어(채워 넣음) 아직 디스크에 안 간 MAP_SHARED
+   쓰기가 보이고, `write`는 디스크에 write-through한 뒤
+   캐시 페이지를 병합해 매핑 쪽에 즉시 보입니다.
+   **MAP_SHARED**는 캐시 프레임 자체를 쓰기 가능하게
+   매핑합니다: 다른 프로세스의 매핑과 read()에 즉시
+   보이고, 디스크 반영은 writeback 지점(msync/fsync/
+   close/munmap 표시 후, exec/exit, 축출)에서 일어납니다.
+   msync는 항상 동기(MS_ASYNC도 동기 취급)이고 매핑 안 된
+   범위면 ENOMEM입니다. **MAP_PRIVATE** 쓰기와 fork는
+   COW입니다: 캐시/부모 프레임을 읽기 전용+COW 비트로
+   공유하다 쓰기 폴트에서 사본을 뜹니다(유일 소유자면
+   쓰기 가능으로 전환만). EOF를 완전히 지난 파일 페이지
+   접근은 SIGBUS 상당으로 프로세스를 종료 코드 135
+   (128+7)로 죽이고, 잘못된 주소/권한 폴트는 기존 142와
+   구분됩니다. 부분 마지막 페이지는 EOF 뒤가 0으로
+   읽힙니다. 시그널 전달이 없어 종료 코드가 표면화
+   방식입니다. PROT_NONE은 이제 실제로 폴트를 냅니다
+   (U 비트를 꺼서; mprotect로 되올리면 내용 보존).
+   커널의 유저 버퍼 복사도 폴트로 페이지를 들여오므로
+   안 만진 매핑을 버퍼로 넘겨도 EFAULT가 아닙니다
+   (EOF 뒤 공유 매핑 버퍼는 SIGBUS 대신 EFAULT — 문서화된
+   차이). 관측은 커널 셸 `cache` 명령과 `/proc/vmstat`
+   (cache_hits/misses/evictions/writebacks/disk_reads,
+   demand/cow/sigbus 폴트 수)입니다. 데모 `pgcache`
+   (musl 정적 PIE, 검사 31개)가 1MiB 매핑 중 4페이지만
+   만져 demand 폴트 +4, 재접근 +0, 두 번째 매핑 캐시
+   히트·디스크 +0, private COW 격리, 두 프로세스
+   MAP_SHARED 가시성+exit writeback, fd write 일관성,
+   EOF 뒤 135 종료, fork COW, PROT_NONE 142, 2MiB
+   스트리밍 축출, malloc 스파스 터치, 스택 성장을 셉니다.
+   `pgcache verify`는 재부팅 뒤 공유 쓰기가 디스크에
+   남았는지 확인합니다. 한계: 캐시 락을 디스크 IO 동안
+   잡아 다른 CPU가 인터럽트 오프로 스핀하고(폴링 IO라
+   유계), unlink/truncate는 더티 캐시 페이지를 버리며
+   (POSIX식 유지 없음), 다른 디렉터리로 rename한 열린
+   파일의 매핑 폴트는 실패할 수 있고(SIGBUS), 멀티스레드
+   fork 중 형제 스레드가 옛 TLB로 쓰는 짧은 경합 창이
+   있으며, readahead/swap/writeback 스로틀링은 없습니다.
+
+![MuseOS pgcache 화면](boot-screenshot-pgcache.png)
+
 ## 명령어
 
-`help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계)
+`help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계+캐시 카운터)
+`cache`(페이지 캐시·폴트 카운터)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
 `ps`(태스크 목록: TGID·상태·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
@@ -464,6 +518,13 @@ identity 제거, 재배치 수)을 확인하고, `priodemo`를 실행하면
 보여줍니다. 카운터는 반복 횟수이며 벽시계 속도 주장이
 아닙니다(QEMU TCG).
 
+페이지 캐시 확인법: 커널 셸 `cache`로 카운터를 보고,
+`sh` 안에서 `dynhello`를 두 번 실행한 뒤 다시 `cache`를
+보면 두 번째 실행 구간에서 disk_reads 증가가 첫 실행보다
+작습니다(ld-musl/libc 페이지가 캐시에 남아 있음). `pgcache`는
+`pgcache: PASS 31/31`을 찍고, 재부팅 뒤 `pgcache verify`가
+공유 매핑 쓰기의 디스크 잔존을 확인합니다.
+
 ## 시스템 콜 ABI
 
 `syscall` 명령 사용. `rax`=번호, `rdi`/`rsi`/`rdx`=인자,
@@ -491,7 +552,7 @@ identity 제거, 재배치 수)을 확인하고, `priodemo`를 실행하면
 | 16 | stat | path, buf | 0 / -2 ENOENT. buf = {u64 size, u64 is_dir} |
 | 17 | fstat | fd, buf | stat과 같은 구조체 |
 | 18 | getdents | fd(디렉터리), buf, len | 64바이트 레코드들 {char name[48], u64 size, u64 is_dir}의 바이트 수 |
-| 19 | fork | - | 부모: 자식 pid, 자식: 0 / -12 ENOMEM (주소 공간 eager 복사, fd 상속) |
+| 19 | fork | - | 부모: 자식 pid, 자식: 0 / -12 ENOMEM (주소 공간 COW 공유, fd 상속) |
 | 20 | execve | path, argv(char* 배열, NULL 종료) | 성공 시 돌아오지 않음 / -2 ENOENT / -8 ENOEXEC (실패 시 옛 이미지 유지, fd 유지) |
 | 21 | waitpid | pid(-1=아무 자식), status* | 회수한 자식 pid / -10 ECHILD. *status = 종료 코드 그대로 (폴트 종료는 128+벡터) |
 | 22 | pipe | fds[2] | 0 / -23 ENFILE / -24 EMFILE (4KiB 링, 블로킹, EOF/EPIPE 규칙은 아래) |
@@ -548,8 +609,9 @@ EOF/EPIPE가 전달됩니다. fork로 상속한 파일 fd는 오프셋이 복사
 
 Linux 호환 레이어 (musl 프로세스 전용): read/write, open/openat,
 close, stat/lstat/fstat/newfstatat(Linux struct stat 144바이트),
-poll, lseek, mmap(익명 + 파일 MAP_PRIVATE eager copy, MAP_FIXED
-교체 포함; 파일 MAP_SHARED는 ENODEV)/mprotect/munmap/brk/msync,
+poll, lseek, mmap(익명 + 파일 MAP_PRIVATE COW/MAP_SHARED
+캐시 공유, 수요 페이징, MAP_FIXED 교체 포함)/mprotect/
+munmap/brk/msync(동기 writeback),
 rt_sigaction(받아서 무시 — 시그널 전달 없음)/
 rt_sigprocmask(스레드별 마스크 저장·이전 값 반환),
 ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
@@ -559,11 +621,11 @@ clone(CLONE_THREAD = pthread 스레드, SIGCHLD 형태 = fork,
 CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 스택), 그 외 CLONE_VM 단독은 ENOSYS)/fork/vfork/execve(envp 전달·병합,
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.18.0"),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.19.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
-fcntl(최소), fsync/fdatasync(write-through라 no-op),
+fcntl(최소), fsync/fdatasync(공유 매핑 더티 페이지 writeback),
 getcwd/chdir/fchdir(프로세스별 cwd), mkdir/mkdirat/rmdir,
 unlink/unlinkat(AT_REMOVEDIR), rename/renameat/
 renameat2(RENAME_NOREPLACE), symlink/symlinkat/
@@ -579,18 +641,19 @@ sched_setscheduler/getscheduler/setparam/getparam/
 get_priority_max/min/rr_get_interval, sched_setattr/getattr,
 sched_setaffinity/getaffinity(실제 강제)/getcpu,
 getdents64, set_tid_address(clear+ wake), set_robust_list(수용만),
-prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
+prlimit64(스택 256KiB, fd 16개로 정직하게), getrandom(xorshift,
 암호용 아님), /dev/null·/dev/zero, 커널이 현재 네트워크 설정으로
-생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용).
+생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용),
+/proc/vmstat(캐시·폴트 카운터).
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.18, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.19, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
-mremap은 ENOMEM, ftruncate·파일 MAP_SHARED·membarrier(QUERY만
+mremap은 ENOMEM, ftruncate·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
 
-유저 포인터는 페이지 테이블을 direct map으로 걸어 전 구간이
-user 페이지인지 검증한 뒤 물리 프레임을 direct map으로 복사합니다.
+유저 포인터는 VMA로 검증하고 안 만진 페이지는 폴트로
+들여온 뒤 물리 프레임을 direct map으로 복사합니다.
 커널 포인터를 넘기면 폴트가 아니라 -EFAULT가 돌아옵니다.
 
 유저 주소 공간 (프로세스별 PML4, 커널 절반 direct map+이미지
@@ -601,10 +664,12 @@ user 페이지인지 검증한 뒤 물리 프레임을 direct map으로 복사�
 - 이미지 끝 ~ +4MiB `brk` 힙 (RW, NX, 페이지 단위 성장/축소, 0으로 채움;
   동적 프로그램은 인터프리터 영역 앞에서 멈춤)
 - `0x8000800000`~ PT_INTERP 인터프리터(ld-musl) 이미지 (동적 프로그램만)
-- `0x8010000000`~ `mmap` 영역 (익명 + 파일 MAP_PRIVATE, 스택 가드
-  전까지 bump 할당, MAP_FIXED는 기존 매핑 교체)
-- `0x801FF7000` 가드 페이지 (미매핑)
-- `0x801FF8000`~`0x8020000000` 스택 8페이지 (RW, NX, user)
+- `0x8010000000`~ `mmap` 영역 (익명 + 파일 MAP_PRIVATE COW/
+  MAP_SHARED, 스택 가드 전까지 bump 할당, MAP_FIXED는
+  기존 매핑 교체, 페이지는 수요 페이징)
+- `0x801FFBF000` 가드 페이지 (미매핑)
+- `0x801FFC0000`~`0x8020000000` 스택 예약 64페이지(256KiB,
+  RW, NX, user; 위쪽 4페이지만 미리 매핑, 나머지는 성장 폴트)
 
 ELF 로더 검증: ELF64/리틀엔디언/x86-64, ET_EXEC/ET_DYN(PIE는 로드
 바이어스 재배치), PT_INTERP는 최대 1개·128바이트 이하의 인쇄 가능
@@ -737,12 +802,12 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   내장되고 `SH.ELF`로 디스크에도 들어갑니다
 - `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
   argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
-- `userland/c/` — C 데모 11개: 정적 PIE 8개
-  (helloc/cfile/wc/netdemo/threads/paths/spawn/prio)와 동적 링크 3개
+- `userland/c/` — C 데모 12개: 정적 PIE 9개
+  (helloc/cfile/wc/netdemo/threads/paths/spawn/prio/pgcache)와 동적 링크 3개
   (dynhello/dynfoo/dynbar) + 공유 라이브러리 소스
   (foo.c/foo.h → libfoo.so, bar.c → /ALT에만 넣는
   libbar.so). 디스크에 HELLOC/CFILE/WC/NETDEMO/THREADS/
-  PATHS/SPAWN/PRIO/DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
+  PATHS/SPAWN/PRIO/PGCACHE/DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
   libc.so, libfoo.so), ALT/libbar.so로 들어갑니다.
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
@@ -750,7 +815,7 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
   SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO/THREADS/
-  PATHS/SPAWN/PRIO/DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
+  PATHS/SPAWN/PRIO/PGCACHE/DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
   ALT/libbar.so, README.TXT, long-name.txt, BIN/)를 만드는
   Python 스크립트
 
@@ -779,8 +844,8 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   기존 설계 그대로입니다(생산자는 BSP IRQ 하나, 소비자는 사실상
   한 태스크). GUI 상태 읽기의 일부(`mouse` 명령 등)는 셸 태스크
   전용이라는 전제로 락 없이 읽습니다
-- fork는 COW 없이 주소 공간 전체를 복사합니다(최대 32MiB 윈도우).
-  시그널·프로세스 그룹·작업 제어 없음.
+- fork는 COW 공유입니다. 시그널·프로세스 그룹·작업 제어
+  없음(치명 폴트 종료 코드 142, EOF 뒤 파일 페이지 135).
   ELF는 ET_EXEC/ET_DYN(정적 PIE + PT_INTERP 동적 링크),
   메인/인터프리터 이미지 span 각 8MiB 상한, 유저 힙은 brk
   최대 4MiB.
@@ -801,7 +866,7 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
   시그널 전달이 없어 pthread_kill/pthread_cancel과 robust
-  mutex는 동작하지 않고, 파일 MAP_SHARED가 없습니다.
+  mutex는 동작하지 않습니다.
   pthread_setschedparam은 sched_setattr 경로로 동작하지만
   우선순위 상속(PTHREAD_PRIO_INHERIT)은 없습니다. posix_spawn의
   vfork는 fork-copy라 자식 쓰기가 부모에 안 보이고 부모가
@@ -814,19 +879,20 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   /dev·/etc로는 chdir할 수 없으며(ENOENT), dirfd가 보유한
   경로는 그 디렉터리가 지워져도 갱신되지 않습니다. cwd
   대소문자는 입력한 표기 그대로 보고됩니다(FAT 조회는
-  대소문자 무시). 파일 mmap은 eager
-  copy라 페이지 캐시·수요 페이징·파일과의 일관성이 없고
-  (EOF 뒤는 SIGBUS 대신 0), 매핑당 4MiB 상한과 힌트 주소
-  무시, 실패한 MAP_FIXED는 교체된 옛 매핑을 복원하지
-  않습니다. futex는 private
+  대소문자 무시). 파일 mmap은 매핑당 4MiB 상한과 힌트
+  주소 무시, 실패한 MAP_FIXED는 교체된 옛 매핑을
+  복원하지 않습니다. 페이지 캐시는 256페이지 소프트
+  상한(LRU 근사, 매핑 중이면 초과 성장)이고 캐시 락을
+  디스크 IO 동안 잡으며, unlink/truncate는 더티 캐시
+  페이지를 버리고, readahead/swap은 없습니다. futex는 private
   전용이라 프로세스 간 공유 futex는 안 되고, 스레드 상한은
   태스크 테이블 32개를 셸·idle·netd와 나눠 쓰는 만큼입니다.
   비리더 스레드가 execve하면 tgid가 바뀌지 않습니다(Linux와
   다름). Muse ABI/Rust 유저랜드에는 스레드 API가 없습니다
   (C/musl 데모만).
-  PROT_NONE 매핑은 x86에 읽기 비트가 없어 실제로는 읽힙니다.
   mmap은 bump 할당이라 munmap한 공간을 재사용하지 않고,
-  유저 스택은 32KiB 고정입니다. getrandom은 암호용이 아닙니다
+  유저 스택은 256KiB 예약까지만 자랍니다(rsp 근접 규칙).
+  getrandom은 암호용이 아닙니다
 - 네트워크는 단일 레거시 virtio-net 인터페이스와 IPv4만 지원합니다.
   IPv6, IP 단편화/재조립, TLS, TCP 혼잡 제어·윈도우 스케일링·
   SACK·타임스탬프가 없고, 순서가 어긋난 TCP 데이터는 버려
@@ -838,4 +904,4 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 ## 다음 단계 로드맵
 
 시그널 + 작업 제어 →
-페이지 캐시 / 수요 페이징
+USB HID (실하드웨어 입력)
