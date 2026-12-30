@@ -5,7 +5,7 @@
 # it once into userland/c/.musl/ (gitignored cache), then compiles
 # the C demos in userland/c/ two ways:
 #
-#   * static PIEs (helloc/cfile/wc/netdemo/threads/paths/spawn): linked by hand
+#   * static PIEs (helloc/cfile/wc/netdemo/threads/paths/spawn/prio): linked by hand
 #     with rcrt1.o, self-relocating, no PT_INTERP. (musl-gcc
 #     -static-pie always adds -dynamic-linker, hence the manual
 #     link.)
@@ -88,7 +88,7 @@ CFLAGS="-nostdinc -isystem $PREFIX/include -Os -Wall -Wextra"
 LDFLAGS="-Wl,-z,max-page-size=4096 -Wl,-z,separate-code"
 
 # Static PIE demos (rcrt1 self-relocation, no interpreter).
-for prog in helloc cfile wc netdemo threads paths spawn; do
+for prog in helloc cfile wc netdemo threads paths spawn prio; do
     echo "build-musl: compiling userland/c/${prog}.c -> userland/c/${prog}.elf (static PIE)"
     "$CC" $CFLAGS -fPIE -c "$C_DIR/${prog}.c" -o "$CACHE/${prog}.o"
     "$CC" -nostdlib -static-pie $LDFLAGS \

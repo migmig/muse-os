@@ -1,4 +1,4 @@
-//! MuseOS 0.17.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.18.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -14,8 +14,10 @@
 //!   5. Graphical shell rendered into the GOP framebuffer, input from
 //!      PS/2 interrupts only (no firmware console anywhere).
 //!
-//! No external crates. The kernel installs its own identity-mapped page
-//! tables with W^X (see the paging section of kernel.rs).
+//! No external crates. The kernel installs its own page tables
+//! with W^X and, since 0.18.0, relocates itself to a higher-half
+//! image alias with a direct map of physical memory (see the
+//! paging section of kernel.rs).
 
 #![no_std]
 #![no_main]
@@ -475,6 +477,18 @@ fn gfx() -> Option<Screen> {
     unsafe { *ptr::addr_of!(GFX) }
 }
 
+/// Move the stored framebuffer pointer into the direct map.
+/// Called once from kernel_init_high after the higher-half
+/// transition: the loader phase captured the GOP base as a
+/// physical address, and identity mappings no longer exist.
+pub fn relocate_framebuffer() {
+    unsafe {
+        if let Some(scr) = &mut *ptr::addr_of_mut!(GFX) {
+            scr.fb = kernel::phys_to_virt(scr.fb as u64) as *mut u32;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Desktop scene drawing
 // ---------------------------------------------------------------------------
@@ -613,17 +627,20 @@ fn gui_init(s: &Screen) {
     g.cur_y = (s.height * 2 / 3) as i32;
     g.ready = true;
     // Allocate background + back buffers from the frame allocator
-    // (identity mapped). If this fails we fall back to drawing the
-    // background directly every compose (slower, still correct).
+    // (reached through the direct map). If this fails we fall back
+    // to drawing the background directly every compose (slower,
+    // still correct).
     let bytes = s.width as usize * s.height as usize * 4;
     let frames = (bytes + 4095) / 4096;
     if let Some(bg) = kernel::alloc_frames(frames) {
         if let Some(back) = kernel::alloc_frames(frames) {
+            let bg = kernel::phys_to_virt(bg) as *mut u32;
+            let back = kernel::phys_to_virt(back) as *mut u32;
             unsafe {
-                *ptr::addr_of_mut!(BG_BUF) = Some(bg as *mut u32);
-                *ptr::addr_of_mut!(BACK_BUF) = Some(back as *mut u32);
+                *ptr::addr_of_mut!(BG_BUF) = Some(bg);
+                *ptr::addr_of_mut!(BACK_BUF) = Some(back);
             }
-            render_background(s, bg as *mut u32);
+            render_background(s, bg);
             klog!(
                 "[kernel] window manager: {}x{} back buffers ({} MiB), mouse cursor live",
                 s.width,
@@ -720,7 +737,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.17.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.18.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -737,7 +754,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.17.0", COL_CYAN),
+        ("MuseOS 0.18.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1502,6 +1519,19 @@ fn print_u32(v: u32) {
     print_u64(v as u64);
 }
 
+/// Lowercase hex without leading zeros (for kernel addresses).
+fn print_hex64(v: u64) {
+    let mut started = false;
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xF) as u8;
+        if d != 0 || started || i == 0 {
+            started = true;
+            let ch = [if d < 10 { b'0' + d } else { b'a' + d - 10 }];
+            print(unsafe { core::str::from_utf8_unchecked(&ch) });
+        }
+    }
+}
+
 fn print_pad2(v: u32) {
     if v < 10 {
         print("0");
@@ -1622,7 +1652,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.17.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.18.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -1635,6 +1665,7 @@ fn banner() {
     });
     print(". Try 'cpu', 'smpdemo', then 'ps'.\n");
     print("Preemptive kernel threads: try 'spawn' then 'ps'.\n");
+    print("Higher-half kernel + priority scheduling: try 'info', 'priodemo'.\n");
     print("Ring-3 user mode + syscalls: try 'user', 'userbad', 'userbusy'.\n");
     print("ELF loader + user heap: try 'elf' (hello.elf), 'elfbad'.\n");
     print("File syscalls + FAT write: try 'exec FILEDEMO.ELF', then 'ls'.\n");
@@ -1710,7 +1741,9 @@ fn print_help() {
     print("  echo <text>     print text back\n");
     print("  clear           clear the screen\n");
     print("  reboot          reboot (PS/2 controller reset)\n");
-    print("  ps              list kernel tasks (state/ticks/switches/cpu)\n");
+    print("  ps              list kernel tasks (state/cpu/nice/policy/ticks)\n");
+    print("  priodemo        3 busy tasks on CPU0 at nice -5/0/+5, compare progress\n");
+    print("  nice <n> <id>   set task <id> nice value (-20..19, see ps)\n");
     print("  cpu             per-CPU state (apic id, current task, ticks, IPIs)\n");
     print("  smpdemo         4 busy kernel tasks (parallel proof; watch cpu/ps)\n");
     print("  smpuser         4 busy ring-3 tasks (parallel user proof)\n");
@@ -1795,6 +1828,20 @@ fn print_info() {
     let prot = kernel::protection();
     if prot.own_tables {
         print("Memory  : own page tables, W^X image, null page unmapped\n");
+        let (high, image_base, direct_end, relocs) = kernel::address_layout();
+        if high {
+            print("Layout  : higher-half image at 0x");
+            print_hex64(image_base);
+            print(", direct map 0x");
+            print_hex64(kernel::PHYS_OFFSET);
+            print(" (+");
+            print_u64(direct_end / (1024 * 1024 * 1024));
+            print(" GiB phys), identity dropped, ");
+            print_u64(relocs as u64);
+            print(" relocations\n");
+        } else {
+            print("Layout  : identity-mapped image (higher-half transition unavailable)\n");
+        }
         print("Protect :");
         for (on, name) in [
             (prot.nx, " NX"),
@@ -1956,6 +2003,19 @@ fn demo_busy(_arg: u64) {
     }
 }
 
+/// Like demo_busy but bumps progress 10x as often, so a 3-second
+/// priodemo run produces counts fine enough to compare ratios.
+fn demo_busy_fine(_arg: u64) {
+    let mut n: u64 = 0;
+    loop {
+        n = n.wrapping_add(1);
+        if n % 200_000 == 0 {
+            kernel::task_progress_inc();
+        }
+        core::hint::spin_loop();
+    }
+}
+
 fn demo_sleeper(_arg: u64) {
     loop {
         kernel::sleep_ms(1000);
@@ -1972,11 +2032,26 @@ fn print_ps() {
     // Build the whole table first, then print once: other tasks (the
     // sleeper) cannot interleave lines into the middle of the table.
     let mut out = alloc::string::String::new();
-    let _ = writeln!(out, " ID TGID PPID NAME       RING STATE     CPU TICKS  SWITCH  PROGRESS  STACK");
+    let _ = writeln!(out, " ID TGID PPID NAME      RING STATE    CPU NI  POL   TICKS SWITCH PROGRESS STACK");
     for row in rows.iter().flatten() {
+        let mut pol_buf = alloc::string::String::new();
+        let pol = match row.policy {
+            kernel::SCHED_FIFO => {
+                use core::fmt::Write as _;
+                let _ = write!(pol_buf, "FIFO{}", row.rt_prio);
+                pol_buf.as_str()
+            }
+            kernel::SCHED_RR => {
+                use core::fmt::Write as _;
+                let _ = write!(pol_buf, "RR{}", row.rt_prio);
+                pol_buf.as_str()
+            }
+            _ => "OTHER",
+        };
+        let _ = row.affinity; // shown via priodemo/nice, kept in snapshot
         let _ = writeln!(
             out,
-            "  {} {:<4} {:<4} {:<10} {:<4} {:<10} {:<3} {:<6} {:<7} {:<9} {}",
+            "  {} {:<4} {:<4} {:<9} {:<4} {:<8} {:<3} {:<3} {:<5} {:<5} {:<6} {:<8} {}",
             row.id,
             row.tgid,
             row.parent,
@@ -1984,6 +2059,8 @@ fn print_ps() {
             if row.user { 3 } else { 0 },
             row.state.name(),
             row.cpu,
+            row.nice,
+            pol,
             row.ticks_run,
             row.switches,
             row.progress,
@@ -2409,7 +2486,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.17.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.18.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "heap" => print_heap(),
@@ -2576,6 +2653,66 @@ fn run_command(line: &str) {
                     print("run 'ps' a few times: both PROGRESS counters advance.\n");
                 }
                 _ => print("spawn failed (task table full?)\n"),
+            }
+        }
+        "priodemo" => {
+            // Three busy tasks pinned to CPU0 at nice -5/0/+5:
+            // progress should split roughly 9:3:1 (CFS weights
+            // 3121:1024:335). Foreground wait so the verdict
+            // prints here; tasks are killed afterwards.
+            let names = ["prio-hi", "prio-mid", "prio-lo"];
+            let nices = [-5i32, 0, 5];
+            let mut ids = [0usize; 3];
+            let mut all = true;
+            for (i, name) in names.iter().enumerate() {
+                match kernel::spawn(name, demo_busy_fine, (i + 1) as u64) {
+                    Some(id) => {
+                        ids[i] = id;
+                        kernel::set_task_nice(id, nices[i]);
+                        kernel::set_task_affinity(id, 1); // CPU0 only
+                    }
+                    None => all = false,
+                }
+            }
+            if all {
+                print("priodemo: 3 busy tasks pinned to CPU0, nice -5/0/+5, 3s...\n");
+                kernel::sleep_ms(3000);
+                let mut rows: [Option<kernel::TaskInfo>; kernel::MAX_TASKS] =
+                    [None; kernel::MAX_TASKS];
+                kernel::task_snapshot(&mut rows);
+                for (i, id) in ids.iter().enumerate() {
+                    let prog = rows[*id].map(|r| r.progress).unwrap_or(0);
+                    print("  ");
+                    print(names[i]);
+                    print(" nice ");
+                    if nices[i] < 0 {
+                        print("-");
+                        print_u64((-nices[i]) as u64);
+                    } else {
+                        print_u64(nices[i] as u64);
+                    }
+                    print(" progress ");
+                    print_u64(prog);
+                    print("\n");
+                    kernel::kill(*id);
+                }
+                print("expected roughly 9:3:1 (weights 3121:1024:335)\n");
+            } else {
+                print("priodemo spawn failed (task table full?)\n");
+            }
+        }
+        "nice" => {
+            // nice <n> <id>
+            let mut parts = arg.split_whitespace();
+            let n = parts.next().and_then(|p| p.parse::<i32>().ok());
+            let id = parts.next().and_then(|p| p.parse::<usize>().ok());
+            match (n, id) {
+                (Some(n), Some(id)) if kernel::set_task_nice(id, n) => {
+                    print("task ");
+                    print_u64(id as u64);
+                    print(" nice set (clamped -20..19); see ps\n");
+                }
+                _ => print("usage: nice <n> <id>  (n = -20..19)\n"),
             }
         }
         "kill" => {
@@ -2878,7 +3015,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.17.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.18.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
@@ -2920,8 +3057,14 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
 
     // ---- Kernel phase: no firmware boot services beyond this point ----
     klog!("[kernel] ExitBootServices ok - firmware boot services gone");
-    kernel::init(info);
+    // Never returns: the kernel relocates to the higher half and
+    // enters shell_main() below on its own stack.
+    kernel::init(info)
+}
 
+/// Kernel shell loop, entered from kernel_init_high after bring-up
+/// (at the high image alias in the normal path). Never returns.
+pub fn shell_main() -> ! {
     if let Some(scr) = gfx() {
         with_console_lock(|| draw_scene(&scr));
     }

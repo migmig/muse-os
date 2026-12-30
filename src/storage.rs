@@ -2,16 +2,18 @@
 //! (polling, no interrupts, read + write + flush), and a FAT12/16/32
 //! parser with write support (create/truncate/grow/delete/mkdir).
 //!
-//! The kernel is identity-mapped in the low 4 GiB, so physical
-//! addresses from the frame allocator can be handed to the device
-//! for DMA directly and BAR MMIO/IO is reachable as-is.
+//! DMA buffers are frames from the frame allocator: descriptors
+//! and QUEUE_PFN carry their physical addresses, while the CPU
+//! reaches them through the direct map (phys_to_virt, 0.18.0).
+//! The device itself is legacy I/O-BAR, so no MMIO mapping is
+//! needed.
 //!
 //! Everything on disk is treated as hostile: BPB fields, cluster
 //! chains and directory entries are validated before use, chain
 //! walks are bounded, and a corrupt filesystem produces an error,
 //! never a panic or a hang.
 
-use crate::kernel::{alloc_frames, inb, inw, outb, outw, SpinLock};
+use crate::kernel::{alloc_frames, inb, inw, outb, outw, phys_to_virt, SpinLock};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
@@ -79,7 +81,7 @@ struct VirtioBlk {
     capacity_sectors: u64,
     flush_supported: bool,
     queue_size: u16,
-    desc: u64,  // descriptor table (phys = virt, identity mapped)
+    desc: u64,  // descriptor table (physical; CPU via direct map)
     avail: u64, // available ring
     used: u64,  // used ring
     avail_idx: u16,
@@ -129,7 +131,7 @@ impl VirtioBlk {
             let bytes = chunk * 512;
             unsafe {
                 ptr::copy_nonoverlapping(
-                    self.data_frames as *const u8,
+                    phys_to_virt(self.data_frames) as *const u8,
                     buf.as_mut_ptr().add(done * 512),
                     bytes,
                 );
@@ -155,7 +157,7 @@ impl VirtioBlk {
             unsafe {
                 ptr::copy_nonoverlapping(
                     buf.as_ptr().add(done * 512),
-                    self.data_frames as *mut u8,
+                    phys_to_virt(self.data_frames) as *mut u8,
                     bytes,
                 );
             }
@@ -188,14 +190,14 @@ impl VirtioBlk {
         // Request header: type, reserved, sector. Status byte
         // starts at 0xFF so a device that never writes it is caught.
         unsafe {
-            let hdr = self.req_frame as *mut u8;
+            let hdr = phys_to_virt(self.req_frame) as *mut u8;
             ptr::write_bytes(hdr, 0, 512);
             ptr::write_unaligned(hdr as *mut u32, req_type);
             ptr::write_unaligned(hdr.add(8) as *mut u64, lba);
             *hdr.add(512) = 0xFF;
             // Descriptors: 0=header (device reads), 1=data, 2=status
             // (device writes).
-            let desc = self.desc as *mut u8;
+            let desc = phys_to_virt(self.desc) as *mut u8;
             let put_desc = |i: usize, addr: u64, len: u32, flags: u16, next: u16| {
                 let d = desc.add(i * 16);
                 ptr::write_unaligned(d as *mut u64, addr);
@@ -216,7 +218,7 @@ impl VirtioBlk {
                 put_desc(2, self.req_frame + 512, 1, VRING_DESC_F_WRITE, 0);
             }
             // Available ring: flags=1 (no interrupts), idx, ring[].
-            let avail = self.avail as *mut u8;
+            let avail = phys_to_virt(self.avail) as *mut u8;
             ptr::write_unaligned(avail as *mut u16, 1);
             let slot = (self.avail_idx % self.queue_size) as usize;
             ptr::write_unaligned(avail.add(4 + slot * 2) as *mut u16, 0);
@@ -230,7 +232,7 @@ impl VirtioBlk {
         // Poll the used ring (bounded: a wedged device errors out).
         let mut spins = 0u64;
         loop {
-            let used_idx = unsafe { ptr::read_volatile((self.used + 2) as *const u16) };
+            let used_idx = unsafe { ptr::read_volatile(phys_to_virt(self.used + 2) as *const u16) };
             if used_idx != self.used_idx {
                 self.used_idx = used_idx;
                 break;
@@ -243,7 +245,7 @@ impl VirtioBlk {
         }
         fence(Ordering::SeqCst);
         let _ = self.reg8(0x13); // read ISR to clear any interrupt
-        let status = unsafe { ptr::read_volatile((self.req_frame + 512) as *const u8) };
+        let status = unsafe { ptr::read_volatile(phys_to_virt(self.req_frame + 512) as *const u8) };
         if status != 0 {
             return Err("virtio-blk I/O error");
         }
@@ -321,8 +323,8 @@ fn virtio_blk_init(bus: u8, dev: u8, func: u8) -> Result<VirtioBlk, &'static str
     let data_frames =
         alloc_frames(MAX_SECTORS_PER_REQ * 512 / 4096).ok_or("out of frames for DMA buffer")?;
     unsafe {
-        ptr::write_bytes(vring as *mut u8, 0, vring_pages * 4096);
-        ptr::write_bytes(req_frame as *mut u8, 0, 4096);
+        ptr::write_bytes(phys_to_virt(vring) as *mut u8, 0, vring_pages * 4096);
+        ptr::write_bytes(phys_to_virt(req_frame) as *mut u8, 0, 4096);
     }
     blk.queue_size = qsize;
     blk.desc = vring;

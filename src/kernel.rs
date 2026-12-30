@@ -13,7 +13,12 @@
 //!   * a physical frame allocator (bitmap over the UEFI memory map)
 //!   * a free-list heap allocator backing `alloc` (Vec/String/Box),
 //!     with sealed block headers (corruption / double free => panic)
-//!   * our own page tables: W^X kernel image, NX data, null page unmapped
+//!   * our own page tables: higher-half kernel image (0.18.0) with
+//!     a direct map of physical memory, W^X, NX data, null page
+//!     unmapped, identity mappings removed after the transition
+//!   * priority scheduling (0.18.0): nice-weighted virtual runtime
+//!     for SCHED_OTHER, strict SCHED_FIFO/RR real-time classes,
+//!     CPU affinity masks
 //!
 //! No external crates. Interrupt entry stubs are written in global_asm
 //! because stable Rust has no x86-interrupt ABI; the stubs save all GPRs
@@ -29,6 +34,89 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
+
+// ---------------------------------------------------------------------------
+// Address layout (0.18.0: higher-half kernel + direct map)
+//
+//   0x0000_0080_0000_0000  user window (32 MiB, PML4[1], ring 3)
+//   0xffff_8000_0000_0000  direct map: phys + PHYS_OFFSET for all
+//                          RAM/MMIO/framebuffer (PML4[256..]), RW+NX
+//                          supervisor, 2 MiB pages; the kernel image
+//                          range is mirrored read-only there so the
+//                          direct map is not a writable alias of .text
+//   0xffff_ffff_8000_0000  kernel image (PML4[511]), per-section
+//                          W^X permissions like the PE headers ask
+//
+// The UEFI loader phase and the first kernel steps still run at the
+// firmware load address (identity). prepare_transition() builds
+// page tables that map identity + direct map + image alias at
+// once, loads CR3, applies the PE base relocations a second time
+// (shifting every absolute pointer in the image by the alias
+// delta), then jumps to the high alias on a fresh kernel stack
+// and never returns. kernel_init_high() then drops the identity
+// half (PML4[0] = 0); the only identity mappings ever recreated
+// are the AP trampoline pages during SMP bring-up.
+//
+// Everything that owns a physical address (frame allocator, page
+// table entries, virtio descriptors, LAPIC/IOAPIC/ACPI/framebuffer
+// bases) keeps it physical and converts through phys_to_virt()
+// before dereferencing. Before the transition (and in the
+// firmware-tables fallback, where the transition never happens)
+// the offset is inactive and phys_to_virt is the identity, which
+// keeps the loader-phase and fallback paths working unchanged.
+// ---------------------------------------------------------------------------
+
+/// Direct-map offset: kernel VA = phys + PHYS_OFFSET.
+pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;
+/// Virtual base the kernel image is aliased to (image phys base
+/// maps here; sections keep their offsets).
+pub const KERNEL_IMAGE_BASE: u64 = 0xffff_ffff_8000_0000;
+
+static PHYS_OFFSET_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// End (exclusive, physical) of the direct map; 0 before paging.
+static DIRECT_MAP_END: AtomicU64 = AtomicU64::new(0);
+/// PE relocations applied during the higher-half transition.
+static TRANSITION_RELOCS: AtomicUsize = AtomicUsize::new(0);
+
+/// True once the kernel executes from the high image alias with
+/// the direct map active (false in the firmware-tables fallback).
+pub fn higher_half() -> bool {
+    PHYS_OFFSET_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Convert a physical address to the kernel VA that dereferences
+/// it (direct map once active, identity before that).
+#[inline]
+pub fn phys_to_virt(phys: u64) -> u64 {
+    if higher_half() {
+        phys.wrapping_add(PHYS_OFFSET)
+    } else {
+        phys
+    }
+}
+
+/// Inverse of phys_to_virt for direct-map VAs (heap, task stacks,
+/// page-table pages). Image-alias and user VAs pass through
+/// unchanged; callers only feed it direct-map addresses.
+#[inline]
+pub fn virt_to_phys(virt: u64) -> u64 {
+    if higher_half() && virt >= PHYS_OFFSET && virt < KERNEL_IMAGE_BASE {
+        virt - PHYS_OFFSET
+    } else {
+        virt
+    }
+}
+
+/// (higher_half, image base VA, direct-map physical end,
+/// relocations applied) for the `info` command.
+pub fn address_layout() -> (bool, u64, u64, usize) {
+    (
+        higher_half(),
+        ptr::addr_of!(__ImageBase) as u64,
+        DIRECT_MAP_END.load(Ordering::Relaxed),
+        TRANSITION_RELOCS.load(Ordering::Relaxed),
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Port I/O
@@ -180,7 +268,9 @@ pub struct PerCpu {
     pub prev_state: UnsafeCell<u8>, // TaskState discriminant
     /// TLB shootdown mailbox: address to invlpg (u64::MAX = reload CR3).
     pub tlb_addr: AtomicU64,
-    _pad: [u8; 152], // fields end at offset 104 (with alignment)
+    /// TSC at the last vruntime charge on this CPU (owner only).
+    pub last_tsc: UnsafeCell<u64>,
+    _pad: [u8; 144], // fields end at offset 112 (with alignment)
 }
 
 // SAFETY: fields are atomics, except the UnsafeCells which are only
@@ -206,7 +296,8 @@ impl PerCpu {
             prev_task: UnsafeCell::new(usize::MAX),
             prev_state: UnsafeCell::new(0),
             tlb_addr: AtomicU64::new(0),
-            _pad: [0; 152],
+            last_tsc: UnsafeCell::new(0),
+            _pad: [0; 144],
         }
     }
 }
@@ -230,7 +321,8 @@ static APIC_MODE: AtomicBool = AtomicBool::new(false);
 /// True once keyboard/mouse are routed through the IOAPIC (EOI via
 /// LAPIC instead of PIC for vectors 33/44).
 static IOAPIC_MODE: AtomicBool = AtomicBool::new(false);
-/// Local APIC MMIO base (identity mapped), 0 when absent.
+/// Local APIC MMIO base (physical; dereferenced via the direct
+/// map), 0 when absent.
 static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
 /// CPUs listed in the MADT (capped at MAX_CPUS for bring-up).
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
@@ -245,6 +337,22 @@ pub fn apic_mode() -> bool {
 
 pub fn cpu_count() -> usize {
     CPU_COUNT.load(Ordering::Relaxed)
+}
+
+/// Bitmask of CPUs currently online (affinity masks are clipped
+/// to this; a task's stored mask may be u64::MAX = anywhere).
+pub fn online_mask() -> u64 {
+    let mut m = 0u64;
+    for (i, c) in MUSE_PERCPU.iter().enumerate() {
+        if i < 64 && c.online.load(Ordering::Relaxed) {
+            m |= 1u64 << i;
+        }
+    }
+    if m == 0 {
+        1
+    } else {
+        m
+    }
 }
 
 pub fn online_cpus() -> usize {
@@ -266,7 +374,7 @@ pub fn cpu_id() -> usize {
     if base == 0 {
         return 0;
     }
-    let id = unsafe { ptr::read_volatile((base + 0x20) as *const u32) } >> 24;
+    let id = unsafe { ptr::read_volatile(phys_to_virt(base + 0x20) as *const u32) } >> 24;
     let cpu = APIC_ID_TO_CPU[(id & 0xFF) as usize].load(Ordering::Relaxed);
     if cpu == u32::MAX {
         0
@@ -511,8 +619,10 @@ pub fn total_frames() -> usize {
     TOTAL_FRAMES.load(Ordering::SeqCst)
 }
 
-/// Allocate `n` contiguous frames; returns physical (= virtual, identity
-/// mapped) base address. First-fit scan.
+/// Allocate `n` contiguous frames; returns the *physical* base
+/// address (convert with phys_to_virt before dereferencing; DMA
+/// descriptors and page-table entries take the physical form).
+/// First-fit scan.
 pub fn alloc_frames(n: usize) -> Option<u64> {
     if n == 0 {
         return None;
@@ -601,7 +711,7 @@ impl FrameBuf {
         let frames = (len + FRAME_SIZE as usize - 1) / FRAME_SIZE as usize;
         let base = alloc_frames(frames)?;
         unsafe {
-            ptr::write_bytes(base as *mut u8, 0, frames * FRAME_SIZE as usize);
+            ptr::write_bytes(phys_to_virt(base) as *mut u8, 0, frames * FRAME_SIZE as usize);
         }
         Some(FrameBuf { base, frames, len })
     }
@@ -614,14 +724,14 @@ impl FrameBuf {
         if self.len == 0 {
             return &[];
         }
-        unsafe { core::slice::from_raw_parts(self.base as *const u8, self.len) }
+        unsafe { core::slice::from_raw_parts(phys_to_virt(self.base) as *const u8, self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         if self.len == 0 {
             return &mut [];
         }
-        unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, self.len) }
+        unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.base) as *mut u8, self.len) }
     }
 
     /// Shrink the logical length (file shrank between stat/read).
@@ -741,7 +851,10 @@ unsafe fn header_check(base: usize, heap_size: usize, off: usize) -> (usize, boo
 
 fn init_heap() -> bool {
     match alloc_frames(HEAP_FRAMES) {
-        Some(base) => unsafe {
+        Some(phys) => unsafe {
+            // The heap lives in the direct map; every allocation
+            // the kernel hands out is a high VA.
+            let base = phys_to_virt(phys);
             let size = HEAP_FRAMES * FRAME_SIZE as usize;
             header_write(base as usize, size, true);
             *ptr::addr_of_mut!(HEAP_BASE) = base as usize;
@@ -1414,15 +1527,16 @@ fn madt() -> Option<&'static MadtInfo> {
     unsafe { (*ptr::addr_of!(MADT)).as_ref() }
 }
 
-/// Bounded byte read from an ACPI table (identity mapped). Tables
-/// live in firmware ACPI memory below 4 GiB on every platform we
-/// target; anything outside the mapped range is rejected.
+/// Bounded byte read from an ACPI table (physical address, read
+/// through the direct map). Tables live in firmware ACPI memory
+/// below 4 GiB on every platform we target; anything outside the
+/// mapped range is rejected.
 fn acpi_read(addr: u64, len: usize) -> Option<&'static [u8]> {
     let end = addr.checked_add(len as u64)?;
     if addr == 0 || end > 4 * GIB {
         return None;
     }
-    Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+    Some(unsafe { core::slice::from_raw_parts(phys_to_virt(addr) as *const u8, len) })
 }
 
 fn acpi_checksum_ok(bytes: &[u8]) -> bool {
@@ -1608,7 +1722,7 @@ fn acpi_parse_madt(rsdp_addr: u64) -> bool {
     }
     // Assign CPU indices: BSP (the CPU running this code, identified
     // by its LAPIC id once MMIO is readable) becomes index 0, the
-    // rest follow MADT order. The LAPIC base is identity mapped.
+    // rest follow MADT order. The LAPIC base stays physical.
     LAPIC_BASE.store(info.lapic_base, Ordering::Relaxed);
     let bsp_id = lapic_id_raw();
     let mut order: [usize; MAX_CPUS] = [usize::MAX; MAX_CPUS];
@@ -1652,12 +1766,12 @@ fn acpi_parse_madt(rsdp_addr: u64) -> bool {
 
 fn lapic_read(off: u64) -> u32 {
     let base = LAPIC_BASE.load(Ordering::Relaxed);
-    unsafe { ptr::read_volatile((base + off) as *const u32) }
+    unsafe { ptr::read_volatile(phys_to_virt(base + off) as *const u32) }
 }
 
 fn lapic_write(off: u64, val: u32) {
     let base = LAPIC_BASE.load(Ordering::Relaxed);
-    unsafe { ptr::write_volatile((base + off) as *mut u32, val) }
+    unsafe { ptr::write_volatile(phys_to_virt(base + off) as *mut u32, val) }
 }
 
 fn lapic_id_raw() -> u32 {
@@ -1710,6 +1824,7 @@ fn lapic_timer_calibrate() {
     lapic_write(0x320, 1 << 16); // LVT timer masked, one-shot
     lapic_write(0x380, 0xFFFF_FFFF); // initial count
     let start = ticks();
+    let tsc_start = rdtsc();
     sti();
     let mut spins = 0u64;
     while ticks() < start + 10 {
@@ -1720,6 +1835,10 @@ fn lapic_timer_calibrate() {
         core::hint::spin_loop();
     }
     cli();
+    let tsc_elapsed = rdtsc().wrapping_sub(tsc_start);
+    if ticks() >= start + 10 && tsc_elapsed > 0 {
+        TSC_PER_TICK.store((tsc_elapsed / 10).max(1), Ordering::Relaxed);
+    }
     if ticks() < start + 10 {
         crate::klog!("[apic] WARNING: PIT ticks stalled during calibration");
     }
@@ -1850,15 +1969,15 @@ pub fn halt_other_cpus() {
 
 fn ioapic_read(addr: u64, reg: u32) -> u32 {
     unsafe {
-        ptr::write_volatile(addr as *mut u32, reg);
-        ptr::read_volatile((addr + 0x10) as *const u32)
+        ptr::write_volatile(phys_to_virt(addr) as *mut u32, reg);
+        ptr::read_volatile(phys_to_virt(addr + 0x10) as *const u32)
     }
 }
 
 fn ioapic_write(addr: u64, reg: u32, val: u32) {
     unsafe {
-        ptr::write_volatile(addr as *mut u32, reg);
-        ptr::write_volatile((addr + 0x10) as *mut u32, val);
+        ptr::write_volatile(phys_to_virt(addr) as *mut u32, reg);
+        ptr::write_volatile(phys_to_virt(addr + 0x10) as *mut u32, val);
     }
 }
 
@@ -1942,8 +2061,10 @@ fn ioapic_init(info: &MadtInfo) -> bool {
 // --- AP trampoline + bring-up ----------------------------------------------
 //
 // SIPI starts an AP in real mode at a 4 KiB page below 1 MiB. We use
-// 0x8000 for code (made RX for the duration of bring-up, unmapped
-// afterwards) and 0x9000 for the data block the BSP fills per AP:
+// 0x8000 for code and 0x9000 for the data block the BSP fills per
+// AP. These two identity pages are mapped only for bring-up and
+// unmapped afterwards (the higher-half kernel has no other
+// identity mappings); the BSP writes them through the direct map:
 //   +0x00 cr3        +0x08 stack_top   +0x10 entry (ap_entry)
 //   +0x18 cpu index  +0x20 cr4 (u32)   +0x24 cr0 (u32)
 //   +0x28 efer lo    +0x2C efer hi
@@ -2104,14 +2225,23 @@ fn start_aps() {
         return;
     }
     unsafe {
-        ptr::copy_nonoverlapping(start as *const u8, TRAMPOLINE_ADDR as *mut u8, len);
+        // Written through the direct map; executed by the AP at
+        // its identity address (mapped explicitly below, since
+        // the identity half is otherwise gone).
+        ptr::copy_nonoverlapping(
+            start as *const u8,
+            phys_to_virt(TRAMPOLINE_ADDR) as *mut u8,
+            len,
+        );
         // Patch the placeholder absolute addresses (see above).
+        // Patch sites are addressed by identity offset but written
+        // through the direct map.
         let off = |sym: *const u8| (sym as u64) - start;
-        let base = TRAMPOLINE_ADDR;
-        let gdt_ptr = (base + off(ptr::addr_of!(muse_ap_gdt_ptr))) as u32;
-        let pmode = (base + off(ptr::addr_of!(muse_ap_pmode))) as u16;
-        let lmode = (base + off(ptr::addr_of!(muse_ap_lmode))) as u32;
-        let gdt = (base + off(ptr::addr_of!(muse_ap_gdt))) as u32;
+        let base = phys_to_virt(TRAMPOLINE_ADDR);
+        let gdt_ptr = (TRAMPOLINE_ADDR + off(ptr::addr_of!(muse_ap_gdt_ptr))) as u32;
+        let pmode = (TRAMPOLINE_ADDR + off(ptr::addr_of!(muse_ap_pmode))) as u16;
+        let lmode = (TRAMPOLINE_ADDR + off(ptr::addr_of!(muse_ap_lmode))) as u32;
+        let gdt = (TRAMPOLINE_ADDR + off(ptr::addr_of!(muse_ap_gdt))) as u32;
         // mov bx, imm16 / far16 target word
         *((base + off(ptr::addr_of!(muse_ap_patch_lgdt16)) + 1) as *mut u16) =
             gdt_ptr as u16;
@@ -2121,12 +2251,21 @@ fn start_aps() {
         *((base + off(ptr::addr_of!(muse_ap_patch_far32)) + 1) as *mut u32) = lmode;
         *((base + off(ptr::addr_of!(muse_ap_gdt_ptr)) + 2) as *mut u32) = gdt;
         // Zero the data page.
-        ptr::write_bytes(TRAMPOLINE_DATA as *mut u8, 0, 4096);
+        ptr::write_bytes(phys_to_virt(TRAMPOLINE_DATA) as *mut u8, 0, 4096);
     }
-    let pml4 = kernel_cr3() as *mut u64;
+    let pml4 = phys_to_virt(kernel_cr3()) as *mut u64;
     unsafe {
-        let _ = set_4k(pml4, TRAMPOLINE_ADDR, Some(PTE_P)); // RX (no W, no NX)
+        // The only identity mappings in the higher-half kernel:
+        // trampoline code RX, its data page RW+NX, both dropped
+        // again once every AP is online.
+        let _ = set_4k(pml4, TRAMPOLINE_ADDR, Some((TRAMPOLINE_ADDR, PTE_P)));
+        let _ = set_4k(
+            pml4,
+            TRAMPOLINE_DATA,
+            Some((TRAMPOLINE_DATA, PTE_P | PTE_W | PTE_NX)),
+        );
         core::arch::asm!("invlpg [{}]", in(reg) TRAMPOLINE_ADDR, options(nostack));
+        core::arch::asm!("invlpg [{}]", in(reg) TRAMPOLINE_DATA, options(nostack));
     }
     // BSP control-register state the APs must match (PAE/SMEP/SMAP,
     // WP, NXE/SCE in EFER).
@@ -2145,15 +2284,19 @@ fn start_aps() {
         }
         let stack_top = task_kstack_top(idle);
         unsafe {
-            let d = TRAMPOLINE_DATA as *mut u64;
+            // Data block written via the direct map; the AP reads
+            // it at its identity address in the trampoline. The
+            // stack top and entry are high VAs (direct-map stack,
+            // image-alias code), valid once the AP loads CR3.
+            let d = phys_to_virt(TRAMPOLINE_DATA) as *mut u64;
             *d.add(0) = kernel_cr3();
             *d.add(1) = stack_top;
             *d.add(2) = ap_entry as *const () as usize as u64;
             *d.add(3) = cpu as u64;
-            *(TRAMPOLINE_DATA as *mut u32).add(8) = cr4 as u32;
-            *(TRAMPOLINE_DATA as *mut u32).add(9) = cr0 as u32;
-            *(TRAMPOLINE_DATA as *mut u32).add(10) = efer as u32;
-            *(TRAMPOLINE_DATA as *mut u32).add(11) = (efer >> 32) as u32;
+            *(phys_to_virt(TRAMPOLINE_DATA) as *mut u32).add(8) = cr4 as u32;
+            *(phys_to_virt(TRAMPOLINE_DATA) as *mut u32).add(9) = cr0 as u32;
+            *(phys_to_virt(TRAMPOLINE_DATA) as *mut u32).add(10) = efer as u32;
+            *(phys_to_virt(TRAMPOLINE_DATA) as *mut u32).add(11) = (efer >> 32) as u32;
         }
         // INIT, then up to two SIPIs, waiting for the online flag.
         lapic_send_ipi(Some(apic_id), 0, 0b101); // INIT
@@ -2180,11 +2323,14 @@ fn start_aps() {
             core::hint::spin_loop();
         }
     }
-    // Bring-up done: unmap the trampoline page everywhere.
+    // Bring-up done: unmap the trampoline pages everywhere, so
+    // no identity mapping remains.
     unsafe {
         let _ = set_4k(pml4, TRAMPOLINE_ADDR, None);
+        let _ = set_4k(pml4, TRAMPOLINE_DATA, None);
     }
     tlb_shootdown(TRAMPOLINE_ADDR);
+    tlb_shootdown(TRAMPOLINE_DATA);
     crate::klog!(
         "[smp] {} of {} CPUs online",
         online_cpus(),
@@ -2809,17 +2955,35 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
 }
 
 // ---------------------------------------------------------------------------
-// Paging: our own 4-level page tables with W^X.
+// ---------------------------------------------------------------------------
+// Paging: our own 4-level page tables, higher-half kernel (0.18.0).
 //
-// Everything stays identity mapped, but with real permissions:
-//   * all RAM / MMIO / framebuffer : read-write, no-execute (2 MiB pages)
-//   * kernel image, per PE section : .text = R-X, .rdata = R--, .data = RW-
-//   * page 0                       : not mapped, so null dereferences fault
-// plus EFER.NXE, CR0.WP (ring 0 honours read-only pages) and, where the CPU
-// has them, CR4.SMEP / SMAP / UMIP.
+// Three views of memory coexist in the tables built here:
+//   * identity (PML4[0])     : all RAM/MMIO/framebuffer RW+NX, the
+//                              image per-section — only so the
+//                              transition code can keep executing
+//                              at the firmware load address until
+//                              it jumps; dropped right after.
+//   * direct map (PML4[256..]): phys + PHYS_OFFSET, RW+NX 2 MiB
+//                              pages, except the image range which
+//                              is mirrored with section permissions
+//                              forced NX (no writable alias of .text,
+//                              no executable alias either), and
+//                              physical page 0, which stays unmapped.
+//   * image alias (PML4[511]): KERNEL_IMAGE_BASE + section offsets,
+//                              per PE section: .text = R-X,
+//                              .rdata = R--, .data = RW-.
+// plus EFER.NXE, CR0.WP (ring 0 honours read-only pages) and, where
+// the CPU has them, CR4.SMEP / SMAP / UMIP. W^X holds in every
+// view: no page is ever writable and executable at once. The one
+// deliberate exception window is the transition itself, where the
+// identity .rdata is writable (still NX) so the PE relocations can
+// be re-applied in place; the identity half is removed before
+// interrupts are enabled.
 //
-// Firmware runtime-services code becomes non-executable too; we never call
-// runtime services after ExitBootServices.
+// Firmware runtime services are never called after
+// ExitBootServices, so their pages need no mapping at all once the
+// identity half is gone.
 // ---------------------------------------------------------------------------
 
 const PTE_P: u64 = 1;
@@ -2872,27 +3036,32 @@ const MAX_IMAGE_SECTIONS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct ImageSection {
-    start: u64,
-    end: u64, // exclusive, page aligned
+    start: u64, // physical (== load VA before the transition)
+    end: u64,   // exclusive, page aligned
     write: bool,
     exec: bool,
 }
 
 struct ImageLayout {
-    base: u64,
-    end: u64, // exclusive, page aligned
+    base: u64, // physical load base
+    end: u64,  // exclusive, page aligned
     sections: [ImageSection; MAX_IMAGE_SECTIONS],
     count: usize,
+    /// Base-relocation directory (RVA + size inside the image),
+    /// re-applied with the alias delta during the transition.
+    reloc_rva: u64,
+    reloc_size: u64,
 }
 
 /// Read our own PE headers (the firmware loader keeps them in memory at the
 /// image base) to learn where each section is and what access it needs.
 /// Returns None if anything looks off; the caller then keeps the firmware
-/// page tables rather than guess.
+/// page tables rather than guess. Only called before the transition,
+/// while the image still sits at its identity load address.
 fn image_layout() -> Option<ImageLayout> {
     unsafe {
         let base = ptr::addr_of!(__ImageBase) as u64;
-        if base % FRAME_SIZE != 0 {
+        if base % FRAME_SIZE != 0 || base >= PHYS_OFFSET {
             return None;
         }
         let rd16 = |off: u64| ptr::read_unaligned((base + off) as *const u16);
@@ -2918,7 +3087,24 @@ fn image_layout() -> Option<ImageLayout> {
             || section_align % FRAME_SIZE != 0
             || image_size == 0
             || image_size % FRAME_SIZE != 0
+            || image_size > 64 * 1024 * 1024
             || table + nsections as u64 * 40 > FRAME_SIZE.min(image_size)
+        {
+            return None;
+        }
+        // Data directory 5 = base relocations. Without it the
+        // image cannot be re-based onto the high alias (absolute
+        // pointers would keep pointing at the load address), so
+        // its absence aborts the transition, not just the log.
+        let ndirs = if opt_size >= 112 { rd32(opt + 108) } else { 0 };
+        if ndirs <= 5 || opt_size < 112 + 6 * 8 {
+            return None;
+        }
+        let reloc_rva = rd32(opt + 112 + 5 * 8) as u64;
+        let reloc_size = rd32(opt + 112 + 5 * 8 + 4) as u64;
+        if reloc_rva == 0
+            || reloc_size == 0
+            || reloc_rva + reloc_size > image_size
         {
             return None;
         }
@@ -2928,6 +3114,8 @@ fn image_layout() -> Option<ImageLayout> {
             sections: [ImageSection { start: 0, end: 0, write: false, exec: false };
                 MAX_IMAGE_SECTIONS],
             count: 0,
+            reloc_rva,
+            reloc_size,
         };
         for i in 0..nsections as u64 {
             let sh = table + i * 40;
@@ -2958,52 +3146,72 @@ fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 
+/// Allocate a zeroed page-table page; returns its kernel VA
+/// (identity before the transition, direct map after). The
+/// physical form for entries/CR3 is virt_to_phys of the result.
 fn new_page_table() -> Option<*mut u64> {
-    let p = alloc_frames(1)? as *mut u64;
+    let phys = alloc_frames(1)?;
+    let p = phys_to_virt(phys) as *mut u64;
     unsafe { ptr::write_bytes(p, 0, 512) };
     Some(p)
 }
 
-/// Table a non-leaf entry points to, created on demand. None if the entry
-/// is a huge page or we are out of frames.
+/// Table a non-leaf entry points to, created on demand (returned
+/// as a kernel VA). None if the entry is a huge page or we are
+/// out of frames.
 unsafe fn child_table(entry: *mut u64) -> Option<*mut u64> {
     let e = *entry;
     if e & PTE_P == 0 {
         let t = new_page_table()?;
         // Non-leaf entries stay permissive; leaves decide the access.
-        *entry = t as u64 | PTE_P | PTE_W;
+        *entry = virt_to_phys(t as u64) | PTE_P | PTE_W;
         Some(t)
     } else if e & PTE_PS != 0 {
         None
     } else {
-        Some((e & PTE_ADDR) as *mut u64)
+        Some(phys_to_virt(e & PTE_ADDR) as *mut u64)
     }
 }
 
-unsafe fn pd_entry(pml4: *mut u64, addr: u64) -> Option<*mut u64> {
-    let pdpt = child_table(pml4.add(((addr >> 39) & 511) as usize))?;
-    let pd = child_table(pdpt.add(((addr >> 30) & 511) as usize))?;
-    Some(pd.add(((addr >> 21) & 511) as usize))
+unsafe fn pd_entry(pml4: *mut u64, va: u64) -> Option<*mut u64> {
+    let pdpt = child_table(pml4.add(((va >> 39) & 511) as usize))?;
+    let pd = child_table(pdpt.add(((va >> 30) & 511) as usize))?;
+    Some(pd.add(((va >> 21) & 511) as usize))
 }
 
-/// Identity-map [start, end) with 2 MiB pages. Already-present entries are
-/// left alone.
-unsafe fn map_2m_range(pml4: *mut u64, start: u64, end: u64, flags: u64) -> Option<()> {
-    let mut a = start & !(PAGE_2M - 1);
-    while a < end {
-        let e = pd_entry(pml4, a)?;
+/// Map [phys_start, phys_end) at `va_start` with 2 MiB pages
+/// (va_start and phys_start must share their 2 MiB offset).
+/// Already-present entries are left alone.
+unsafe fn map_2m_range(
+    pml4: *mut u64,
+    va_start: u64,
+    phys_start: u64,
+    phys_end: u64,
+    flags: u64,
+) -> Option<()> {
+    let mut phys = phys_start & !(PAGE_2M - 1);
+    let mut va = va_start & !(PAGE_2M - 1);
+    while phys < phys_end {
+        let e = pd_entry(pml4, va)?;
         if *e & PTE_P == 0 {
-            *e = a | flags | PTE_PS;
+            *e = phys | flags | PTE_PS;
         }
-        a += PAGE_2M;
+        phys += PAGE_2M;
+        va += PAGE_2M;
     }
     Some(())
 }
 
-/// Set the 4 KiB mapping of `addr` (identity, with `flags`), or unmap it
-/// when `flags` is None. Splits a covering 2 MiB page if necessary.
-unsafe fn set_4k(pml4: *mut u64, addr: u64, flags: Option<u64>) -> Option<()> {
-    let pde = pd_entry(pml4, addr)?;
+/// Set the 4 KiB mapping of `va` to `phys` with `flags`, or unmap
+/// it when `mapping` is None. Splits a covering 2 MiB page if
+/// necessary (the split preserves the huge page's phys base and
+/// P/W/NX bits for the other 511 entries).
+unsafe fn set_4k(
+    pml4: *mut u64,
+    va: u64,
+    mapping: Option<(u64, u64)>, // (phys, flags)
+) -> Option<()> {
+    let pde = pd_entry(pml4, va)?;
     let e = *pde;
     let pt = if e & PTE_P != 0 && e & PTE_PS != 0 {
         let t = new_page_table()?;
@@ -3012,18 +3220,22 @@ unsafe fn set_4k(pml4: *mut u64, addr: u64, flags: Option<u64>) -> Option<()> {
         for i in 0..512u64 {
             *t.add(i as usize) = (big + i * FRAME_SIZE) | inherited;
         }
-        *pde = t as u64 | PTE_P | PTE_W;
+        *pde = virt_to_phys(t as u64) | PTE_P | PTE_W;
         t
     } else {
         child_table(pde)?
     };
-    *pt.add(((addr >> 12) & 511) as usize) = match flags {
-        Some(f) => (addr & PTE_ADDR) | f,
+    *pt.add(((va >> 12) & 511) as usize) = match mapping {
+        Some((phys, flags)) => (phys & PTE_ADDR) | flags,
         None => 0,
     };
     Some(())
 }
 
+/// Build the kernel page tables (identity + direct map + image
+/// alias, see the section header). Returns the PML4 physical
+/// address. Runs before the transition, so page-table pages are
+/// still reached at their identity address.
 unsafe fn build_page_tables(info: &BootInfo, image: &ImageLayout, nx: u64) -> Option<u64> {
     let pml4 = new_page_table()?;
 
@@ -3035,61 +3247,168 @@ unsafe fn build_page_tables(info: &BootInfo, image: &ImageLayout, nx: u64) -> Op
     };
     let phys_limit = 1u64 << phys_bits;
 
-    // 1) All RAM plus the low 4 GiB (legacy/PCI MMIO): RW, never executable.
+    // Coverage: all RAM plus the low 4 GiB (legacy/PCI MMIO,
+    // LAPIC/IOAPIC, ACPI), plus the framebuffer wherever the
+    // firmware put it.
     let data = PTE_P | PTE_W | nx;
     let ram_end = info.max_phys_end.max(image.end).max(4 * GIB).min(phys_limit);
-    map_2m_range(pml4, 0, ram_end, data)?;
-
-    // 2) Framebuffer, wherever the firmware put it.
-    if info.fb_base != 0 && info.fb_size != 0 {
-        let fb_end = info.fb_base.checked_add(info.fb_size)?;
-        if fb_end > phys_limit {
+    let fb_end = if info.fb_base != 0 && info.fb_size != 0 {
+        let end = info.fb_base.checked_add(info.fb_size)?;
+        if end > phys_limit {
             return None;
         }
-        map_2m_range(pml4, info.fb_base, fb_end, data)?;
+        end
+    } else {
+        0
+    };
+    let direct_end = ram_end.max(fb_end);
+    DIRECT_MAP_END.store(direct_end, Ordering::Relaxed);
+
+    // 1) Identity view (transition only; dropped afterwards).
+    map_2m_range(pml4, 0, 0, ram_end, data)?;
+    if fb_end > ram_end {
+        map_2m_range(pml4, info.fb_base, info.fb_base, fb_end, data)?;
     }
 
-    // 3) Kernel image: read-only + NX by default (headers, gaps), then each
-    //    section with exactly the access its PE characteristics ask for.
-    let mut a = image.base;
-    while a < image.end {
-        set_4k(pml4, a, Some(PTE_P | nx))?;
-        a += FRAME_SIZE;
-    }
-    for sec in &image.sections[..image.count] {
-        let mut flags = PTE_P;
-        if sec.write {
-            flags |= PTE_W;
+    // 2) Direct map: phys + PHYS_OFFSET, RW+NX, except physical
+    //    page 0 (unmapped) and the image range (section
+    //    permissions, forced NX: no writable/executable alias).
+    map_2m_range(pml4, PHYS_OFFSET, 0, direct_end, data)?;
+    set_4k(pml4, PHYS_OFFSET, None)?;
+    {
+        let mut phys = image.base;
+        while phys < image.end {
+            set_4k(pml4, PHYS_OFFSET + phys, Some((phys, PTE_P | nx)))?;
+            phys += FRAME_SIZE;
         }
-        if !sec.exec {
-            flags |= nx;
-        }
-        let mut a = sec.start;
-        while a < sec.end {
-            set_4k(pml4, a, Some(flags))?;
-            a += FRAME_SIZE;
+        for sec in &image.sections[..image.count] {
+            let mut flags = PTE_P | nx;
+            if sec.write {
+                flags |= PTE_W;
+            }
+            let mut phys = sec.start;
+            while phys < sec.end {
+                set_4k(pml4, PHYS_OFFSET + phys, Some((phys, flags)))?;
+                phys += FRAME_SIZE;
+            }
         }
     }
 
-    // 4) Null page: not present.
+    // 3) Image alias at KERNEL_IMAGE_BASE with exact section
+    //    permissions (headers/gaps read-only + NX), and the
+    //    identity image the same way — except identity .rdata is
+    //    writable (NX) for the relocation pass, as documented.
+    for alias in [KERNEL_IMAGE_BASE, image.base] {
+        let mut phys = image.base;
+        while phys < image.end {
+            let va = alias + (phys - image.base);
+            set_4k(pml4, va, Some((phys, PTE_P | nx)))?;
+            phys += FRAME_SIZE;
+        }
+        for sec in &image.sections[..image.count] {
+            let mut flags = PTE_P;
+            if sec.write {
+                flags |= PTE_W;
+            }
+            if !sec.exec {
+                flags |= nx;
+            }
+            if alias == image.base && !sec.write && !sec.exec {
+                flags |= PTE_W; // .rdata: relocation window (NX kept)
+            }
+            let mut phys = sec.start;
+            while phys < sec.end {
+                let va = alias + (phys - image.base);
+                set_4k(pml4, va, Some((phys, flags)))?;
+                phys += FRAME_SIZE;
+            }
+        }
+    }
+
+    // 4) Identity null page: not present, so null dereferences
+    //    fault in both views.
     set_4k(pml4, 0, None)?;
 
-    Some(pml4 as u64)
+    Some(virt_to_phys(pml4 as u64))
 }
 
-fn init_paging(info: &BootInfo) {
+/// Re-apply the PE base relocations with the alias delta: every
+/// DIR64 location in the image gets `delta` added, shifting all
+/// absolute pointers (statics, vtables, jump tables) from the
+/// load address to the high alias. The firmware already applied
+/// them once for the load address; this is the same pass with a
+/// different delta. Runs with interrupts off on the identity
+/// mapping (.rdata writable for this window); the caller jumps to
+/// the high alias immediately after, without touching any
+/// absolute pointer in between. Returns the number applied, or
+/// None if the directory is malformed (checked before any write
+/// of each block; a malformed later block leaves earlier ones
+/// applied, which is why image_layout validates the directory
+/// bounds up front and this stays defensive per entry).
+unsafe fn apply_relocations(image: &ImageLayout, delta: u64) -> Option<usize> {
+    let mut applied = 0usize;
+    let mut off = image.reloc_rva;
+    let end = image.reloc_rva + image.reloc_size;
+    while off + 8 <= end {
+        let page_rva =
+            ptr::read_unaligned((image.base + off) as *const u32) as u64;
+        let block_size =
+            ptr::read_unaligned((image.base + off + 4) as *const u32) as u64;
+        if block_size < 8 || off + block_size > end {
+            return None;
+        }
+        let count = (block_size - 8) / 2;
+        for i in 0..count {
+            let entry = ptr::read_unaligned(
+                (image.base + off + 8 + i * 2) as *const u16,
+            );
+            let ty = entry >> 12;
+            let loc_rva = page_rva + (entry & 0xFFF) as u64;
+            match ty {
+                0 => {} // ABSOLUTE: padding
+                10 => {
+                    // DIR64: 64-bit absolute address.
+                    if loc_rva + 8 > image.end - image.base {
+                        return None;
+                    }
+                    let loc = (image.base + loc_rva) as *mut u64;
+                    *loc = (*loc).wrapping_add(delta);
+                    applied += 1;
+                }
+                _ => return None, // unknown relocation type
+            }
+        }
+        off += block_size;
+    }
+    Some(applied)
+}
+
+/// What prepare_transition hands to the jump: everything the
+/// transition in kernel::init needs, computed while logging and
+/// allocation-free checks are still safe.
+struct Transition {
+    image: ImageLayout,
+    /// Alias delta: high VA = load VA + delta.
+    delta: u64,
+}
+
+/// Build the kernel page tables and load CR3 (identity view still
+/// present, so execution continues at the load address). Returns
+/// None to stay on firmware tables (identity kernel, no user
+/// mode) — the pre-0.18 fallback, kept for malformed images.
+fn prepare_transition(info: &BootInfo) -> Option<Transition> {
     unsafe {
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
         if cr4 & (1 << 12) != 0 {
             crate::klog!("[kernel] WARNING: 5-level paging active, keeping firmware page tables");
-            return;
+            return None;
         }
         let image = match image_layout() {
             Some(l) => l,
             None => {
-                crate::klog!("[kernel] WARNING: cannot parse own PE image, keeping firmware page tables");
-                return;
+                crate::klog!("[kernel] WARNING: cannot parse own PE image/relocations, keeping firmware page tables");
+                return None;
             }
         };
         for sec in &image.sections[..image.count] {
@@ -3109,7 +3428,7 @@ fn init_paging(info: &BootInfo) {
             Some(p) => p,
             None => {
                 crate::klog!("[kernel] WARNING: page table build failed, keeping firmware page tables");
-                return;
+                return None;
             }
         };
 
@@ -3159,14 +3478,46 @@ fn init_paging(info: &BootInfo) {
             umip,
         };
         crate::klog!(
-            "[kernel] paging: own page tables at {:#x}, image {:#x}..{:#x} ({} sections), W^X, null page unmapped",
-            pml4, image.base, image.end, image.count
+            "[kernel] paging: own page tables at phys {:#x}, image phys {:#x}..{:#x} ({} sections), direct map {:#x} (+{:#x} phys), image alias {:#x}, W^X, null page unmapped",
+            pml4,
+            image.base,
+            image.end,
+            image.count,
+            PHYS_OFFSET,
+            DIRECT_MAP_END.load(Ordering::Relaxed),
+            KERNEL_IMAGE_BASE
         );
         crate::klog!(
             "[kernel] protection: NX={} WP=true SMEP={} SMAP={} UMIP={}",
             has_nx, smep, smap, umip
         );
+        Some(Transition {
+            delta: KERNEL_IMAGE_BASE.wrapping_sub(image.base),
+            image,
+        })
     }
+}
+
+/// Drop the identity half after the transition (PML4[0] = 0) and
+/// flush the TLB. Called from kernel_init_high once GDT/IDT point
+/// at high addresses; from here on the only low mappings ever
+/// created are the AP trampoline pages during SMP bring-up.
+fn drop_identity_mapping() {
+    let cr3 = kernel_cr3();
+    if cr3 == 0 {
+        return;
+    }
+    unsafe {
+        let pml4 = phys_to_virt(cr3) as *mut u64;
+        *pml4 = 0;
+        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    }
+    crate::klog!(
+        "[kernel] higher-half: identity mapping dropped, image at {:#x}, direct map {:#x}, {} relocations applied",
+        ptr::addr_of!(__ImageBase) as u64,
+        PHYS_OFFSET,
+        TRANSITION_RELOCS.load(Ordering::Relaxed)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3288,15 +3639,17 @@ pub fn shutdown() -> ! {
 }
 
 // ---------------------------------------------------------------------------
-// Preemptive scheduler (SMP, global round-robin run queue)
+// Preemptive priority scheduler (SMP, one global run queue)
 //
 // The boot/shell context becomes task 0; every CPU has a pinned idle
 // task that hlt's when nothing else is ready; spawned tasks each get
-// their own 32 KiB kernel stack. Each CPU's APIC timer (100 Hz; PIT
-// on the BSP in fallback mode) accounts ticks to its running task
-// and preempts after a 5-tick quantum: a busy-loop task that never
-// yields still loses the CPU. Only the BSP advances the global tick
-// and wakes sleepers, then kicks idle CPUs with a reschedule IPI.
+// their own 32 KiB kernel stack (in the direct map). Each CPU's
+// APIC timer (100 Hz; PIT on the BSP in fallback mode) accounts
+// ticks and virtual runtime to its running task and preempts by
+// priority (see the priority header below): a busy-loop task that
+// never yields still loses the CPU. Only the BSP advances the
+// global tick and wakes sleepers, then kicks idle CPUs with a
+// reschedule IPI.
 //
 // One global run queue under SCHED_LOCK was chosen over per-CPU
 // queues: with <=16 CPUs and <=32 tasks the lock is never the
@@ -3316,6 +3669,103 @@ pub fn shutdown() -> ! {
 pub const MAX_TASKS: usize = 32; // shell + per-CPU idles + netd + user tasks
 const TASK_STACK_FRAMES: usize = 8; // 32 KiB per task
 const QUANTUM_TICKS: u64 = 5; // 50 ms at 100 Hz
+
+// Priority scheduling (0.18.0).
+//
+// SCHED_OTHER tasks carry a nice value (-20..19) and a virtual
+// runtime: each tick on a CPU charges vruntime by
+// (1<<20)/weight(nice), so a task's vruntime advances inversely
+// to its share. pick_next chooses the Ready task with the
+// smallest vruntime, and the tick preempts when a Ready task is
+// meaningfully behind the running one — together that gives
+// nice-weighted proportional sharing (the CFS idea, without
+// per-CPU runqueues or load balancing: one global queue, tasks
+// migrate freely subject to affinity). Starvation is impossible
+// by construction: a starved task's vruntime falls ever further
+// behind, so it is picked next. Sleepers keep only a bounded
+// credit on wake (clamped near the current minimum vruntime),
+// so sleeping does not bank unbounded priority.
+//
+// SCHED_FIFO / SCHED_RR tasks (rt_prio 1..99) strictly outrank
+// SCHED_OTHER and each other by rt_prio. FIFO runs until it
+// blocks, yields, or a higher-priority RT task becomes Ready;
+// RR additionally rotates among equal priorities every quantum.
+// There is no priority inheritance and no RT throttling: a
+// runaway FIFO task can starve everything below it, exactly as
+// on Linux without RT_RUNTIME. Idle tasks run only when nothing
+// else is Ready on their CPU.
+pub const SCHED_OTHER: u8 = 0;
+pub const SCHED_FIFO: u8 = 1;
+pub const SCHED_RR: u8 = 2;
+
+/// CFS weight per nice value, index = nice + 20 (Linux table:
+/// each step is ~1.25x, nice 0 = 1024).
+const NICE_WEIGHTS: [u64; 40] = [
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+    9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
+    1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
+    110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
+];
+
+/// Virtual-runtime charge for one tick at this nice value
+/// (nice 0 -> 1024, nice -5 -> 336, nice +5 -> 3130).
+fn vruntime_delta(nice: i32) -> u64 {
+    let w = NICE_WEIGHTS[(nice.clamp(-20, 19) + 20) as usize];
+    ((1u64 << 20) / w).max(1)
+}
+
+/// Monotonic floor of vruntime across runnable SCHED_OTHER
+/// tasks; new tasks start here and woken sleepers are clamped
+/// near it, so neither can monopolise or be starved by history.
+static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
+
+/// TSC cycles per 10 ms tick, calibrated against the PIT at
+/// boot (default is a 1 GHz guess until then; the scheduler
+/// starts after calibration).
+static TSC_PER_TICK: AtomicU64 = AtomicU64::new(10_000_000);
+
+/// Charge the current task's vruntime for the actual time it
+/// ran on this CPU since the last charge (TSC-based, caller
+/// holds SCHED_LOCK). Tick-granularity charging would bill a
+/// full 10 ms to a task that only woke to poll a pipe, letting
+/// its vruntime run far ahead of the floor and starving it
+/// later against a low-nice hog; actual-runtime charging is
+/// what CFS does and keeps wake latency bounded.
+fn charge_current(cpu: usize, cur: usize) {
+    let pc = percpu(cpu);
+    let now = rdtsc();
+    let last = unsafe { *pc.last_tsc.get() };
+    unsafe {
+        *pc.last_tsc.get() = now;
+    }
+    if last == 0 {
+        return;
+    }
+    let per_tick = TSC_PER_TICK.load(Ordering::Relaxed).max(1);
+    let elapsed = now.wrapping_sub(last).min(per_tick * 5);
+    if elapsed == 0 {
+        return;
+    }
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            if t.policy == SCHED_OTHER && !t.is_idle {
+                let charge = (vruntime_delta(t.nice) as u128 * elapsed as u128
+                    / per_tick as u128) as u64;
+                t.vruntime = t.vruntime.saturating_add(charge);
+            }
+        }
+    }
+}
+
+/// Bound a waking task's sleeper credit (caller holds SCHED_LOCK).
+fn wake_clamp(t: &mut Task) {
+    let floor = MIN_VRUNTIME
+        .load(Ordering::Relaxed)
+        .saturating_sub(4 * vruntime_delta(0));
+    if t.vruntime < floor {
+        t.vruntime = floor;
+    }
+}
 const STACK_MAGIC: u64 = 0x4D55_5345_5354_414B; // "MUSESTAK"
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3704,7 +4154,7 @@ struct Task {
     name: &'static str,
     state: TaskState,
     rsp: u64,
-    stack_base: u64, // 0 = boot stack (shell), never freed
+    stack_base: u64, // direct-map VA of the kernel stack; 0 = boot stack (shell), never freed
     wake_tick: u64,
     ticks_run: u64,
     switches: u64,
@@ -3732,6 +4182,10 @@ struct Task {
     /// Set by futex_wake; checked by finalize_prev so a wakeup
     /// that lands before the waiter actually sleeps is not lost.
     futex_woken: bool,
+    /// kill() requested while this kernel task was Running on
+    /// another CPU: sched_tick terminates it there (a Running
+    /// task cannot just be marked Finished from elsewhere).
+    kill_pending: bool,
     /// Leader exited while threads remain: the zombie is not
     /// waitable (and the slot not reusable) until the last
     /// thread terminates. parent holds a sentinel meanwhile.
@@ -3755,6 +4209,18 @@ struct Task {
     fs_base: u64,
     /// Syscall ABI selector: Linux numbers for musl static PIEs.
     linux_abi: bool,
+    /// Nice value -20..19 (SCHED_OTHER weight; inherited on
+    /// fork/clone, kept across exec).
+    nice: i32,
+    /// Scheduling policy: SCHED_OTHER / SCHED_FIFO / SCHED_RR.
+    policy: u8,
+    /// Real-time priority 1..99 (FIFO/RR only, else 0).
+    rt_prio: u8,
+    /// Virtual runtime (SCHED_OTHER accounting, see above).
+    vruntime: u64,
+    /// CPU affinity mask (bit per CPU index); pick_next never
+    /// places the task outside it. u64::MAX = anywhere.
+    affinity: u64,
     /// CPU this task is running on / last ran on (-1 = never).
     cpu: i32,
     /// Pinned CPU for idle tasks (-1 = may run anywhere / migrate).
@@ -3784,6 +4250,10 @@ pub struct TaskInfo {
     pub parent: usize,
     pub cpu: i32,
     pub tgid: usize,
+    pub nice: i32,
+    pub policy: u8,
+    pub rt_prio: u8,
+    pub affinity: u64,
 }
 
 static mut TASKS: [Option<Task>; MAX_TASKS] = [const { None }; MAX_TASKS];
@@ -3945,6 +4415,7 @@ fn init_scheduler() {
             clear_tid: 0,
             sigmask: 0,
             futex_woken: false,
+            kill_pending: false,
             exit_deferred: false,
             entry: 0,
             user_rsp: 0,
@@ -3955,6 +4426,11 @@ fn init_scheduler() {
             fork_regs: None,
             fs_base: 0,
             linux_abi: false,
+            nice: 0,
+            policy: SCHED_OTHER,
+            rt_prio: 0,
+            vruntime: 0,
+            affinity: u64::MAX,
             cpu: 0,
             pinned_cpu: -1,
             is_idle: false,
@@ -3976,7 +4452,7 @@ fn init_scheduler() {
     }
     SCHED_STARTED.store(true, Ordering::SeqCst);
     crate::klog!(
-        "[sched] scheduler ready: global round-robin, quantum {} ticks, {} CPU(s)",
+        "[sched] scheduler ready: nice-weighted vruntime + FIFO/RR, quantum {} ticks, {} CPU(s)",
         QUANTUM_TICKS,
         cpu_count()
     );
@@ -4008,7 +4484,20 @@ fn spawn_inner(
     is_idle: bool,
 ) -> Option<usize> {
     reap_finished();
-    let stack_base = match alloc_frames(TASK_STACK_FRAMES) {
+    // Scheduling attributes are inherited from the creator
+    // (fork/clone semantics; kernel spawns inherit the shell's
+    // defaults). Idle tasks are pinned separately and ignore
+    // vruntime, but keep the fields for ps.
+    let (inh_nice, inh_policy, inh_rt, inh_affinity, inh_vruntime) =
+        current_task_field(|t| (t.nice, t.policy, t.rt_prio, t.affinity, t.vruntime))
+            .unwrap_or((0, SCHED_OTHER, 0, u64::MAX, 0));
+    // vruntime is inherited too (fork semantics): starting a
+    // child at the global floor would let it starve a parent
+    // whose vruntime advanced while it ran alone, and would
+    // give forked children a fairness advantage over everyone
+    // else. The floor only bounds it from below.
+    let inh_vruntime = inh_vruntime.max(MIN_VRUNTIME.load(Ordering::Relaxed));
+    let stack_phys = match alloc_frames(TASK_STACK_FRAMES) {
         Some(b) => b,
         None => {
             if let Some(u) = user.take() {
@@ -4017,6 +4506,9 @@ fn spawn_inner(
             return None;
         }
     };
+    // Kernel stacks live in the direct map (high VA); the frames
+    // are freed by converting back in reap_finished.
+    let stack_base = phys_to_virt(stack_phys);
     let stack_top = stack_base + (TASK_STACK_FRAMES as u64) * FRAME_SIZE;
     // Plant the initial context frame (see muse_context_switch pops):
     //   [rsp] xmm6-15 area (160 B), r15, r14, r13, r12, rsi, rdi,
@@ -4140,6 +4632,7 @@ fn spawn_inner(
                     clear_tid,
                     sigmask: task_sigmask,
                     futex_woken: false,
+                    kill_pending: false,
                     exit_deferred: false,
                     entry: uentry,
                     user_rsp: ursp,
@@ -4150,6 +4643,11 @@ fn spawn_inner(
                     fork_regs,
                     fs_base,
                     linux_abi,
+                    nice: inh_nice,
+                    policy: inh_policy,
+                    rt_prio: inh_rt,
+                    vruntime: inh_vruntime,
+                    affinity: inh_affinity,
                     cpu: -1,
                     pinned_cpu,
                     is_idle,
@@ -4169,7 +4667,7 @@ fn spawn_inner(
             Some(id)
         }
         None => {
-            let _ = free_frames_at(stack_base, TASK_STACK_FRAMES);
+            let _ = free_frames_at(stack_phys, TASK_STACK_FRAMES);
             if let Some(u) = user.take() {
                 free_user_frames(&u.frames);
             }
@@ -4178,12 +4676,17 @@ fn spawn_inner(
     }
 }
 
-/// Pick the next Ready task round-robin after `cur` for `cpu`.
-/// Caller holds SCHED_LOCK. This CPU's idle task is chosen only
-/// when nothing else is ready; other CPUs' idles are pinned away.
+/// Pick the next Ready task for `cpu` by priority: highest
+/// SCHED_FIFO/RR rt_prio first, else smallest SCHED_OTHER
+/// vruntime; ties break round-robin after `cur` so equal tasks
+/// rotate. Affinity masks and idle pinning are honoured; this
+/// CPU's idle task is chosen only when nothing else is ready.
+/// Caller holds SCHED_LOCK.
 fn pick_next(cur: usize, cpu: usize) -> Option<usize> {
     let tasks = unsafe { &*ptr::addr_of!(TASKS) };
     let mut idle = None;
+    // (is_rt, rt_prio, vruntime, round-robin distance, id)
+    let mut best: Option<(bool, u8, u64, usize, usize)> = None;
     for step in 1..=MAX_TASKS {
         let i = (cur + step) % MAX_TASKS;
         if let Some(t) = &tasks[i] {
@@ -4195,12 +4698,30 @@ fn pick_next(cur: usize, cpu: usize) -> Option<usize> {
             }
             if t.is_idle {
                 idle = Some(i);
-            } else {
-                return Some(i);
+                continue;
+            }
+            if cpu < 64 && t.affinity & (1u64 << cpu) == 0 {
+                continue;
+            }
+            let cand = (t.policy != SCHED_OTHER, t.rt_prio, t.vruntime, step, i);
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    if cand.0 != b.0 {
+                        cand.0 // RT outranks OTHER
+                    } else if cand.0 {
+                        cand.1 > b.1 // higher rt_prio; tie keeps earlier step
+                    } else {
+                        cand.2 < b.2 // smaller vruntime; tie keeps earlier step
+                    }
+                }
+            };
+            if better {
+                best = Some(cand);
             }
         }
     }
-    idle
+    best.map(|b| b.4).or(idle)
 }
 
 /// Finalise the task this CPU switched away from (see the switch
@@ -4231,6 +4752,7 @@ fn finalize_prev() {
                 // goes back to Ready instead of Sleeping.
                 if state == TaskState::Sleeping && t.futex_woken {
                     state = TaskState::Ready;
+                    wake_clamp(t);
                 }
                 t.state = state;
             }
@@ -4259,6 +4781,7 @@ fn schedule_to(next_state: TaskState) {
     let pc = percpu(cpu);
     let cur = pc.current.load(Ordering::Relaxed);
     let flags = SCHED_LOCK.lock();
+    charge_current(cpu, cur);
     let next = match pick_next(cur, cpu) {
         Some(n) if n != cur => n,
         _ => {
@@ -4412,6 +4935,13 @@ pub fn kill(id: usize) -> bool {
                 t.state = TaskState::Finished;
                 t.exit_code = -9; // killed
                 name = Some(t.name);
+            } else if t.state == TaskState::Running {
+                // Kernel task running on another CPU: flag it;
+                // its next timer tick terminates it there.
+                t.kill_pending = true;
+                t.exit_code = -9;
+                name = Some(t.name);
+                kick_cpu(t.cpu.max(0) as usize);
             }
         }
     }
@@ -4494,7 +5024,8 @@ pub fn reap_finished() {
     SCHED_LOCK.unlock(flags);
     for (base, frames) in to_free.iter() {
         if *base != 0 {
-            let _ = free_frames_at(*base, TASK_STACK_FRAMES);
+            // stack_base is a direct-map VA; frames free by phys.
+            let _ = free_frames_at(virt_to_phys(*base), TASK_STACK_FRAMES);
         }
         for f in frames.iter() {
             if *f != 0 {
@@ -4582,6 +5113,10 @@ pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
                 parent: t.parent,
                 cpu: t.cpu,
                 tgid: t.tgid,
+                nice: t.nice,
+                policy: t.policy,
+                rt_prio: t.rt_prio,
+                affinity: t.affinity,
             });
             if out[i].is_some() {
                 count += 1;
@@ -4678,35 +5213,109 @@ fn sched_tick(advance_global: bool, from_user: bool) {
     let cur = pc.current.load(Ordering::Relaxed);
     let mut woke = false;
     let mut preempt = false;
+    let kill_cur;
     {
         let flags = SCHED_LOCK.lock();
         let now = ticks();
+        // (policy, rt_prio, vruntime, nice, is_idle, affinity_ok, kill_pending)
+        let mut cur_info = (SCHED_OTHER, 0u8, 0u64, 0i32, true, true, false);
         unsafe {
             let tasks = &mut *ptr::addr_of_mut!(TASKS);
+            charge_current(cpu, cur);
             if let Some(t) = &mut tasks[cur] {
                 t.ticks_run += 1;
+                cur_info = (
+                    t.policy,
+                    t.rt_prio,
+                    t.vruntime,
+                    t.nice,
+                    t.is_idle,
+                    cpu >= 64 || t.affinity & (1u64 << cpu) != 0,
+                    t.kill_pending && t.proc.is_none(),
+                );
             }
             if advance_global {
                 for t in tasks.iter_mut().flatten() {
                     if t.state == TaskState::Sleeping && now >= t.wake_tick {
                         t.state = TaskState::Ready;
+                        wake_clamp(t);
                         woke = true;
                     }
+                }
+            }
+            // Advance the vruntime floor (monotonic): the
+            // smallest vruntime among runnable OTHER tasks.
+            let mut min_v = u64::MAX;
+            for t in tasks.iter().flatten() {
+                if t.policy == SCHED_OTHER
+                    && !t.is_idle
+                    && matches!(t.state, TaskState::Ready | TaskState::Running)
+                {
+                    min_v = min_v.min(t.vruntime);
+                }
+            }
+            if min_v != u64::MAX {
+                let old = MIN_VRUNTIME.load(Ordering::Relaxed);
+                if min_v > old {
+                    MIN_VRUNTIME.store(min_v, Ordering::Relaxed);
                 }
             }
         }
         let q = unsafe { &mut *pc.quantum_left.get() };
         *q = q.saturating_sub(1);
-        if *q == 0 {
+        let quantum_expired = *q == 0;
+        if quantum_expired {
             *q = QUANTUM_TICKS;
-            preempt = pick_next(cur, cpu).map_or(false, |n| n != cur);
         }
+        // Preemption decision (see the priority header): RT
+        // strictly by rt_prio (RR rotates on quantum), OTHER by
+        // vruntime lag, affinity mismatch always migrates.
+        if !cur_info.5 {
+            preempt = true; // affinity excludes this CPU
+        } else if let Some(next) = pick_next(cur, cpu) {
+            if next != cur {
+                let next_info = unsafe {
+                    match &(*ptr::addr_of!(TASKS))[next] {
+                        Some(t) => (t.policy, t.rt_prio, t.vruntime, t.is_idle),
+                        None => (SCHED_OTHER, 0, 0, true),
+                    }
+                };
+                preempt = if next_info.3 {
+                    false // never preempt for idle
+                } else if cur_info.4 {
+                    true // idle yields to real work immediately
+                } else if next_info.0 != SCHED_OTHER && cur_info.0 == SCHED_OTHER {
+                    true // RT became ready
+                } else if next_info.0 != SCHED_OTHER && cur_info.0 != SCHED_OTHER {
+                    next_info.1 > cur_info.1
+                        || (cur_info.0 == SCHED_RR
+                            && quantum_expired
+                            && next_info.1 == cur_info.1)
+                } else if cur_info.0 != SCHED_OTHER {
+                    false // RT keeps the CPU over OTHER
+                } else {
+                    // OTHER vs OTHER: preempt when the best
+                    // Ready task lags the running one by more
+                    // than half a tick of its charge, or the
+                    // quantum expired and it is not ahead.
+                    let lag = vruntime_delta(cur_info.3) / 2;
+                    next_info.2 + lag < cur_info.2
+                        || (quantum_expired && next_info.2 <= cur_info.2)
+                };
+            }
+        }
+        kill_cur = cur_info.6;
         SCHED_LOCK.unlock(flags);
     }
     if woke {
         kick_idle_cpus();
     }
-    if preempt {
+    if kill_cur {
+        // kill() flagged this kernel task while it was running
+        // here; terminate from the tick (never returns to it).
+        crate::klog!("[sched] killed running task {} (tick)", cur);
+        schedule_to(TaskState::Finished);
+    } else if preempt {
         schedule_locked();
     }
 }
@@ -4715,9 +5324,11 @@ fn sched_tick(advance_global: bool, from_user: bool) {
 // User mode (ring 3) + system calls.
 //
 // Address space: each user process gets its own PML4. The kernel half
-// (PML4[0], identity mappings) is cloned supervisor-only, so kernel
-// memory, the framebuffer and MMIO are mapped but ring 3 cannot touch
-// them (U/S=0 at every leaf). User pages live in a separate PML4 slot:
+// (PML4[256..512]: direct map + image alias) is shared
+// supervisor-only, so kernel memory, the framebuffer and MMIO are
+// mapped but ring 3 cannot touch them (U/S=0 at every leaf), and
+// no identity mappings exist for ring 3 to guess at. User pages
+// live in a separate PML4 slot:
 //
 //   0x0000_0080_0000_0000  ELF segments / embedded blob code (W^X per segment)
 //   ...                    brk heap right after the image (RW, NX, grows up)
@@ -4848,6 +5459,8 @@ const SYS_FCHDIR: u64 = 39;
 const SYS_RENAME: u64 = 40;
 const SYS_SYMLINK: u64 = 41;
 const SYS_READLINK: u64 = 42;
+const SYS_SETPRIORITY: u64 = 43; // setpriority(nice) for self, clamped
+const SYS_GETPRIORITY: u64 = 44; // getpriority() -> own nice
 
 const ERR_EBADF: i64 = -9;
 const ERR_ECHILD: i64 = -10;
@@ -5128,6 +5741,8 @@ fn translate_user_perm(va: u64, need_write: bool) -> Option<u64> {
 
 /// Walk an explicit address space (clone settid writes into the
 /// shared space before the child runs; clear_tid likewise).
+/// Page-table pages are read through the direct map; the result
+/// is the physical address behind the user VA.
 fn translate_cr3(cr3: u64, va: u64, need_write: bool) -> Option<u64> {
     if va < USER_BASE || va >= USER_LIMIT {
         return None;
@@ -5136,7 +5751,7 @@ fn translate_cr3(cr3: u64, va: u64, need_write: bool) -> Option<u64> {
     for level in 0..4 {
         let shift = 39 - level * 9;
         let idx = ((va >> shift) & 511) as usize;
-        let entry = unsafe { *(table as *const u64).add(idx) };
+        let entry = unsafe { *(phys_to_virt(table) as *const u64).add(idx) };
         if entry & PTE_P == 0 || entry & PTE_U == 0 {
             return None;
         }
@@ -5155,7 +5770,7 @@ fn translate_cr3(cr3: u64, va: u64, need_write: bool) -> Option<u64> {
 }
 
 /// Copy `len` bytes from user memory into `dst`, validating every page
-/// and reading through the physical (identity) address, so the kernel
+/// and reading the frame through the direct map, so the kernel
 /// never dereferences a user VA directly (SMAP-safe by construction).
 fn copy_from_user(dst: &mut [u8], user_ptr: u64, len: usize) -> bool {
     if len > dst.len() {
@@ -5177,7 +5792,7 @@ fn copy_from_user(dst: &mut [u8], user_ptr: u64, len: usize) -> bool {
         };
         let chunk = ((FRAME_SIZE - (va & (FRAME_SIZE - 1))) as usize).min(len - done);
         unsafe {
-            ptr::copy_nonoverlapping(phys as *const u8, dst.as_mut_ptr().add(done), chunk);
+            ptr::copy_nonoverlapping(phys_to_virt(phys) as *const u8, dst.as_mut_ptr().add(done), chunk);
         }
         done += chunk;
     }
@@ -5185,8 +5800,8 @@ fn copy_from_user(dst: &mut [u8], user_ptr: u64, len: usize) -> bool {
 }
 
 /// Copy `src` to user memory, validating every page is present,
-/// user-accessible and writable; writes through the physical
-/// (identity) address like copy_from_user.
+/// user-accessible and writable; writes through the direct map
+/// like copy_from_user.
 fn copy_to_user(user_ptr: u64, src: &[u8]) -> bool {
     let len = src.len();
     let end = match user_ptr.checked_add(len as u64) {
@@ -5205,7 +5820,7 @@ fn copy_to_user(user_ptr: u64, src: &[u8]) -> bool {
         };
         let chunk = ((FRAME_SIZE - (va & (FRAME_SIZE - 1))) as usize).min(len - done);
         unsafe {
-            ptr::copy_nonoverlapping(src.as_ptr().add(done), phys as *mut u8, chunk);
+            ptr::copy_nonoverlapping(src.as_ptr().add(done), phys_to_virt(phys) as *mut u8, chunk);
         }
         done += chunk;
     }
@@ -5223,7 +5838,7 @@ fn write_u32_user_cr3(cr3: u64, user_ptr: u64, value: u32) {
         // The 4 bytes cannot straddle a page (aligned).
         unsafe {
             core::arch::asm!("mfence", options(nostack));
-            *(phys as *mut u32) = value;
+            *(phys_to_virt(phys) as *mut u32) = value;
             core::arch::asm!("mfence", options(nostack));
         }
     }
@@ -5530,6 +6145,7 @@ fn futex_wake(tgid: usize, addr: u64, n: i64, bitset: u32) -> i64 {
                     t.futex_woken = true;
                     if t.state == TaskState::Sleeping {
                         t.state = TaskState::Ready;
+                        wake_clamp(t);
                     }
                 }
             }
@@ -5568,6 +6184,7 @@ fn futex_wake_all(tgid: usize) {
                     t.futex_woken = true;
                     if t.state == TaskState::Sleeping {
                         t.state = TaskState::Ready;
+                        wake_clamp(t);
                     }
                 }
             }
@@ -5708,6 +6325,7 @@ fn futex_requeue(addr: u64, wake_n: i64, move_n: i64, addr2: u64) -> i64 {
                     t.futex_woken = true;
                     if t.state == TaskState::Sleeping {
                         t.state = TaskState::Ready;
+                        wake_clamp(t);
                     }
                 }
             }
@@ -6467,7 +7085,7 @@ fn copy_user_subtree(
 ) -> bool {
     let shift = 39 - level * 9;
     for idx in 0..512u64 {
-        let entry = unsafe { *(table as *const u64).add(idx as usize) };
+        let entry = unsafe { *(phys_to_virt(table) as *const u64).add(idx as usize) };
         if entry & PTE_P == 0 {
             continue;
         }
@@ -6483,8 +7101,8 @@ fn copy_user_subtree(
             };
             unsafe {
                 ptr::copy_nonoverlapping(
-                    src as *const u8,
-                    dst as *mut u8,
+                    phys_to_virt(src) as *const u8,
+                    phys_to_virt(dst) as *mut u8,
                     FRAME_SIZE as usize,
                 );
             }
@@ -6558,7 +7176,7 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
             let parent_cr3 = d.cr3;
             let result = (|| -> Option<u64> {
                 let pml4 = new_user_pml4(&mut frames)?;
-                let pdpt_entry = unsafe { *(parent_cr3 as *const u64).add(1) };
+                let pdpt_entry = unsafe { *(phys_to_virt(parent_cr3) as *const u64).add(1) };
                 if pdpt_entry & PTE_P != 0
                     && !copy_user_subtree(
                         pdpt_entry & PTE_ADDR,
@@ -8112,6 +8730,449 @@ fn fd_readiness(fd: u64) -> Option<(bool, bool, bool, bool)> {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Priority / affinity syscalls (0.18.0): getpriority/setpriority,
+// sched_setscheduler family, sched_set/getaffinity. Nice and
+// policy are per-task (per-thread), inherited on fork/clone and
+// kept across exec, like Linux. There are no uids or process
+// groups yet, so PRIO_PGRP/PRIO_USER are EINVAL and every task
+// may renice any other (the shell's `nice` command uses the same
+// path). SCHED_BATCH is treated as SCHED_OTHER, SCHED_IDLE as
+// SCHED_OTHER at nice 19, SCHED_DEADLINE is EINVAL.
+// ---------------------------------------------------------------------------
+
+const ERR_ESRCH: i64 = -3;
+
+/// Resolve a sched_* pid argument: 0 = calling task, otherwise a
+/// task id, or a tgid (its leader). None = no such task.
+fn sched_target(pid: u64) -> Option<usize> {
+    if pid == 0 {
+        return Some(current_task_id());
+    }
+    let flags = SCHED_LOCK.lock();
+    let mut found = None;
+    unsafe {
+        let tasks = &*ptr::addr_of!(TASKS);
+        if (pid as usize) < MAX_TASKS && tasks[pid as usize].is_some() {
+            found = Some(pid as usize);
+        } else {
+            for t in tasks.iter().flatten() {
+                if t.tgid as u64 == pid && t.id == t.tgid {
+                    found = Some(t.id);
+                    break;
+                }
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    found
+}
+
+/// Ask a CPU to re-evaluate scheduling at its next tick (used
+/// after renice/affinity changes target a task running there).
+fn kick_cpu(cpu: usize) {
+    if apic_mode() && cpu != cpu_id() && cpu < cpu_count()
+        && percpu(cpu).online.load(Ordering::Relaxed)
+    {
+        lapic_send_ipi(
+            Some(percpu(cpu).apic_id.load(Ordering::Relaxed)),
+            VEC_RESCHED_IPI,
+            0,
+        );
+    }
+}
+
+/// getpriority(which, who): Linux returns 20-nice (1..40) so
+/// libc can tell a -1 nice from an error; musl converts back.
+fn linux_getpriority(which: u64, who: u64) -> i64 {
+    if which != 0 {
+        return ERR_EINVAL; // PRIO_PGRP / PRIO_USER: no groups/uids yet
+    }
+    match sched_target(who) {
+        Some(id) => {
+            let flags = SCHED_LOCK.lock();
+            let nice = unsafe {
+                match &(*ptr::addr_of!(TASKS))[id] {
+                    Some(t) => Some(t.nice),
+                    None => None,
+                }
+            };
+            SCHED_LOCK.unlock(flags);
+            match nice {
+                Some(n) => 20 - n as i64,
+                None => ERR_ESRCH,
+            }
+        }
+        None => ERR_ESRCH,
+    }
+}
+
+/// setpriority(which, who, prio): prio is clamped to -20..19,
+/// like Linux.
+fn linux_setpriority(which: u64, who: u64, prio: i64) -> i64 {
+    if which != 0 {
+        return ERR_EINVAL;
+    }
+    let id = match sched_target(who) {
+        Some(id) => id,
+        None => return ERR_ESRCH,
+    };
+    let (cpu, running) = {
+        let flags = SCHED_LOCK.lock();
+        let out = unsafe {
+            match &mut (*ptr::addr_of_mut!(TASKS))[id] {
+                Some(t) => {
+                    t.nice = (prio as i32).clamp(-20, 19);
+                    (t.cpu, t.state == TaskState::Running)
+                }
+                None => (-1, false),
+            }
+        };
+        SCHED_LOCK.unlock(flags);
+        out
+    };
+    kick_idle_cpus();
+    if running && cpu >= 0 {
+        kick_cpu(cpu as usize);
+    }
+    0
+}
+
+/// sched_setscheduler(pid, policy, param) and sched_setparam
+/// (set_policy=false keeps the current policy). param is
+/// struct sched_param { int sched_priority; }.
+fn linux_sched_setscheduler(pid: u64, policy: u64, param_ptr: u64, set_policy: bool) -> i64 {
+    let mut raw = [0u8; 4];
+    if !copy_from_user(&mut raw, param_ptr, 4) {
+        return ERR_EFAULT;
+    }
+    let prio = i32::from_le_bytes(raw);
+    let id = match sched_target(pid) {
+        Some(id) => id,
+        None => return ERR_ESRCH,
+    };
+    // Map the requested policy; IDLE also drops nice to 19.
+    let (new_policy, idle_nice) = if set_policy {
+        match policy {
+            0 | 3 => (SCHED_OTHER, false), // OTHER / BATCH
+            1 => (SCHED_FIFO, false),
+            2 => (SCHED_RR, false),
+            5 => (SCHED_OTHER, true), // IDLE
+            _ => return ERR_EINVAL,   // DEADLINE and unknowns
+        }
+    } else {
+        (u8::MAX, false) // keep current, resolved under the lock
+    };
+    let flags = SCHED_LOCK.lock();
+    let result = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[id] {
+            Some(t) => {
+                let eff_policy = if set_policy { new_policy } else { t.policy };
+                let valid = if eff_policy == SCHED_OTHER {
+                    prio == 0
+                } else {
+                    (1..=99).contains(&prio)
+                };
+                if !valid {
+                    ERR_EINVAL
+                } else {
+                    t.policy = eff_policy;
+                    t.rt_prio = if eff_policy == SCHED_OTHER { 0 } else { prio as u8 };
+                    if idle_nice {
+                        t.nice = 19;
+                    }
+                    // Entering OTHER (or changing class) starts
+                    // at the vruntime floor, not wherever the
+                    // task left off in another class.
+                    if eff_policy == SCHED_OTHER {
+                        t.vruntime = t
+                            .vruntime
+                            .max(MIN_VRUNTIME.load(Ordering::Relaxed));
+                    }
+                    0
+                }
+            }
+            None => ERR_ESRCH,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    if result == 0 {
+        kick_idle_cpus();
+    }
+    result
+}
+
+fn linux_sched_getscheduler(pid: u64) -> i64 {
+    match sched_target(pid) {
+        Some(id) => {
+            let flags = SCHED_LOCK.lock();
+            let out = unsafe {
+                match &(*ptr::addr_of!(TASKS))[id] {
+                    Some(t) => t.policy as i64,
+                    None => ERR_ESRCH,
+                }
+            };
+            SCHED_LOCK.unlock(flags);
+            out
+        }
+        None => ERR_ESRCH,
+    }
+}
+
+/// sched_setattr(pid, attr, flags): the interface musl's
+/// pthread actually uses (musl stubs sched_setscheduler as
+/// ENOSYS). struct sched_attr: u32 size, u32 policy, u64 flags,
+/// i32 nice, u32 priority, then DEADLINE fields we reject.
+fn linux_sched_setattr(pid: u64, attr_ptr: u64, flags: u64) -> i64 {
+    if flags != 0 {
+        return ERR_EINVAL;
+    }
+    let mut raw = [0u8; 24];
+    if !copy_from_user(&mut raw, attr_ptr, 24) {
+        return ERR_EFAULT;
+    }
+    let size = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    if size < 24 {
+        return ERR_EINVAL;
+    }
+    let policy = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let attr_flags = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if attr_flags != 0 {
+        return ERR_EINVAL; // no RESET_ON_FORK/RECLAIM/etc.
+    }
+    let nice = i32::from_le_bytes(raw[16..20].try_into().unwrap());
+    let prio = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as i32;
+    let id = match sched_target(pid) {
+        Some(id) => id,
+        None => return ERR_ESRCH,
+    };
+    let (new_policy, idle_nice) = match policy {
+        0 | 3 => (SCHED_OTHER, false),
+        1 => (SCHED_FIFO, false),
+        2 => (SCHED_RR, false),
+        5 => (SCHED_OTHER, true),
+        _ => return ERR_EINVAL,
+    };
+    let valid = if new_policy == SCHED_OTHER {
+        prio == 0
+    } else {
+        (1..=99).contains(&prio)
+    };
+    if !valid || !(-20..=19).contains(&nice) {
+        return ERR_EINVAL;
+    }
+    let flags = SCHED_LOCK.lock();
+    let result = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[id] {
+            Some(t) => {
+                t.policy = new_policy;
+                t.rt_prio = if new_policy == SCHED_OTHER {
+                    0
+                } else {
+                    prio as u8
+                };
+                t.nice = if idle_nice { 19 } else { nice };
+                if new_policy == SCHED_OTHER {
+                    t.vruntime = t
+                        .vruntime
+                        .max(MIN_VRUNTIME.load(Ordering::Relaxed));
+                }
+                0
+            }
+            None => ERR_ESRCH,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    if result == 0 {
+        kick_idle_cpus();
+    }
+    result
+}
+
+/// sched_getattr(pid, attr, size, flags).
+fn linux_sched_getattr(pid: u64, attr_ptr: u64, size: u64, flags: u64) -> i64 {
+    if flags != 0 || size < 24 {
+        return ERR_EINVAL;
+    }
+    let id = match sched_target(pid) {
+        Some(id) => id,
+        None => return ERR_ESRCH,
+    };
+    let f = SCHED_LOCK.lock();
+    let fields = unsafe {
+        (*ptr::addr_of_mut!(TASKS))[id]
+            .as_ref()
+            .map(|t| (t.policy, t.nice, t.rt_prio))
+    };
+    SCHED_LOCK.unlock(f);
+    let (policy, nice, rt_prio) = match fields {
+        Some(v) => v,
+        None => return ERR_ESRCH,
+    };
+    let mut raw = [0u8; 48];
+    raw[0..4].copy_from_slice(&48u32.to_le_bytes());
+    raw[4..8].copy_from_slice(&(policy as u32).to_le_bytes());
+    raw[16..20].copy_from_slice(&nice.to_le_bytes());
+    raw[20..24].copy_from_slice(&(rt_prio as u32).to_le_bytes());
+    let n = (size as usize).min(48);
+    if copy_to_user(attr_ptr, &raw[..n]) {
+        0
+    } else {
+        ERR_EFAULT
+    }
+}
+
+fn linux_sched_getparam(pid: u64, param_ptr: u64) -> i64 {
+    let id = match sched_target(pid) {
+        Some(id) => id,
+        None => return ERR_ESRCH,
+    };
+    let flags = SCHED_LOCK.lock();
+    let prio = unsafe {
+        match &(*ptr::addr_of!(TASKS))[id] {
+            Some(t) => Some(t.rt_prio as i32),
+            None => None,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    match prio {
+        Some(p) => {
+            if copy_to_user(param_ptr, &p.to_le_bytes()) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        None => ERR_ESRCH,
+    }
+}
+
+/// sched_setaffinity(pid, size, mask): the mask must name at
+/// least one online CPU. Setting your own mask to exclude the
+/// current CPU migrates you at the next scheduling point.
+fn linux_sched_setaffinity(pid: u64, size: u64, mask_ptr: u64) -> i64 {
+    if size == 0 {
+        return ERR_EINVAL;
+    }
+    let id = match sched_target(pid) {
+        Some(id) => id,
+        None => return ERR_ESRCH,
+    };
+    let mut raw = [0u8; 8];
+    let n = (size as usize).min(8);
+    if !copy_from_user(&mut raw[..n], mask_ptr, n) {
+        return ERR_EFAULT;
+    }
+    let online_mask: u64 = if cpu_count() >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << cpu_count()) - 1
+    };
+    let mask = u64::from_le_bytes(raw) & online_mask;
+    if mask == 0 {
+        return ERR_EINVAL;
+    }
+    let (cpu, running) = {
+        let flags = SCHED_LOCK.lock();
+        let out = unsafe {
+            match &mut (*ptr::addr_of_mut!(TASKS))[id] {
+                Some(t) => {
+                    t.affinity = mask;
+                    (t.cpu, t.state == TaskState::Running)
+                }
+                None => (-1, false),
+            }
+        };
+        SCHED_LOCK.unlock(flags);
+        out
+    };
+    kick_idle_cpus();
+    if id == current_task_id() && mask & (1u64 << cpu_id()) == 0 {
+        yield_now(); // migrate off this CPU now
+    } else if running && cpu >= 0 {
+        kick_cpu(cpu as usize);
+    }
+    0
+}
+
+fn linux_sched_getaffinity(pid: u64, size: u64, mask_ptr: u64) -> i64 {
+    let id = match sched_target(pid) {
+        Some(id) => id,
+        None => return ERR_ESRCH,
+    };
+    let bytes = ((cpu_count() + 7) / 8).max(1);
+    if (size as usize) < bytes {
+        return ERR_EINVAL;
+    }
+    let flags = SCHED_LOCK.lock();
+    let mask = unsafe {
+        match &(*ptr::addr_of!(TASKS))[id] {
+            Some(t) => Some(t.affinity & online_mask()),
+            None => None,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    match mask {
+        Some(m) => {
+            // Zero-fill the whole user cpu_set_t (musl passes
+            // 128 bytes) so CPU_COUNT sees no stack garbage.
+            let mut buf = [0u8; 128];
+            buf[..8].copy_from_slice(&m.to_le_bytes());
+            let n = (size as usize).min(128);
+            if copy_to_user(mask_ptr, &buf[..n]) {
+                bytes as i64
+            } else {
+                ERR_EFAULT
+            }
+        }
+        None => ERR_ESRCH,
+    }
+}
+
+/// Kernel-shell `nice <n> <id>` / priodemo support.
+pub fn set_task_nice(id: usize, nice: i32) -> bool {
+    let flags = SCHED_LOCK.lock();
+    let ok = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[id.min(MAX_TASKS - 1)] {
+            Some(t) if t.id == id && !t.is_idle => {
+                t.nice = nice.clamp(-20, 19);
+                true
+            }
+            _ => false,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    if ok {
+        kick_idle_cpus();
+    }
+    ok
+}
+
+/// Kernel-shell priodemo support: pin a task to a CPU mask.
+pub fn set_task_affinity(id: usize, mask: u64) -> bool {
+    let online_mask: u64 = (1u64 << cpu_count().min(63)) - 1;
+    let mask = mask & online_mask;
+    if mask == 0 {
+        return false;
+    }
+    let flags = SCHED_LOCK.lock();
+    let ok = unsafe {
+        match &mut (*ptr::addr_of_mut!(TASKS))[id.min(MAX_TASKS - 1)] {
+            Some(t) if t.id == id && !t.is_idle => {
+                t.affinity = mask;
+                true
+            }
+            _ => false,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    if ok {
+        kick_idle_cpus();
+    }
+    ok
+}
+
 fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
     let (a, b, c, d, e, g) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
     // A sibling thread's exit_group/exec kills us here if we were
@@ -8636,8 +9697,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.17.0",
-                "MuseOS 0.17.0 musl+net+smp+pthread+dynlink+cwd+spawn",
+                "0.18.0",
+                "MuseOS 0.18.0 higher-half+priority musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -8851,27 +9912,38 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                 _ => ERR_ENOSYS,
             }
         }
-        203 => 0, // sched_setaffinity: accepted, not enforced
-        204 => {
-            // sched_getaffinity(pid, size, mask): report online CPUs.
-            if b == 0 {
-                return ERR_EINVAL;
-            }
-            let n = cpu_count();
-            let bytes = ((n + 7) / 8).max(1);
-            if (b as usize) < bytes {
-                return ERR_EINVAL;
-            }
-            let mut mask = [0u8; 8];
-            for i in 0..n.min(64) {
-                mask[i / 8] |= 1 << (i % 8);
-            }
-            if copy_to_user(c, &mask[..bytes]) {
-                bytes as i64
+        140 => linux_getpriority(a, b),             // getpriority
+        141 => linux_setpriority(a, b, c as i64),   // setpriority
+        142 => linux_sched_setscheduler(a, 0, b, false), // sched_setparam
+        143 => linux_sched_getparam(a, b),          // sched_getparam
+        144 => linux_sched_setscheduler(a, b, c, true), // sched_setscheduler
+        145 => linux_sched_getscheduler(a),         // sched_getscheduler
+        146 => match a {
+            // sched_get_priority_max
+            1 | 2 => 99,
+            0 | 3 | 5 => 0,
+            _ => ERR_EINVAL,
+        },
+        147 => match a {
+            // sched_get_priority_min
+            1 | 2 => 1,
+            0 | 3 | 5 => 0,
+            _ => ERR_EINVAL,
+        },
+        148 => {
+            // sched_rr_get_interval(pid, timespec*): our RR quantum.
+            let mut buf = [0u8; 16];
+            buf[8..16].copy_from_slice(&((QUANTUM_TICKS * 10_000_000) as i64).to_le_bytes());
+            if copy_to_user(b, &buf) {
+                0
             } else {
                 ERR_EFAULT
             }
         }
+        203 => linux_sched_setaffinity(a, b, c),    // sched_setaffinity
+        204 => linux_sched_getaffinity(a, b, c),    // sched_getaffinity
+        314 => linux_sched_setattr(a, b, c),        // sched_setattr
+        315 => linux_sched_getattr(a, b, c, d),     // sched_getattr
         217 => linux_getdents64(a, b, c),            // getdents64
         218 => {
             // set_tid_address(clear_tid): on thread exit the kernel
@@ -9023,6 +10095,8 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_RENAME => linux_rename_at(AT_FDCWD, f.rdi, AT_FDCWD, f.rsi, 0),
         SYS_SYMLINK => linux_symlink_at(f.rdi, AT_FDCWD, f.rsi),
         SYS_READLINK => linux_readlink_at(AT_FDCWD, f.rdi, f.rsi, f.rdx),
+        SYS_SETPRIORITY => linux_setpriority(0, 0, f.rdi as i64),
+        SYS_GETPRIORITY => current_task_field(|t| t.nice as i64).unwrap_or(0),
         SYS_CHDIR => sys_chdir(f.rdi),
         SYS_GETCWD => sys_getcwd(f.rdi, f.rsi, false),
         SYS_FCHDIR => sys_fchdir(f.rdi),
@@ -9115,7 +10189,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
 /// Allocate one zeroed frame and record ownership in `frames`.
 fn user_alloc_frame(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
     let f = alloc_frames(1)?;
-    unsafe { ptr::write_bytes(f as *mut u8, 0, FRAME_SIZE as usize) };
+    unsafe { ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, FRAME_SIZE as usize) };
     frames.push(f);
     Some(f)
 }
@@ -9139,7 +10213,7 @@ fn map_user_page(
     for level in 0..3 {
         let shift = 39 - level * 9;
         let idx = ((va >> shift) & 511) as usize;
-        let entry = unsafe { &mut *(table as *mut u64).add(idx) };
+        let entry = unsafe { &mut *(phys_to_virt(table) as *mut u64).add(idx) };
         if *entry & PTE_P == 0 {
             let child = user_alloc_frame(frames)?;
             *entry = child | PTE_P | PTE_W | PTE_U;
@@ -9151,7 +10225,7 @@ fn map_user_page(
             table = *entry & PTE_ADDR;
         }
     }
-    let leaf = unsafe { &mut *(table as *mut u64).add(((va >> 12) & 511) as usize) };
+    let leaf = unsafe { &mut *(phys_to_virt(table) as *mut u64).add(((va >> 12) & 511) as usize) };
     if *leaf & PTE_P != 0 {
         return None; // already mapped
     }
@@ -9165,13 +10239,13 @@ fn unmap_user_page(pml4: u64, va: u64) -> Option<u64> {
     for level in 0..3 {
         let shift = 39 - level * 9;
         let idx = ((va >> shift) & 511) as usize;
-        let entry = unsafe { *(table as *const u64).add(idx) };
+        let entry = unsafe { *(phys_to_virt(table) as *const u64).add(idx) };
         if entry & PTE_P == 0 || entry & PTE_PS != 0 || entry & PTE_U == 0 {
             return None;
         }
         table = entry & PTE_ADDR;
     }
-    let leaf = unsafe { &mut *(table as *mut u64).add(((va >> 12) & 511) as usize) };
+    let leaf = unsafe { &mut *(phys_to_virt(table) as *mut u64).add(((va >> 12) & 511) as usize) };
     if *leaf & PTE_P == 0 {
         return None;
     }
@@ -9185,8 +10259,13 @@ fn unmap_user_page(pml4: u64, va: u64) -> Option<u64> {
     Some(frame)
 }
 
-/// Fresh user PML4: kernel mappings cloned supervisor-only, user
-/// subtree created on demand by map_user_page.
+/// Fresh user PML4: the kernel half (direct map + image alias,
+/// PML4[256..512]) is shared supervisor-only, the user half
+/// starts empty and is created on demand by map_user_page. The
+/// kernel half entries are copied, not shared as a table, so a
+/// later kernel-table change (trampoline pages) does not appear
+/// in existing user spaces — it does not need to: trampoline
+/// pages are only for AP bring-up on the kernel CR3.
 fn new_user_pml4(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
     let kcr3 = kernel_cr3();
     if kcr3 == 0 {
@@ -9194,10 +10273,14 @@ fn new_user_pml4(frames: &mut alloc::vec::Vec<u64>) -> Option<u64> {
     }
     let pml4 = user_alloc_frame(frames)?;
     unsafe {
-        ptr::copy_nonoverlapping(kcr3 as *const u64, pml4 as *mut u64, 512);
-        // The cloned PML4[1] (if any) would be a supervisor subtree;
-        // user pages live under PML4[1], so start it empty.
-        *(pml4 as *mut u64).add(1) = 0;
+        // Copy only the kernel half; the frame starts zeroed, so
+        // the user half (including PML4[1], the user window) is
+        // empty. No identity mappings exist to clone any more.
+        ptr::copy_nonoverlapping(
+            (phys_to_virt(kcr3) as *const u64).add(256),
+            (phys_to_virt(pml4) as *mut u64).add(256),
+            256,
+        );
     }
     Some(pml4)
 }
@@ -9231,10 +10314,10 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
         map_user_page(pml4, USER_CODE_VA, code_frame, 0, frames)?; // R-X
         let stack = map_user_stack(pml4, frames)?;
         unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), code_frame as *mut u8, code.len());
+            ptr::copy_nonoverlapping(code.as_ptr(), phys_to_virt(code_frame) as *mut u8, code.len());
             // Sentinel return address at the very top of the stack:
             // a stray `ret` jumps to 0 and faults in ring 3.
-            *((stack[USER_STACK_PAGES as usize - 1] + FRAME_SIZE - 8) as *mut u64) = 0;
+            *(phys_to_virt(stack[USER_STACK_PAGES as usize - 1] + FRAME_SIZE - 8) as *mut u64) = 0;
         }
         Some(UserSpace {
             cr3: pml4,
@@ -9344,7 +10427,7 @@ fn map_elf_segments(
                     unsafe {
                         ptr::copy_nonoverlapping(
                             bytes.as_ptr().add(src),
-                            dst as *mut u8,
+                            phys_to_virt(dst) as *mut u8,
                             len,
                         );
                     }
@@ -9435,7 +10518,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.17",
+                "MUSEOS=0.18",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
@@ -9458,7 +10541,7 @@ fn build_elf_space(
                 unsafe {
                     ptr::copy_nonoverlapping(
                         data.as_ptr().add(done),
-                        (frame as *mut u8).add(off),
+                        (phys_to_virt(frame) as *mut u8).add(off),
                         n,
                     );
                 }
@@ -9811,7 +10894,7 @@ fn sys_mmap_at(
                         unsafe {
                             ptr::copy_nonoverlapping(
                                 data.as_ptr().add(off),
-                                f as *mut u8,
+                                phys_to_virt(f) as *mut u8,
                                 n,
                             );
                         }
@@ -9929,11 +11012,12 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
         let mut table = cr3;
         for level in 0..3 {
             let shift = 39 - level * 9;
-            let entry =
-                unsafe { *(table as *const u64).add(((va >> shift) & 511) as usize) };
+            let entry = unsafe {
+                *(phys_to_virt(table) as *const u64).add(((va >> shift) & 511) as usize)
+            };
             table = entry & PTE_ADDR;
         }
-        let leaf = unsafe { &mut *(table as *mut u64).add(((va >> 12) & 511) as usize) };
+        let leaf = unsafe { &mut *(phys_to_virt(table) as *mut u64).add(((va >> 12) & 511) as usize) };
         *leaf &= !(PTE_W | PTE_NX);
         if prot & 2 != 0 {
             *leaf |= PTE_W;
@@ -10309,7 +11393,19 @@ global_asm!(
 // Kernel initialisation (called after ExitBootServices, interrupts off)
 // ---------------------------------------------------------------------------
 
-pub fn init(info: BootInfo) {
+/// Kernel entry, called once from efi_main after
+/// ExitBootServices, still executing at the firmware load address
+/// on the firmware stack. Sets up the frame allocator, builds the
+/// higher-half page tables, re-applies the PE relocations with
+/// the alias delta and jumps to kernel_init_high at the high
+/// image alias on a fresh kernel stack. Never returns: the
+/// loader stack and its low return addresses are abandoned (the
+/// shell loop lives in crate::shell_main, reached from
+/// kernel_init_high). If the transition is impossible (malformed
+/// image, 5-level paging), kernel_init_high runs directly at the
+/// load address on firmware tables, as before 0.18.0.
+pub fn init(info: BootInfo) -> ! {
+    cli();
     unsafe {
         *ptr::addr_of_mut!(BOOT_INFO) = info;
     }
@@ -10322,18 +11418,81 @@ pub fn init(info: BootInfo) {
         info.rsdp
     );
 
-    init_gdt(0);
-    crate::klog!("[kernel] GDT loaded (kcode=0x08 kdata=0x10 udata=0x18 ucode=0x20 TSS=0x28, IST1 for #DF)");
-
-    init_idt();
-    crate::klog!("[kernel] IDT loaded (exceptions + IRQ 32..47)");
-
     init_frame_allocator(info);
     crate::klog!(
         "[kernel] frame allocator: {} free / {} usable frames (4 KiB)",
         free_frames(),
         total_frames()
     );
+
+    match prepare_transition(info) {
+        Some(trans) => {
+            // From apply_relocations on, every absolute pointer
+            // in the image points at the high alias. Nothing
+            // between here and the jump may dereference one:
+            // only stack locals and RIP-relative statics.
+            let applied = unsafe { apply_relocations(&trans.image, trans.delta) };
+            let applied = match applied {
+                Some(n) => n,
+                None => {
+                    // The directory was validated up front, so
+                    // this is unreachable in practice; there is
+                    // no safe way back (some pointers may already
+                    // be shifted), so stop loudly on serial.
+                    serial_write_str("[kernel] FATAL: relocation pass failed mid-transition\n");
+                    loop {
+                        hlt();
+                    }
+                }
+            };
+            TRANSITION_RELOCS.store(applied, Ordering::Relaxed);
+            PHYS_OFFSET_ACTIVE.store(true, Ordering::Relaxed);
+            let target = (kernel_init_high as *const () as u64).wrapping_add(trans.delta);
+            let stack_top =
+                (ptr::addr_of!(KERNEL_STACK) as u64).wrapping_add(trans.delta) + 16384;
+            // Switch to the high kernel stack and call the high
+            // alias of kernel_init_high. The pushed return
+            // address is never used (it does not return).
+            unsafe {
+                core::arch::asm!(
+                    "mov rsp, {stack}",
+                    "call {target}",
+                    "cli",
+                    "2: hlt",
+                    "jmp 2b",
+                    stack = in(reg) stack_top,
+                    target = in(reg) target,
+                    options(noreturn)
+                );
+            }
+        }
+        None => kernel_init_high(),
+    }
+}
+
+/// Second half of kernel bring-up. Normally entered at the high
+/// image alias (higher_half() true, identity mapping still
+/// present); in the firmware-tables fallback it runs at the load
+/// address instead. Either way it finishes bring-up and enters
+/// the shell; never returns.
+fn kernel_init_high() -> ! {
+    if higher_half() {
+        // The framebuffer pointer was captured by the loader
+        // phase as a physical address; move it into the direct
+        // map before anything draws (including fatal_screen).
+        crate::relocate_framebuffer();
+    }
+    init_gdt(0);
+    crate::klog!("[kernel] GDT loaded (kcode=0x08 kdata=0x10 udata=0x18 ucode=0x20 TSS=0x28, IST1 for #DF)");
+
+    init_idt();
+    crate::klog!("[kernel] IDT loaded (exceptions + IRQ 32..47)");
+
+    if higher_half() {
+        // GDT/IDT now point at high addresses, so the identity
+        // half can go. From here every kernel VA is high.
+        drop_identity_mapping();
+    }
 
     if init_heap() {
         crate::klog!(
@@ -10344,8 +11503,7 @@ pub fn init(info: BootInfo) {
         crate::klog!("[kernel] WARNING: heap allocation failed");
     }
 
-    init_paging(info);
-
+    let info = boot_info();
     // ACPI MADT: enumerate CPUs / LAPIC / IOAPIC. On failure the
     // kernel stays in the pre-0.13 PIC+PIT single-CPU mode.
     let have_apic = acpi_parse_madt(info.rsdp);
@@ -10390,6 +11548,23 @@ pub fn init(info: BootInfo) {
             if ioapic_ok { "masked off" } else { "kept for IRQ1/12" }
         );
     } else {
+        // Calibrate TSC against PIT ticks for vruntime charging.
+        let start = ticks();
+        let tsc_start = rdtsc();
+        sti();
+        let mut spins = 0u64;
+        while ticks() < start + 5 {
+            spins += 1;
+            if spins > 2_000_000_000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        cli();
+        let elapsed = rdtsc().wrapping_sub(tsc_start);
+        if ticks() >= start + 5 && elapsed > 0 {
+            TSC_PER_TICK.store((elapsed / 5).max(1), Ordering::Relaxed);
+        }
         crate::klog!(
             "[kernel] no usable MADT/LAPIC: PIC+PIT single-CPU fallback"
         );
@@ -10408,5 +11583,6 @@ pub fn init(info: BootInfo) {
         "[kernel] interrupts enabled (sti) - kernel is live on {} CPU(s)",
         online_cpus()
     );
-}
 
+    crate::shell_main()
+}

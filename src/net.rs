@@ -23,7 +23,9 @@
 //! - Without a virtio-net device the stack stays disabled and the
 //!   rest of the system is unaffected.
 
-use crate::kernel::{alloc_frames, inb, inw, outb, outw, sleep_ms, ticks, SpinLock};
+use crate::kernel::{
+    alloc_frames, inb, inw, outb, outw, phys_to_virt, sleep_ms, ticks, SpinLock,
+};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -240,7 +242,7 @@ struct VirtQueue {
 impl VirtQueue {
     fn put_desc(&self, i: usize, addr: u64, len: u32, flags: u16, next: u16) {
         unsafe {
-            let d = (self.desc as *mut u8).add(i * 16);
+            let d = (phys_to_virt(self.desc) as *mut u8).add(i * 16);
             ptr::write_unaligned(d as *mut u64, addr);
             ptr::write_unaligned(d.add(8) as *mut u32, len);
             ptr::write_unaligned(d.add(12) as *mut u16, flags);
@@ -251,7 +253,7 @@ impl VirtQueue {
     /// Publish descriptor `head` on the available ring.
     fn submit(&mut self, head: u16) {
         unsafe {
-            let avail = self.avail as *mut u8;
+            let avail = phys_to_virt(self.avail) as *mut u8;
             ptr::write_unaligned(avail as *mut u16, 1); // flags: no interrupts
             let slot = (self.avail_idx % self.queue_size) as usize;
             ptr::write_unaligned(avail.add(4 + slot * 2) as *mut u16, head);
@@ -264,13 +266,13 @@ impl VirtQueue {
 
     /// Pop one used entry: (descriptor id, bytes written by device).
     fn poll_used(&mut self) -> Option<(u16, u32)> {
-        let used_idx = unsafe { ptr::read_volatile((self.used + 2) as *const u16) };
+        let used_idx = unsafe { ptr::read_volatile(phys_to_virt(self.used + 2) as *const u16) };
         if used_idx == self.used_idx {
             return None;
         }
         let slot = (self.used_idx % self.queue_size) as usize;
         let (id, len) = unsafe {
-            let e = (self.used as *const u8).add(4 + slot * 8);
+            let e = (phys_to_virt(self.used) as *const u8).add(4 + slot * 8);
             (
                 ptr::read_unaligned(e as *const u32) as u16,
                 ptr::read_unaligned(e.add(4) as *const u32),
@@ -323,7 +325,7 @@ impl VirtioNet {
             return false;
         }
         unsafe {
-            let buf = self.tx_buf as *mut u8;
+            let buf = phys_to_virt(self.tx_buf) as *mut u8;
             ptr::write_bytes(buf, 0, NET_HDR_LEN); // no offloads
             ptr::copy_nonoverlapping(frame.as_ptr(), buf.add(NET_HDR_LEN), frame.len());
         }
@@ -370,7 +372,7 @@ fn setup_queue(dev: &VirtioNet, index: u16) -> Result<VirtQueue, &'static str> {
     let used_bytes = 6 + 8 * qsize as u64;
     let pages = ((used_off + used_bytes + 4095) / 4096) as usize;
     let vring = alloc_frames(pages).ok_or("out of frames for virtqueue")?;
-    unsafe { ptr::write_bytes(vring as *mut u8, 0, pages * 4096) };
+    unsafe { ptr::write_bytes(phys_to_virt(vring) as *mut u8, 0, pages * 4096) };
     dev.set_reg32(0x08, (vring >> 12) as u32); // QUEUE_PFN
     Ok(VirtQueue {
         queue_size: qsize,
@@ -453,8 +455,8 @@ fn virtio_net_init(bus: u8, dev: u8, func: u8) -> Result<VirtioNet, &'static str
     nic.rx_bufs = alloc_frames(RX_BUFS * RX_BUF_LEN / 4096).ok_or("out of frames for RX")?;
     nic.tx_buf = alloc_frames(1).ok_or("out of frames for TX")?;
     unsafe {
-        ptr::write_bytes(nic.rx_bufs as *mut u8, 0, RX_BUFS * RX_BUF_LEN);
-        ptr::write_bytes(nic.tx_buf as *mut u8, 0, 4096);
+        ptr::write_bytes(phys_to_virt(nic.rx_bufs) as *mut u8, 0, RX_BUFS * RX_BUF_LEN);
+        ptr::write_bytes(phys_to_virt(nic.tx_buf) as *mut u8, 0, 4096);
     }
     for id in 0..RX_BUFS as u16 {
         nic.post_rx(id);
@@ -813,7 +815,7 @@ impl NetState {
                         let len = len as usize;
                         let mut frame = Vec::new();
                         if len > NET_HDR_LEN && len <= RX_BUF_LEN && (id as usize) < RX_BUFS {
-                            let start = dev.rx_bufs as usize
+                            let start = phys_to_virt(dev.rx_bufs) as usize
                                 + id as usize * RX_BUF_LEN
                                 + NET_HDR_LEN;
                             let payload = len - NET_HDR_LEN;

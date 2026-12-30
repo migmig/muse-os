@@ -1,4 +1,4 @@
-# MuseOS 0.17.0 — Rust로 만든 진짜 커널
+# MuseOS 0.18.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -28,11 +28,12 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    렌더링은 배경 캐시 + 백버퍼 합성 + 더티 영역 blit이고, 커서는
    아래 픽셀을 저장/복원해 전체 화면을 다시 그리지 않습니다.
    작업 표시줄에는 창 버튼과 업타임이 매초 갱신됩니다.
-4. **스케줄러 (SMP)**: 셸 자체가 태스크 0인 선점형 스케줄러가 모든
-   온라인 CPU에서 돕니다. 전역 라운드로빈 런큐 하나를 스핀락으로
-   보호하는 방식이라(코어 ≤16, 태스크 ≤32에서는 락이 병목이 아님)
-   마이그레이션과 부하 분산이 공짜로 따라옵니다. 각 CPU의 APIC
-   타이머가 5틱(50ms) 퀀텀마다 강제 전환하고, 전역 틱 전진과
+4. **스케줄러 (SMP, 우선순위)**: 셸 자체가 태스크 0인 선점형
+   스케줄러가 모든 온라인 CPU에서 돕니다. 전역 런큐 하나를
+   스핀락으로 보호하는 방식이라(코어 ≤16, 태스크 ≤32에서는
+   락이 병목이 아님) 마이그레이션은 공짜지만, 부하 분산은
+   없습니다(16번의 우선순위 정책 참고). 각 CPU의 APIC
+   타이머(100Hz)가 우선순위에 따라 강제 전환하고, 전역 틱 전진과
    sleeper 깨우기는 BSP만 맡은 뒤 유휴 CPU에 reschedule IPI를
    보냅니다. 태스크마다 32KiB 전용 커널 스택, `sleep`/`yield`/`kill`
    지원, CPU마다 고정된 idle 태스크가 `hlt`로 쉽니다. 컨텍스트
@@ -187,7 +188,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    디렉터리만, 아니면 ENOTEMPTY)도 생겼습니다. cwd는 fork로
    상속되고 exec에서 유지되며 스레드가 공유합니다(CLONE_FS).
    execve의 envp는 실제로 전달됩니다: 호출자 변수가 키별로
-   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.17,
+   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.18,
    LD_LIBRARY_PATH=/lib로 채우는 병합 규칙입니다(빈 값도
    "설정됨"으로 쳐서 LD_LIBRARY_PATH=면 ld-musl 기본 경로만
    사용). 상한은 argv 16개, env 32개·개당 512바이트,
@@ -255,12 +256,85 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 ![MuseOS spawn 화면](boot-screenshot-spawn.png)
 
+16. **커널 고위 주소 매핑 + 우선순위 스케줄링**: 커널이 더 이상
+   identity 매핑(물리=가상)으로 돌지 않습니다. 주소 레이아웃은
+   유저 윈도우 `0x8000000000`(32MiB, PML4[1]) /
+   **direct map** `0xffff800000000000` + 물리 주소(RAM 전체와
+   저위 4GiB MMIO·ACPI·LAPIC/IOAPIC, 프레임버퍼까지 2MiB
+   페이지 RW+NX, 물리 0페이지는 미매핑) /
+   **커널 이미지 별칭** `0xffffffff80000000`(PML4[511], PE
+   섹션별 W^X)입니다. 부팅 시 로더가 페이지 테이블을 만들고
+   PE 베이스 재배치(DIR64)를 별칭 주소로 다시 적용한 뒤
+   (QEMU 기준 약 738개) 고위 스택으로 전환해 identity 매핑을
+   완전히 버립니다. 이후 모든 물리 주소 접근은
+   `phys_to_virt`/`virt_to_phys` 한 쌍으로 일원화됩니다:
+   프레임 할당자, 페이지 테이블 조작(엔트리와 CR3는 물리 주소
+   유지), virtio 디스크립터·링·DMA 버퍼(디바이스에는 물리
+   주소, CPU는 direct map으로 접근), LAPIC/IOAPIC MMIO, ACPI
+   테이블, 프레임버퍼, 힙, 태스크 커널 스택, fork 주소 공간
+   복제, copy_from/to_user가 전부 그렇습니다. 유저 PML4는
+   커널 절반(PML4[256..512], supervisor 전용)만 복제하고
+   identity 매핑은 복제하지 않습니다. direct map 안의 커널
+   이미지 범위도 섹션 권한을 강제해(NX) `.text`의 쓰기·실행
+   별칭이 되지 않습니다. AP 트램펄린만 예외로, 기동 중에만
+   0x8000(RX)/0x9000(RW+NX) identity 페이지를 매핑했다가
+   언맵 + TLB shootdown으로 제거합니다. 재배치 정보가 없거나
+   5단계 페이징이면 경고를 남기고 펌웨어 테이블 identity
+   폴백으로 부팅합니다(이 폴백 경로는 이번 마일스톤에서
+   강제 실행해 검증하지는 못했습니다). `info` 명령이 이미지
+   베이스·direct map 범위·재배치 수를 찍습니다.
+   **우선순위 스케줄링**: 태스크마다 nice(-20..19), 정책
+   (SCHED_OTHER/FIFO/RR), RT 우선순위(1..99), CPU affinity
+   마스크가 있고 fork/clone/exec에서 상속·유지됩니다
+   (vruntime도 상속해, 혼자 돌던 부모를 자식이 굶기거나
+   fork로 공정성 이득을 얻지 못합니다).
+   SCHED_OTHER는 CFS식 가상 런타임(vruntime)입니다: 실제
+   실행 시간을 TSC로 재서 `(1<<20)/weight(nice)` 비율로
+   과금해(Linux 가중치 표; 틱 단위 과금이면 파이프를 폴링
+   하려고 깬 태스크가 10ms를 통째로 청구받아 나중에
+   굶습니다) 가장
+   뒤처진 태스크를 고르므로 nice 가중치 비례로 CPU를 나누고,
+   굶은 태스크는 vruntime이 계속 뒤처져 반드시 다음에
+   선택됩니다(별도 에이징 불필요 — 기아 방지가 구조에
+   내장). 잠에서 깨는 태스크는 최소 vruntime 근처로
+   클램프돼(대략 nice 0 기준 4틱 분량의 신용만) 오래 잔
+   태스크가 CPU를 독점하지 않습니다. SCHED_FIFO/RR은 엄격한
+   우선순위입니다: RT 태스크가 OTHER보다 항상 먼저고, 높은
+   RT 우선순위가 낮은 쪽을 선점하며, RR만 같은 우선순위
+   사이에서 50ms 퀀텀으로 순환합니다(FIFO는 양보할 때까지).
+   우선순위 상속도 RT 스로틀링도 없어서, 폭주하는 FIFO
+   태스크는 낮은 우선순위를 무기한 굶길 수 있습니다(Linux
+   기본 동작과 같은 위험, 문서화된 한계). affinity는 실제로
+   강제됩니다: 마스크 밖 CPU에서는 선택되지 않고, 실행 중인
+   태스크의 마스크를 바꾸면 마이그레이션합니다. Linux
+   레이어에 getpriority/setpriority(20-nice 반환 규칙,
+   PRIO_PROCESS만; 프로세스 그룹/uid가 없어 PRIO_PGRP/
+   PRIO_USER는 EINVAL), sched_setscheduler/getscheduler/
+   setparam/getparam(BATCH는 OTHER로, IDLE은 OTHER+nice 19로
+   매핑, DEADLINE은 EINVAL), sched_get_priority_max/min,
+   sched_rr_get_interval(50ms), sched_setattr/getattr(musl
+   pthread가 실제로 쓰는 경로; musl의 sched_setscheduler
+   래퍼 자체는 ENOSYS 스텁), 강제되는 sched_setaffinity/
+   getaffinity가 생겼습니다. Muse ABI에도 setpriority(43)/
+   getpriority(44)가 있습니다. 커널 셸 `ps`가 NI/POL 열을
+   보여주고, `nice <n> <id>`로 태스크 nice를 바꾸며,
+   `priodemo`가 CPU0에 고정한 nice -5/0/+5 바쁜 태스크
+   3개의 진행 카운터를 비교합니다(가중치 3121:1024:335,
+   이론비 약 9:3:1). 디스크의 `prio`(musl 정적 PIE, 검사
+   28개)가 syscall 표면과 음성 케이스, fork 상속, affinity
+   강제, CPU0 고정 2.5초 점유율 측정, RR이 nice -20
+   OTHER를 굶기는 것까지 셉니다.
+
+![MuseOS prio 화면](boot-screenshot-prio.png)
+
 ## 명령어
 
-`help` `about` `version` `info` `mem`(메모리 맵·프레임 통계)
+`help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
-`ps`(태스크 목록: TGID·상태·실행 CPU·틱·전환 횟수·진행 카운터)
+`ps`(태스크 목록: TGID·상태·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
+`priodemo`(CPU0 고정 nice -5/0/+5 바쁜 태스크 3개 진행량 비교)
+`nice <n> <id>`(태스크 nice 변경, -20..19)
 `cpu`(코어별 APIC ID·현재 태스크·틱·전환·IPI 카운터, 별칭 `smp`)
 `smpdemo`(바쁜 커널 태스크 4개: 병렬 실행 증명)
 `smpuser`(바쁜 링 3 태스크 4개)
@@ -380,6 +454,16 @@ cwd/envp 확인법: `sh` 안에서 `paths`가
 것입니다. 없는 디렉터리 `cd`는 errno를 찍고 cwd를 바꾸지
 않습니다.
 
+우선순위 확인법: 커널 셸에서 `info`로 고위 주소 레이아웃
+(이미지 `0xffffffff80000000`, direct map `0xffff800000000000`,
+identity 제거, 재배치 수)을 확인하고, `priodemo`를 실행하면
+3초 뒤 nice -5/0/+5 진행 카운터가 대략 9:3:1로 갈립니다.
+`ps`의 NI/POL 열과 `nice <n> <id>`도 확인하세요. 유저 셸의
+`prio`는 `prio: PASS 28/28`을 찍고 점유율 카운터
+(nice-5/0/+5)와 RT 카운터(OTHER nice-20 vs RR10)를 함께
+보여줍니다. 카운터는 반복 횟수이며 벽시계 속도 주장이
+아닙니다(QEMU TCG).
+
 ## 시스템 콜 ABI
 
 `syscall` 명령 사용. `rax`=번호, `rdi`/`rsi`/`rdx`=인자,
@@ -428,6 +512,11 @@ cwd/envp 확인법: `sh` 안에서 `paths`가
 | 37 | chdir | path | 0 / -2 ENOENT / -20 ENOTDIR (cwd 기준 상대 경로 가능) |
 | 38 | getcwd | buf, len | cwd 바이트 수(NUL 없음) / -34 ERANGE |
 | 39 | fchdir | fd(디렉터리) | 0 / -9 EBADF / -20 ENOTDIR |
+| 40 | rename | old, new | 0 / -errno (cwd 기준, 링크 자체 대상) |
+| 41 | symlink | target, linkpath | 0 / -errno |
+| 42 | readlink | path, buf, len | 타깃 바이트 수 / -errno |
+| 43 | setpriority | nice | 0 (자기 자신, -20..19로 클램프) |
+| 44 | getpriority | - | 자기 nice |
 
 파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 stdin(키보드,
 블로킹 읽기; 셸과 키보드 링을 공유)/stdout/stderr로 시작합니다.
@@ -470,7 +559,7 @@ clone(CLONE_THREAD = pthread 스레드, SIGCHLD 형태 = fork,
 CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 스택), 그 외 CLONE_VM 단독은 ENOSYS)/fork/vfork/execve(envp 전달·병합,
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.17.0"),
+wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.18.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -485,24 +574,27 @@ gettimeofday/time/clock_gettime/clock_getres(RTC+PIT, 10ms 입자),
 getuid 계열(전부 0), sigaltstack/prctl(무시), arch_prctl(FS),
 futex(실제 대기 큐: WAIT/WAIT_BITSET/WAKE/WAKE_BITSET/
 REQUEUE/CMP_REQUEUE, 타임아웃, private 전용),
-sched_getaffinity/sched_setaffinity(수용만)/getcpu,
+getpriority/setpriority(PRIO_PROCESS만),
+sched_setscheduler/getscheduler/setparam/getparam/
+get_priority_max/min/rr_get_interval, sched_setattr/getattr,
+sched_setaffinity/getaffinity(실제 강제)/getcpu,
 getdents64, set_tid_address(clear+ wake), set_robust_list(수용만),
 prlimit64(스택 32KiB, fd 16개로 정직하게), getrandom(xorshift,
 암호용 아님), /dev/null·/dev/zero, 커널이 현재 네트워크 설정으로
 생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용).
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.17, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.18, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·파일 MAP_SHARED·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
 
-유저 포인터는 페이지 테이블을 직접 걸어 전 구간이 user 페이지인지
-검증한 뒤 물리 주소로 복사합니다. 커널 포인터를 넘기면 폴트가 아니라
--EFAULT가 돌아옵니다.
+유저 포인터는 페이지 테이블을 direct map으로 걸어 전 구간이
+user 페이지인지 검증한 뒤 물리 프레임을 direct map으로 복사합니다.
+커널 포인터를 넘기면 폴트가 아니라 -EFAULT가 돌아옵니다.
 
-유저 주소 공간 (프로세스별 PML4, 커널 매핑은 supervisor 전용으로 복제,
-32MiB 윈도우):
+유저 주소 공간 (프로세스별 PML4, 커널 절반 direct map+이미지
+별칭은 supervisor 전용으로 복제, identity 매핑 없음, 32MiB 윈도우):
 
 - `0x8000000000`~ ELF 세그먼트 (text R-X, rodata R, data/bss RW+NX)
   또는 내장 asm 블롭 코드 페이지 (R-X)
@@ -530,8 +622,15 @@ filesz≤memsz, 정렬 합동, 유저 윈도우 안인지, W+X 세그먼트 거�
 
 ## 메모리 보호
 
-- **자체 4단계 페이지 테이블** (identity 매핑): 커널 이미지는 PE 섹션별로
-  `.text`=R-X, `.rdata`=R, `.data`=RW+NX. 그 외 RAM·프레임버퍼는 RW+NX
+- **자체 4단계 페이지 테이블 + 고위 주소 매핑**: 커널 이미지는
+  `0xffffffff80000000` 별칭에서 PE 섹션별로 `.text`=R-X,
+  `.rdata`=R, `.data`=RW+NX로 실행되고, 물리 메모리는
+  `0xffff800000000000` direct map(RW+NX, 이미지 범위는 섹션
+  권한 강제)으로만 접근합니다. identity 매핑은 전환 직후
+  제거되며(AP 트램펄린 기동 중에만 임시 매핑), 유저 PML4에도
+  identity 매핑이 없습니다. 전환 중 인터럽트를 끈 상태에서
+  재배치를 적용하는 동안만 identity `.rdata`가 쓰기 가능
+  (NX 유지)한 짧은 구간이 있습니다
 - **널 페이지 미매핑**: 주소 0 역참조는 #PF. 프레임 0은 할당하지 않음
 - `EFER.NXE`, `CR0.WP`, CPU가 지원하면 `CR4.SMEP/SMAP/UMIP`
   (`info` 명령으로 활성 상태 확인)
@@ -638,12 +737,12 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   내장되고 `SH.ELF`로 디스크에도 들어갑니다
 - `userland/tools/` — coreutils 멀티콜 (seq/count/cat/echo/upper,
   argv[0] 분기). 디스크에 SEQ/COUNT/CAT/ECHO/UPPER.ELF로 복사됩니다
-- `userland/c/` — C 데모 9개: 정적 PIE 6개
-  (helloc/cfile/wc/netdemo/threads/paths)와 동적 링크 3개
+- `userland/c/` — C 데모 11개: 정적 PIE 8개
+  (helloc/cfile/wc/netdemo/threads/paths/spawn/prio)와 동적 링크 3개
   (dynhello/dynfoo/dynbar) + 공유 라이브러리 소스
   (foo.c/foo.h → libfoo.so, bar.c → /ALT에만 넣는
   libbar.so). 디스크에 HELLOC/CFILE/WC/NETDEMO/THREADS/
-  PATHS/DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
+  PATHS/SPAWN/PRIO/DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
   libc.so, libfoo.so), ALT/libbar.so로 들어갑니다.
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
@@ -651,14 +750,25 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
   SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO/THREADS/
-  PATHS/DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
+  PATHS/SPAWN/PRIO/DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
   ALT/libbar.so, README.TXT, long-name.txt, BIN/)를 만드는
   Python 스크립트
 
 ## 한계 (아직 없는 것)
 
-- 가상 주소 공간은 여전히 identity 매핑 (KASLR·스택 가드 페이지 없음),
-  태스크 스택 가드 페이지 없음 (스택 하단 카나리로 감지만)
+- 커널은 고위 주소 매핑이지만 KASLR은 없고(고정 오프셋),
+  direct map은 계산된 상한(최소 저위 4GiB + 프레임버퍼 끝,
+  물리 주소 폭으로 캡)까지만 덮으며 ACPI 테이블은 4GiB
+  미만만 읽습니다. 태스크 스택 가드 페이지 없음 (스택 하단
+  카나리로 감지만). 재배치 불가 시 identity 폴백 경로는
+  이번 마일스톤에서 강제 검증하지 못했습니다
+- 스케줄러는 전역 런큐 하나라 부하 분산이 없고(태스크는
+  affinity 범위 안에서 자유롭게 마이그레이션), 우선순위
+  상속과 RT 스로틀링이 없어 폭주하는 FIFO/RR 태스크가 낮은
+  우선순위를 무기한 굶길 수 있습니다. SCHED_BATCH는
+  OTHER, SCHED_IDLE은 OTHER+nice 19로 매핑되고
+  SCHED_DEADLINE은 EINVAL입니다. getpriority/setpriority는
+  PRIO_PROCESS만 지원합니다
 - SMP는 xAPIC MMIO만 지원합니다(x2APIC 항목은 무시하고 로그를 남김).
   코어 상한 16개, APIC 타이머 캘리브레이션은 BSP에서 한 번 재서
   모든 코어가 같은 주파수라고 가정합니다. 키보드/마우스 IRQ는
@@ -691,8 +801,9 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
   시그널 전달이 없어 pthread_kill/pthread_cancel과 robust
-  mutex, 우선순위/스케줄링 정책(pthread_setschedparam)은
-  동작하지 않고, 파일 MAP_SHARED가 없습니다. posix_spawn의
+  mutex는 동작하지 않고, 파일 MAP_SHARED가 없습니다.
+  pthread_setschedparam은 sched_setattr 경로로 동작하지만
+  우선순위 상속(PTHREAD_PRIO_INHERIT)은 없습니다. posix_spawn의
   vfork는 fork-copy라 자식 쓰기가 부모에 안 보이고 부모가
   멈추지 않으며(의도적 차이), 세션/프로세스 그룹/uid는
   수용만 합니다. 심볼릭 링크는 MuseOS 전용 포맷(hidden+
@@ -727,5 +838,4 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 ## 다음 단계 로드맵
 
 시그널 + 작업 제어 →
-커널 고위 주소 매핑 / 우선순위 스케줄링 →
 페이지 캐시 / 수요 페이징
