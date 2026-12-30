@@ -1,4 +1,4 @@
-# MuseOS 0.19.0 — Rust로 만든 진짜 커널
+# MuseOS 0.20.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -184,7 +184,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    디렉터리만, 아니면 ENOTEMPTY)도 생겼습니다. cwd는 fork로
    상속되고 exec에서 유지되며 스레드가 공유합니다(CLONE_FS).
    execve의 envp는 실제로 전달됩니다: 호출자 변수가 키별로
-   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.19,
+   우선하고, 없는 키만 기본값 HOME=/, PATH=/, MUSEOS=0.20,
    LD_LIBRARY_PATH=/lib로 채우는 병합 규칙입니다(빈 값도
    "설정됨"으로 쳐서 LD_LIBRARY_PATH=면 ld-musl 기본 경로만
    사용). 상한은 argv 16개, env 32개·개당 512바이트,
@@ -351,11 +351,11 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    COW입니다: 캐시/부모 프레임을 읽기 전용+COW 비트로
    공유하다 쓰기 폴트에서 사본을 뜹니다(유일 소유자면
    쓰기 가능으로 전환만). EOF를 완전히 지난 파일 페이지
-   접근은 SIGBUS 상당으로 프로세스를 종료 코드 135
-   (128+7)로 죽이고, 잘못된 주소/권한 폴트는 기존 142와
-   구분됩니다. 부분 마지막 페이지는 EOF 뒤가 0으로
-   읽힙니다. 시그널 전달이 없어 종료 코드가 표면화
-   방식입니다. PROT_NONE은 이제 실제로 폴트를 냅니다
+   접근은 SIGBUS로 프로세스를 죽이고(핸들러가 있으면
+   핸들러로 전달, 없으면 Muse ABI 종료 코드 135=128+7,
+   wait4는 WIFSIGNALED/SIGBUS), 잘못된 주소/권한 폴트는
+   SIGSEGV(Muse ABI 142)와 구분됩니다. 부분 마지막
+   페이지는 EOF 뒤가 0으로 읽힙니다. PROT_NONE은 이제 실제로 폴트를 냅니다
    (U 비트를 꺼서; mprotect로 되올리면 내용 보존).
    커널의 유저 버퍼 복사도 폴트로 페이지를 들여오므로
    안 만진 매핑을 버퍼로 넘겨도 EFAULT가 아닙니다
@@ -367,7 +367,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    만져 demand 폴트 +4, 재접근 +0, 두 번째 매핑 캐시
    히트·디스크 +0, private COW 격리, 두 프로세스
    MAP_SHARED 가시성+exit writeback, fd write 일관성,
-   EOF 뒤 135 종료, fork COW, PROT_NONE 142, 2MiB
+   EOF 뒤 SIGBUS 사망, fork COW, PROT_NONE SIGSEGV 사망, 2MiB
    스트리밍 축출, malloc 스파스 터치, 스택 성장을 셉니다.
    `pgcache verify`는 재부팅 뒤 공유 쓰기가 디스크에
    남았는지 확인합니다. 한계: 캐시 락을 디스크 IO 동안
@@ -386,7 +386,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `cache`(페이지 캐시·폴트 카운터)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
-`ps`(태스크 목록: TGID·상태·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
+`ps`(태스크 목록: TGID·PGID·상태(stopped 포함)·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
 `priodemo`(CPU0 고정 nice -5/0/+5 바쁜 태스크 3개 진행량 비교)
 `nice <n> <id>`(태스크 nice 변경, -20..19)
 `cpu`(코어별 APIC ID·현재 태스크·틱·전환·IPI 카운터, 별칭 `smp`)
@@ -518,6 +518,20 @@ identity 제거, 재배치 수)을 확인하고, `priodemo`를 실행하면
 보여줍니다. 카운터는 반복 횟수이며 벽시계 속도 주장이
 아닙니다(QEMU TCG).
 
+시그널/작업 제어 확인법: `sh` 안에서 `sigdemo`가
+`sigdemo: PASS 27/27`을 찍는지 봅니다(핸들러 전달·siginfo,
+마스크/pending, 정지/재개+waitpid 상태, SIGCHLD, alarm/
+setitimer, EINTR/SA_RESTART, sigsuspend/sigwait, 프로세스
+그룹 kill, setsid, SIGSEGV/SIGBUS 핸들러 복구, sigaltstack,
+pthread_kill/pthread_cancel, robust mutex, exec 시 disposition
+리셋). 셸 작업 제어는 `sleep 30 &` 후 `jobs`, `fg`로 앞으로
+가져와 Ctrl-Z로 멈추고, `bg`로 재개, 다시 `fg` 후 Ctrl-C로
+종료하는 흐름으로 확인합니다(Ctrl-C/Z/\는 키보드 IRQ가
+콘솔 포그라운드 프로세스 그룹에 SIGINT/SIGTSTP/SIGQUIT를
+보냅니다). `kill [-sig] <pid|%job>` 내장 명령도 있습니다.
+
+![MuseOS 시그널/작업 제어 화면](boot-screenshot-sigdemo.png)
+
 페이지 캐시 확인법: 커널 셸 `cache`로 카운터를 보고,
 `sh` 안에서 `dynhello`를 두 번 실행한 뒤 다시 `cache`를
 보면 두 번째 실행 구간에서 disk_reads 증가가 첫 실행보다
@@ -554,7 +568,6 @@ identity 제거, 재배치 수)을 확인하고, `priodemo`를 실행하면
 | 18 | getdents | fd(디렉터리), buf, len | 64바이트 레코드들 {char name[48], u64 size, u64 is_dir}의 바이트 수 |
 | 19 | fork | - | 부모: 자식 pid, 자식: 0 / -12 ENOMEM (주소 공간 COW 공유, fd 상속) |
 | 20 | execve | path, argv(char* 배열, NULL 종료) | 성공 시 돌아오지 않음 / -2 ENOENT / -8 ENOEXEC (실패 시 옛 이미지 유지, fd 유지) |
-| 21 | waitpid | pid(-1=아무 자식), status* | 회수한 자식 pid / -10 ECHILD. *status = 종료 코드 그대로 (폴트 종료는 128+벡터) |
 | 22 | pipe | fds[2] | 0 / -23 ENFILE / -24 EMFILE (4KiB 링, 블로킹, EOF/EPIPE 규칙은 아래) |
 | 23 | dup | old | 가장 낮은 빈 fd / -9 EBADF |
 | 24 | dup2 | old, new | new / -9 EBADF (new는 먼저 닫힘) |
@@ -578,6 +591,13 @@ identity 제거, 재배치 수)을 확인하고, `priodemo`를 실행하면
 | 42 | readlink | path, buf, len | 타깃 바이트 수 / -errno |
 | 43 | setpriority | nice | 0 (자기 자신, -20..19로 클램프) |
 | 44 | getpriority | - | 자기 nice |
+| 45 | kill | pid(0=내 그룹, -1=전체, <-1=그룹), sig | 0 / -3 ESRCH / -22 EINVAL |
+| 46 | sigaction | sig, handler(0=DFL, 1=IGN) | 0 / -22 EINVAL (Muse ABI는 DFL/IGN만) |
+| 47 | setpgid | pid, pgid | 0 / -errno |
+| 48 | getpgid | pid(0=자기) | pgid / -3 ESRCH |
+| 49 | tcgetpgrp | - | 콘솔 포그라운드 pgid |
+| 50 | tcsetpgrp | pgid | 0 / -22 EINVAL |
+| 21 | waitpid | pid, status*, options(1=WNOHANG 2=WUNTRACED 4=WCONTINUED) | pid / -10 ECHILD. *status: 종료 코드(시그널 사망 128+sig), 정지 -(1000+sig), 재개 -2000 |
 
 파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 stdin(키보드,
 블로킹 읽기; 셸과 키보드 링을 공유)/stdout/stderr로 시작합니다.
@@ -612,16 +632,25 @@ close, stat/lstat/fstat/newfstatat(Linux struct stat 144바이트),
 poll, lseek, mmap(익명 + 파일 MAP_PRIVATE COW/MAP_SHARED
 캐시 공유, 수요 페이징, MAP_FIXED 교체 포함)/mprotect/
 munmap/brk/msync(동기 writeback),
-rt_sigaction(받아서 무시 — 시그널 전달 없음)/
-rt_sigprocmask(스레드별 마스크 저장·이전 값 반환),
-ioctl(TCGETS/TIOCGWINSZ, 그 외 ENOTTY), pread/pwrite, readv/writev,
+rt_sigaction/rt_sigreturn(핸들러 전달: 유저 스택에
+siginfo/ucontext 프레임 + musl restorer, SA_SIGINFO/SA_RESTART/
+SA_NODEFER/SA_RESETHAND/SA_ONSTACK/SA_NOCLDSTOP),
+rt_sigprocmask(스레드별 마스크), rt_sigpending/rt_sigsuspend/
+rt_sigtimedwait(sigwait)/rt_sigqueueinfo(값 미전달),
+kill/tkill/tgkill(프로세스 그룹 대상 포함), alarm/setitimer/
+getitimer(ITIMER_REAL), pause, sigaltstack,
+setpgid/getpgid/getpgrp/setsid/getsid(실제 동작),
+ioctl(TCGETS/TIOCGWINSZ/TIOCGPGRP/TIOCSPGRP, 그 외 ENOTTY),
+pread/pwrite, readv/writev,
 access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
 nanosleep, getpid(tgid)/getppid/gettid,
 clone(CLONE_THREAD = pthread 스레드, SIGCHLD 형태 = fork,
 CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 스택), 그 외 CLONE_VM 단독은 ENOSYS)/fork/vfork/execve(envp 전달·병합,
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
-wait4(WNOHANG, 종료 코드<<8 인코딩), uname("MuseOS 0.19.0"),
+wait4(WNOHANG/WUNTRACED/WCONTINUED, Linux 상태 인코딩:
+종료 코드<<8, 시그널 사망은 sig, 정지 (sig<<8)|0x7f, 재개
+0xffff), uname("MuseOS 0.20.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -630,7 +659,7 @@ getcwd/chdir/fchdir(프로세스별 cwd), mkdir/mkdirat/rmdir,
 unlink/unlinkat(AT_REMOVEDIR), rename/renameat/
 renameat2(RENAME_NOREPLACE), symlink/symlinkat/
 readlink/readlinkat, link/linkat(EPERM — 하드 링크 없음),
-setsid/setpgid/setuid 계열(수용만), getpgrp/getpgid,
+setuid 계열(수용만, uid는 전부 0),
 openat/newfstatat(AT_SYMLINK_NOFOLLOW 포함)/faccessat(dirfd 상대),
 gettimeofday/time/clock_gettime/clock_getres(RTC+PIT, 10ms 입자),
 getuid 계열(전부 0), sigaltstack/prctl(무시), arch_prctl(FS),
@@ -647,7 +676,7 @@ prlimit64(스택 256KiB, fd 16개로 정직하게), getrandom(xorshift,
 /proc/vmstat(캐시·폴트 카운터).
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.19, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.20, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
@@ -844,15 +873,25 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   기존 설계 그대로입니다(생산자는 BSP IRQ 하나, 소비자는 사실상
   한 태스크). GUI 상태 읽기의 일부(`mouse` 명령 등)는 셸 태스크
   전용이라는 전제로 락 없이 읽습니다
-- fork는 COW 공유입니다. 시그널·프로세스 그룹·작업 제어
-  없음(치명 폴트 종료 코드 142, EOF 뒤 파일 페이지 135).
+- fork는 COW 공유입니다. 시그널 전달·프로세스 그룹/세션·
+  작업 제어가 동작합니다(핸들러 없으면 치명 폴트 종료 코드
+  142, EOF 뒤 파일 페이지 135 유지, wait4는 WIFSIGNALED로
+  보고). 한계: 실시간 시그널(32..64)도 표준 시그널처럼
+  합쳐지고 큐잉되지 않으며 sigqueue 값은 전달되지 않습니다.
+  SA_RESTART 블로킹 호출은 핸들러를 호출 완료 뒤로 미룹니다
+  (EINTR로 실패하지는 않음). poll/select는 EINTR을 반환하지
+  않습니다. tty가 없어 포그라운드 그룹은 콘솔 전체에 하나뿐
+  이고, 백그라운드 그룹의 stdin 읽기 SIGTTIN·고아 프로세스
+  그룹 SIGHUP·SA_NOCLDWAIT 자동 회수는 없습니다. 핸들러
+  프레임은 XMM 상태를 저장하지 않습니다(호출자 저장 규약).
+  setpgid의 자식 exec 추적은 없습니다.
   ELF는 ET_EXEC/ET_DYN(정적 PIE + PT_INTERP 동적 링크),
   메인/인터프리터 이미지 span 각 8MiB 상한, 유저 힙은 brk
   최대 4MiB.
   태스크 테이블 32개가 동시 프로세스 수 상한이고, 파이프는
   16개·각 4KiB입니다. 블로킹은 wait 큐가 아니라 10ms sleep 폴링이라
   파이프 처리량에 타이머 입자가 묻습니다. 유저 셸은 따옴표·글롭·
-  환경 변수·백그라운드 실행이 없고, 커널 셸과 키보드 링을 공유해
+  환경 변수가 없고(백그라운드 `&`·jobs/fg/bg/kill은 있음), 커널 셸과 키보드 링을 공유해
   `sh` 실행 중에는 커널 셸이 포그라운드로 양보합니다(마우스 창
   조작은 그 동안 멈춥니다)
 - 스토리지는 레거시 virtio-blk(폴링) + FAT12/16/32 읽기/쓰기만
@@ -865,13 +904,13 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   2개 고정, 크기 조절·최대화 없음. 휠은 `mouse` 명령의
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
-  시그널 전달이 없어 pthread_kill/pthread_cancel과 robust
-  mutex는 동작하지 않습니다.
+  pthread_kill/pthread_cancel과 robust mutex(owner 사망 시
+  EOWNERDEAD)는 동작합니다.
   pthread_setschedparam은 sched_setattr 경로로 동작하지만
   우선순위 상속(PTHREAD_PRIO_INHERIT)은 없습니다. posix_spawn의
   vfork는 fork-copy라 자식 쓰기가 부모에 안 보이고 부모가
-  멈추지 않으며(의도적 차이), 세션/프로세스 그룹/uid는
-  수용만 합니다. 심볼릭 링크는 MuseOS 전용 포맷(hidden+
+  멈추지 않으며(의도적 차이), uid는 수용만 합니다
+  (세션/프로세스 그룹은 실제 동작). 심볼릭 링크는 MuseOS 전용 포맷(hidden+
   system 속성 파일 + MUSELNK1 매직)이라 다른 OS에서는
   링크로 안 보이고, 하드 링크는 EPERM입니다. 다른
   디렉터리로 rename한 열린 파일의 핸들은 다음 연산에서
@@ -903,5 +942,5 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 
 ## 다음 단계 로드맵
 
-시그널 + 작업 제어 →
-USB HID (실하드웨어 입력)
+USB HID (실하드웨어 입력) →
+tty/pty + termios (포그라운드 개념의 완성)

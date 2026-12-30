@@ -73,6 +73,8 @@ Try:
                       spawn verify     re-check link after reboot
                       prio             priority scheduling checks + share
                       pgcache          page cache / demand paging checks
+                      sigdemo          signals + job control checks
+                      sleep 30 & / jobs / fg / bg   shell job control
                       cd LIB / pwd / ls   shell cwd (0.16.0)
   net / ping 10.0.2.2 / nslookup example.com / httpget example.com
 """
@@ -304,6 +306,7 @@ def main(argv):
     parser.add_argument("--spawn", help="musl posix_spawn/rename/symlink demo ELF (SPAWN.ELF)")
     parser.add_argument("--prio", help="musl priority scheduling demo ELF (PRIO.ELF)")
     parser.add_argument("--pgcache", help="musl page cache demo ELF (PGCACHE.ELF)")
+    parser.add_argument("--sigdemo", help="musl signals/job-control demo ELF (SIGDEMO.ELF)")
     parser.add_argument("--libbar", help="libbar.so for /ALT/libbar.so")
     parser.add_argument("--dynhello", help="dynamic musl demo ELF (DYNHELLO.ELF)")
     parser.add_argument("--dynfoo", help="dynamic libfoo demo ELF (DYNFOO.ELF)")
@@ -349,6 +352,7 @@ def main(argv):
         spawn = read_input(args.spawn) if args.spawn else None
         prio = read_input(args.prio) if args.prio else None
         pgcache = read_input(args.pgcache) if args.pgcache else None
+        sigdemo = read_input(args.sigdemo) if args.sigdemo else None
         libbar = read_input(args.libbar) if args.libbar else None
         dynhello = read_input(args.dynhello) if args.dynhello else None
         dynfoo = read_input(args.dynfoo) if args.dynfoo else None
@@ -398,6 +402,8 @@ def main(argv):
         tree.append(Node("PRIO.ELF", data=prio))
     if pgcache is not None:
         tree.append(Node("PGCACHE.ELF", data=pgcache))
+    if sigdemo is not None:
+        tree.append(Node("SIGDEMO.ELF", data=sigdemo))
     if libbar is not None:
         tree.append(Node("ALT", children=[
             Node("libbar.so", data=libbar, long_name="libbar.so"),

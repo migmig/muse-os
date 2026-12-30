@@ -9,20 +9,24 @@
 //!   sh$ cat OUT.TXT
 //!
 //! Builtins: help echo exit ls cat cd pwd pid mv ln demo selftest
-//! true false. `mv old new` renames, `ln -s target link` makes a
+//! true false jobs fg bg kill sleep. Job control (0.20.0):
+//! `cmd &` backgrounds a pipeline in its own process group,
+//! Ctrl-C/Ctrl-Z signal the foreground group, `fg`/`bg` resume
+//! stopped jobs. `mv old new` renames, `ln -s target link` makes a
 //! symlink (0.17.0); ls shows links as `name -> target`.
 //! `cd`/`pwd` use the process cwd (0.16.0): relative paths in
 //! ls/cat/redirection and external commands resolve against it,
 //! and children inherit it across fork/exec.
 //! Anything else is an external ELF from the FAT disk: `seq` runs
 //! SEQ.ELF (the ".ELF" suffix and case are forgiving). Pipelines up
-//! to 4 stages, `>`/`<` redirection, no quoting/globbing/job control.
+//! to 4 stages, `>`/`<` redirection, no quoting/globbing.
 //! `selftest` runs counted fork/pipe/exec/wait checks in-process.
 //!
-//! Syscalls: write 0, getpid 1, exit 4, open 10, read 11, close 12,
-//! getdents 18, fork 19, execve 20, waitpid 21, pipe 22, dup 23,
-//! dup2 24, getppid 25, chdir 37, getcwd 38, rename 40,
-//! symlink 41, readlink 42.
+//! Syscalls: write 0, getpid 1, sleep_ms 3, exit 4, open 10,
+//! read 11, close 12, getdents 18, fork 19, execve 20,
+//! waitpid 21 (+options), pipe 22, dup 23, dup2 24, getppid 25,
+//! chdir 37, getcwd 38, rename 40, symlink 41, readlink 42,
+//! kill 45, sigaction 46, setpgid 47, tcsetpgrp 50.
 
 #![no_std]
 #![no_main]
@@ -254,7 +258,7 @@ fn tokenize(line: &[u8]) -> Option<Tokens> {
             return None;
         }
         let slot = toks.count;
-        if b == b'|' || b == b'>' || b == b'<' {
+        if b == b'|' || b == b'>' || b == b'<' || b == b'&' {
             toks.buf[slot][0] = b;
             toks.lens[slot] = 1;
             toks.count += 1;
@@ -264,7 +268,7 @@ fn tokenize(line: &[u8]) -> Option<Tokens> {
         let mut len = 0usize;
         while i < line.len() {
             let b = line[i];
-            if b == b' ' || b == b'\t' || b == b'|' || b == b'>' || b == b'<' {
+            if b == b' ' || b == b'\t' || b == b'|' || b == b'>' || b == b'<' || b == b'&' {
                 break;
             }
             if len >= MAX_TOKEN_LEN {
@@ -354,6 +358,7 @@ fn is_builtin(name: &str) -> bool {
         name,
         "help" | "echo" | "exit" | "ls" | "cat" | "cd" | "pwd" | "pid"
             | "mv" | "ln" | "demo" | "selftest" | "true" | "false"
+            | "jobs" | "fg" | "bg" | "kill" | "sleep"
     )
 }
 
@@ -475,7 +480,8 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
     };
     let code = match name {
         "help" => {
-            println!("builtins: help echo exit ls cat cd pwd pid mv ln demo selftest true false");
+            println!("builtins: help echo exit ls cat cd pwd pid mv ln demo selftest true false jobs fg bg kill sleep");
+            println!("jobs:  cmd &  jobs  fg [%n]  bg [%n]  kill [-sig] <pid|%n>   (Ctrl-C/Z hit the fg group)");
             println!("mv old new    ln -s target link    (rename / symlink)");
             println!("external: seq count cat echo upper (ELF files on the FAT disk)");
             println!("pipelines:  seq 20 | count    echo hello | upper | count");
@@ -560,6 +566,11 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
                 2
             }
         }
+        "jobs" => builtin_jobs(),
+        "fg" => builtin_fg(arg(1)),
+        "bg" => builtin_bg(arg(1)),
+        "kill" => builtin_kill(toks, st),
+        "sleep" => builtin_sleep(arg(1)),
         "pid" => {
             println!("pid={} ppid={}", getpid(), getppid());
             0
@@ -579,6 +590,387 @@ fn run_builtin(toks: &Tokens, st: &Stage) -> Option<Builtin> {
         _ => return None,
     };
     Some(Builtin::Code(code))
+}
+
+
+// ---------------------------------------------------------------------------
+// Job control (0.20.0): each pipeline runs in its own process
+// group; the shell ignores SIGINT/SIGQUIT/SIGTSTP/SIGTTIN/SIGTTOU,
+// moves the console foreground group to the job it waits for, and
+// tracks stopped/background jobs for `jobs`/`fg`/`bg`. Ctrl-C/Z
+// in the keyboard IRQ signal the foreground group (kernel side).
+// ---------------------------------------------------------------------------
+
+const SYS_SLEEP_MS: u64 = 3;
+const SYS_KILL: u64 = 45;
+const SYS_SIGACTION: u64 = 46;
+const SYS_SETPGID: u64 = 47;
+const SYS_TCSETPGRP: u64 = 50;
+
+const SIG_INT: i64 = 2;
+const SIG_QUIT: i64 = 3;
+const SIG_KILL: i64 = 9;
+const SIG_TERM: i64 = 15;
+const SIG_CONT: i64 = 18;
+const SIG_STOP: i64 = 19;
+const SIG_TSTP: i64 = 20;
+const SIG_TTIN: i64 = 21;
+const SIG_TTOU: i64 = 22;
+
+const WAIT_WNOHANG: u64 = 1;
+const WAIT_WUNTRACED: u64 = 2;
+const WAIT_WCONTINUED: u64 = 4;
+
+fn kill_sys(pid: i64, sig: i64) -> i64 {
+    unsafe { syscall3(SYS_KILL, pid as u64, sig as u64, 0) }
+}
+
+fn sigaction_sys(sig: i64, handler: u64) -> i64 {
+    unsafe { syscall3(SYS_SIGACTION, sig as u64, handler, 0) }
+}
+
+fn setpgid_sys(pid: i64, pgid: i64) -> i64 {
+    unsafe { syscall3(SYS_SETPGID, pid as u64, pgid as u64, 0) }
+}
+
+fn tcsetpgrp_sys(pgid: i64) -> i64 {
+    unsafe { syscall3(SYS_TCSETPGRP, pgid as u64, 0, 0) }
+}
+
+fn waitpid_opts(pid: i64, status: &mut i32, options: u64) -> i64 {
+    unsafe { syscall3(SYS_WAITPID, pid as u64, status as *mut i32 as u64, options) }
+}
+
+const MAX_JOBS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq)]
+enum JobState {
+    Empty,
+    Running,
+    Stopped,
+    Done,
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    id: i64,
+    pgid: i64,
+    pids: [i64; MAX_STAGES],
+    npids: usize,
+    alive: usize, // stages not yet reaped
+    state: JobState,
+    cmd: [u8; 32],
+    cmd_len: usize,
+    last_status: i32,
+    codes: [i32; MAX_STAGES],
+}
+
+impl Job {
+    const fn empty() -> Job {
+        Job {
+            id: 0,
+            pgid: 0,
+            pids: [0; MAX_STAGES],
+            npids: 0,
+            alive: 0,
+            state: JobState::Empty,
+            cmd: [0; 32],
+            cmd_len: 0,
+            last_status: 0,
+            codes: [0; MAX_STAGES],
+        }
+    }
+    fn cmd_str(&self) -> &str {
+        core::str::from_utf8(&self.cmd[..self.cmd_len]).unwrap_or("?")
+    }
+}
+
+static mut JOBS: [Job; MAX_JOBS] = [Job::empty(); MAX_JOBS];
+static mut NEXT_JOB_ID: i64 = 1;
+
+fn jobs() -> &'static mut [Job; MAX_JOBS] {
+    unsafe { &mut *ptr::addr_of_mut!(JOBS) }
+}
+
+fn job_alloc(pgid: i64, pids: &[i64], cmd: &str) -> Option<usize> {
+    let js = jobs();
+    for i in 0..MAX_JOBS {
+        if js[i].state == JobState::Empty || js[i].state == JobState::Done {
+            let id = unsafe {
+                let v = *ptr::addr_of!(NEXT_JOB_ID);
+                *ptr::addr_of_mut!(NEXT_JOB_ID) = v + 1;
+                v
+            };
+            let mut job = Job::empty();
+            job.id = id;
+            job.pgid = pgid;
+            job.npids = pids.len();
+            job.alive = pids.len();
+            job.state = JobState::Running;
+            job.pids[..pids.len()].copy_from_slice(pids);
+            let n = cmd.len().min(31);
+            job.cmd[..n].copy_from_slice(&cmd.as_bytes()[..n]);
+            job.cmd_len = n;
+            js[i] = job;
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn job_find(id: i64) -> Option<usize> {
+    let js = jobs();
+    (0..MAX_JOBS).find(|&i| {
+        js[i].state != JobState::Empty && js[i].state != JobState::Done && js[i].id == id
+    })
+}
+
+fn job_current() -> Option<usize> {
+    // Most recent non-done job.
+    let js = jobs();
+    let mut best: Option<usize> = None;
+    for i in 0..MAX_JOBS {
+        if js[i].state == JobState::Running || js[i].state == JobState::Stopped {
+            if best.map_or(true, |b| js[i].id > js[b].id) {
+                best = Some(i);
+            }
+        }
+    }
+    best
+}
+
+/// Apply one wait event to the job table. Returns the job index.
+fn job_apply_event(pid: i64, status: i32) -> Option<usize> {
+    let js = jobs();
+    for i in 0..MAX_JOBS {
+        if js[i].state == JobState::Empty || js[i].state == JobState::Done {
+            continue;
+        }
+        if !js[i].pids[..js[i].npids].contains(&pid) {
+            continue;
+        }
+        if status <= -1000 && status > -2000 {
+            // Stopped: -(1000+sig)
+            js[i].state = JobState::Stopped;
+            js[i].last_status = status;
+        } else if status == -2000 {
+            js[i].state = JobState::Running;
+        } else {
+            js[i].alive = js[i].alive.saturating_sub(1);
+            js[i].last_status = status;
+            for k in 0..js[i].npids {
+                if js[i].pids[k] == pid {
+                    js[i].codes[k] = status;
+                }
+            }
+            if js[i].alive == 0 {
+                js[i].state = JobState::Done;
+            }
+        }
+        return Some(i);
+    }
+    None
+}
+
+/// Non-blocking reap of background job events; prints notices.
+fn reap_background() {
+    loop {
+        let mut status: i32 = 0;
+        let pid = waitpid_opts(-1, &mut status, WAIT_WNOHANG | WAIT_WUNTRACED | WAIT_WCONTINUED);
+        if pid <= 0 {
+            return;
+        }
+        if let Some(i) = job_apply_event(pid, status) {
+            let job = jobs()[i];
+            match job.state {
+                JobState::Done => {
+                    println!("[{}] Done (status {}) {}", job.id, job.last_status, job.cmd_str());
+                }
+                JobState::Stopped => {
+                    println!("[{}] Stopped {}", job.id, job.cmd_str());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Wait for a foreground job until it finishes or stops.
+/// Returns the last stage status (128+sig when signalled/stopped).
+fn wait_foreground(job_idx: usize) -> i64 {
+    let pgid = jobs()[job_idx].pgid;
+    loop {
+        let mut status: i32 = 0;
+        let pid = waitpid_opts(-pgid, &mut status, WAIT_WUNTRACED);
+        if pid == -4 {
+            continue; // EINTR
+        }
+        if pid < 0 {
+            break; // ECHILD: nothing left
+        }
+        job_apply_event(pid, status);
+        let job = jobs()[job_idx];
+        if job.state == JobState::Stopped {
+            let sig = -status - 1000;
+            println!("[{}] Stopped (signal {}) {}", job.id, sig, job.cmd_str());
+            return 128 + sig as i64;
+        }
+        if job.state == JobState::Done {
+            let code = job.codes[job.npids - 1];
+            if code != 0 {
+                println!("[sh] exit code {}", code);
+            }
+            return code as i64;
+        }
+    }
+    jobs()[job_idx].last_status as i64
+}
+
+fn builtin_jobs() -> i64 {
+    reap_background();
+    let mut any = false;
+    for job in jobs().iter() {
+        let state = match job.state {
+            JobState::Running => "Running",
+            JobState::Stopped => "Stopped",
+            _ => continue,
+        };
+        any = true;
+        println!("[{}] {} pgid={} {}", job.id, state, job.pgid, job.cmd_str());
+    }
+    if !any {
+        println!("no jobs");
+    }
+    0
+}
+
+fn parse_job_ref(s: &str) -> Option<usize> {
+    if s.is_empty() || s == "%" || s == "%%" || s == "%+" {
+        return job_current();
+    }
+    let num = s.strip_prefix('%').unwrap_or(s);
+    parse_i64(num).and_then(job_find)
+}
+
+fn builtin_fg(arg: &str) -> i64 {
+    let idx = match parse_job_ref(arg) {
+        Some(i) => i,
+        None => {
+            println!("fg: no such job");
+            return 1;
+        }
+    };
+    let job = jobs()[idx];
+    println!("[{}] {} (pgid {})", job.id, job.cmd_str(), job.pgid);
+    jobs()[idx].state = JobState::Running;
+    tcsetpgrp_sys(job.pgid);
+    kill_sys(-job.pgid, SIG_CONT);
+    let code = wait_foreground(idx);
+    tcsetpgrp_sys(getpid());
+    code
+}
+
+fn builtin_bg(arg: &str) -> i64 {
+    let idx = match parse_job_ref(arg) {
+        Some(i) => i,
+        None => {
+            println!("bg: no such job");
+            return 1;
+        }
+    };
+    let job = jobs()[idx];
+    jobs()[idx].state = JobState::Running;
+    kill_sys(-job.pgid, SIG_CONT);
+    println!("[{}] {} & (pgid {})", job.id, job.cmd_str(), job.pgid);
+    0
+}
+
+fn parse_signal(s: &str) -> Option<i64> {
+    let name = s.strip_prefix('-').unwrap_or(s);
+    if let Some(n) = parse_i64(name) {
+        return if (0..=64).contains(&n) { Some(n) } else { None };
+    }
+    let name = name.strip_prefix("SIG").unwrap_or(name);
+    match name {
+        "HUP" => Some(1),
+        "INT" => Some(SIG_INT),
+        "QUIT" => Some(SIG_QUIT),
+        "KILL" => Some(SIG_KILL),
+        "TERM" => Some(SIG_TERM),
+        "CONT" => Some(SIG_CONT),
+        "STOP" => Some(SIG_STOP),
+        "TSTP" => Some(SIG_TSTP),
+        "USR1" => Some(10),
+        "USR2" => Some(12),
+        "PIPE" => Some(13),
+        "ALRM" => Some(14),
+        "CHLD" => Some(17),
+        _ => None,
+    }
+}
+
+fn builtin_kill(toks: &Tokens, st: &Stage) -> i64 {
+    let mut sig = SIG_TERM;
+    let mut i = 1;
+    if st.argc > 1 && toks.get(st.argv[1]).starts_with('-') {
+        match parse_signal(toks.get(st.argv[1])) {
+            Some(v) => {
+                sig = v;
+                i = 2;
+            }
+            None => {
+                println!("kill: bad signal {}", toks.get(st.argv[1]));
+                return 2;
+            }
+        }
+    }
+    if i >= st.argc {
+        println!("usage: kill [-sig] <pid|%job>...");
+        return 2;
+    }
+    let mut rc = 0;
+    while i < st.argc {
+        let arg = toks.get(st.argv[i]);
+        let target = if let Some(rest) = arg.strip_prefix('%') {
+            match parse_i64(rest).and_then(job_find) {
+                Some(idx) => -jobs()[idx].pgid,
+                None => {
+                    println!("kill: no such job {}", arg);
+                    rc = 1;
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            match parse_i64(arg) {
+                Some(v) => v,
+                None => {
+                    println!("kill: bad pid {}", arg);
+                    rc = 1;
+                    i += 1;
+                    continue;
+                }
+            }
+        };
+        let r = kill_sys(target, sig);
+        if r < 0 {
+            println!("kill: {}: errno {}", arg, r);
+            rc = 1;
+        }
+        i += 1;
+    }
+    rc
+}
+
+fn builtin_sleep(arg: &str) -> i64 {
+    let secs = parse_i64(arg).unwrap_or(0).max(0);
+    let mut left_ms = secs * 1000;
+    while left_ms > 0 {
+        let chunk = left_ms.min(100);
+        unsafe { syscall3(SYS_SLEEP_MS, chunk as u64, 0, 0) };
+        left_ms -= chunk;
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -611,13 +1003,20 @@ fn child_exec(toks: &Tokens, st: &Stage) -> ! {
     exit(127)
 }
 
-/// Run one parsed line. Returns the last stage's exit code.
-fn run_stages(toks: &Tokens, stages: &[Stage; MAX_STAGES], n: usize) -> i64 {
-    // Single builtin without plumbing runs in the shell process.
+/// Run one parsed line. Returns the last stage's exit code
+/// (128+sig when the foreground job was signalled/stopped).
+/// Job control (0.20.0): the pipeline gets its own process
+/// group; foreground jobs own the console group while waited
+/// for, background jobs (`&`) are tracked in the job table.
+fn run_stages(toks: &Tokens, stages: &[Stage; MAX_STAGES], n: usize, background: bool) -> i64 {
+    // Single builtin without plumbing runs in the shell process
+    // (except sleep, which must be a job so Ctrl-Z can stop it).
     if n == 1
+        && !background
         && stages[0].in_tok.is_none()
         && stages[0].out_tok.is_none()
         && is_builtin(toks.get(stages[0].argv[0]))
+        && toks.get(stages[0].argv[0]) != "sleep"
     {
         return match run_builtin(toks, &stages[0]) {
             Some(Builtin::Code(c)) => c,
@@ -627,6 +1026,8 @@ fn run_stages(toks: &Tokens, stages: &[Stage; MAX_STAGES], n: usize) -> i64 {
     }
 
     let mut pids = [0i64; MAX_STAGES];
+    let mut npids = 0usize;
+    let mut pgid: i64 = 0;
     let mut prev_read: i64 = -1;
     for i in 0..n {
         let st = &stages[i];
@@ -637,7 +1038,15 @@ fn run_stages(toks: &Tokens, stages: &[Stage; MAX_STAGES], n: usize) -> i64 {
         }
         let pid = fork();
         if pid == 0 {
-            // Child: wire stdin/stdout, then builtin or exec.
+            // Child: join the job's process group (first stage
+            // leads), restore default job-control dispositions
+            // the shell ignores, wire stdin/stdout, then run.
+            setpgid_sys(0, pgid);
+            sigaction_sys(SIG_INT, 0);
+            sigaction_sys(SIG_QUIT, 0);
+            sigaction_sys(SIG_TSTP, 0);
+            sigaction_sys(SIG_TTIN, 0);
+            sigaction_sys(SIG_TTOU, 0);
             if prev_read >= 0 {
                 dup2(prev_read, 0);
                 close(prev_read);
@@ -689,7 +1098,13 @@ fn run_stages(toks: &Tokens, stages: &[Stage; MAX_STAGES], n: usize) -> i64 {
             }
             break;
         }
+        if pgid == 0 {
+            pgid = pid;
+        }
+        // Parent side of the setpgid race (either may win).
+        setpgid_sys(pid, pgid);
         pids[i] = pid;
+        npids += 1;
         if prev_read >= 0 {
             close(prev_read);
         }
@@ -701,35 +1116,53 @@ fn run_stages(toks: &Tokens, stages: &[Stage; MAX_STAGES], n: usize) -> i64 {
     if prev_read >= 0 {
         close(prev_read);
     }
-    // Reap every stage; report codes so pipelines are observable.
-    let mut codes = [0i64; MAX_STAGES];
-    for i in 0..n {
-        if pids[i] > 0 {
+    if npids == 0 {
+        return 1;
+    }
+    let cmd = toks.get(stages[0].argv[0]);
+    let job_idx = job_alloc(pgid, &pids[..npids], cmd);
+    if background {
+        match job_idx {
+            Some(i) => println!("[{}] {} & (pgid {})", jobs()[i].id, cmd, pgid),
+            None => println!("[sh] job table full; pgid {} untracked", pgid),
+        }
+        return 0;
+    }
+    // Foreground: hand the console group to the job, wait, take
+    // it back. Pipeline stage codes are reported from the job's
+    // last status; per-stage codes were a pre-job-control debug
+    // print and are subsumed by the exit-code line.
+    tcsetpgrp_sys(pgid);
+    let code = match job_idx {
+        Some(i) => wait_foreground(i),
+        None => {
             let mut status: i32 = 0;
-            waitpid(pids[i], &mut status);
-            codes[i] = status as i64;
+            waitpid(pids[npids - 1], &mut status);
+            status as i64
         }
-    }
+    };
+    tcsetpgrp_sys(getpid());
     if n > 1 {
-        let mut msg = [0u8; 96];
-        let mut len = 0usize;
-        let head = b"[sh] pipeline exit codes:";
-        msg[..head.len()].copy_from_slice(head);
-        len += head.len();
-        for i in 0..n {
-            let mut num = [0u8; 24];
-            let s = fmt_i64(&mut num, codes[i]);
-            msg[len] = b' ';
-            len += 1;
-            msg[len..len + s.len()].copy_from_slice(s.as_bytes());
-            len += s.len();
+        if let Some(i) = job_idx {
+            let job = jobs()[i];
+            let mut msg = [0u8; 96];
+            let mut len = 0usize;
+            let head = b"[sh] pipeline exit codes:";
+            msg[..head.len()].copy_from_slice(head);
+            len += head.len();
+            for k in 0..job.npids {
+                let mut num = [0u8; 24];
+                let txt = fmt_i64(&mut num, job.codes[k] as i64);
+                msg[len] = b' ';
+                len += 1;
+                msg[len..len + txt.len()].copy_from_slice(txt.as_bytes());
+                len += txt.len();
+            }
+            msg[len] = b'\n';
+            let _ = write_all(1, &msg[..len + 1]);
         }
-        msg[len] = b'\n';
-        let _ = write_all(1, &msg[..len + 1]);
-    } else if codes[0] != 0 {
-        println!("[sh] exit code {}", codes[0]);
     }
-    codes[n - 1]
+    code
 }
 
 fn fmt_i64(buf: &mut [u8; 24], v: i64) -> &str {
@@ -755,7 +1188,7 @@ fn fmt_i64(buf: &mut [u8; 24], v: i64) -> &str {
 }
 
 fn run_line(line: &[u8]) -> i64 {
-    let toks = match tokenize(line) {
+    let mut toks = match tokenize(line) {
         Some(t) if t.count > 0 => t,
         Some(_) => return 0,
         None => {
@@ -763,8 +1196,14 @@ fn run_line(line: &[u8]) -> i64 {
             return 2;
         }
     };
+    // Trailing '&' backgrounds the pipeline (job control).
+    let mut background = false;
+    if toks.count > 1 && toks.get(toks.count - 1) == "&" {
+        background = true;
+        toks.count -= 1;
+    }
     match parse_stages(&toks) {
-        Some((stages, n)) => run_stages(&toks, &stages, n),
+        Some((stages, n)) => run_stages(&toks, &stages, n, background),
         None => {
             eprintln("sh: syntax error (empty pipeline stage?)");
             2
@@ -1108,10 +1547,19 @@ fn read_line(buf: &mut [u8]) -> Option<usize> {
 }
 
 fn rust_main(_argc: i64, _argv: *const *const u8) -> i64 {
+    // Job control: the shell ignores the terminal signals and
+    // owns the console foreground group between jobs.
+    sigaction_sys(SIG_INT, 1);
+    sigaction_sys(SIG_QUIT, 1);
+    sigaction_sys(SIG_TSTP, 1);
+    sigaction_sys(SIG_TTIN, 1);
+    sigaction_sys(SIG_TTOU, 1);
+    tcsetpgrp_sys(getpid());
     println!("[sh] MuseOS user shell (ring 3) pid={} ppid={}", getpid(), getppid());
-    println!("[sh] fork/exec/pipe shell - 'help', 'demo', 'selftest', 'exit'");
+    println!("[sh] fork/exec/pipe shell + job control - 'help', 'demo', 'selftest', 'exit'");
     let mut line = [0u8; 256];
     loop {
+        reap_background();
         let _ = write_all(1, b"sh$ ");
         match read_line(&mut line) {
             Some(len) => {

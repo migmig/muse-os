@@ -124,6 +124,10 @@ static int wait_code(pid_t pid)
     int st;
     if (waitpid(pid, &st, 0) < 0)
         return -1;
+    /* 0.20.0: fault deaths report WIFSIGNALED; fold to the
+     * shell convention 128+sig (SIGBUS -> 135, SIGSEGV -> 139). */
+    if (WIFSIGNALED(st))
+        return 128 + WTERMSIG(st);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -2;
 }
 
@@ -296,7 +300,7 @@ int main(int argc, char **argv)
         _exit(0);
     }
     code = wait_code(pid);
-    CHECK(code == 142, "PROT_NONE touch -> fault exit 142 (got %d)", code);
+    CHECK(code == 139, "PROT_NONE touch -> SIGSEGV death 139 (got %d)", code);
     CHECK(mprotect(anon, PAGE, PROT_READ | PROT_WRITE) == 0
           && anon[0] == 0x11,
           "mprotect back to RW, contents preserved");

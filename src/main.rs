@@ -1,4 +1,4 @@
-//! MuseOS 0.19.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.20.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -737,7 +737,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.19.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.20.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -754,7 +754,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.19.0", COL_CYAN),
+        ("MuseOS 0.20.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1652,7 +1652,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.19.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.20.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -2067,7 +2067,7 @@ fn print_ps() {
     // Build the whole table first, then print once: other tasks (the
     // sleeper) cannot interleave lines into the middle of the table.
     let mut out = alloc::string::String::new();
-    let _ = writeln!(out, " ID TGID PPID NAME      RING STATE    CPU NI  POL   TICKS SWITCH PROGRESS STACK");
+    let _ = writeln!(out, " ID TGID PGID PPID NAME      RING STATE    CPU NI  POL   TICKS SWITCH PROGRESS STACK");
     for row in rows.iter().flatten() {
         let mut pol_buf = alloc::string::String::new();
         let pol = match row.policy {
@@ -2086,9 +2086,10 @@ fn print_ps() {
         let _ = row.affinity; // shown via priodemo/nice, kept in snapshot
         let _ = writeln!(
             out,
-            "  {} {:<4} {:<4} {:<9} {:<4} {:<8} {:<3} {:<3} {:<5} {:<5} {:<6} {:<8} {}",
+            "  {} {:<4} {:<4} {:<4} {:<9} {:<4} {:<8} {:<3} {:<3} {:<5} {:<5} {:<6} {:<8} {}",
             row.id,
             row.tgid,
+            row.pgid,
             row.parent,
             row.name,
             if row.user { 3 } else { 0 },
@@ -2521,7 +2522,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.19.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.20.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "cache" => print_cache(),
@@ -2829,10 +2830,14 @@ fn run_command(line: &str) {
                 print(" (foreground; 'exit' returns here)\n");
                 // Foreground: the kernel shell must not compete
                 // with sh for the shared keyboard ring, so sleep
-                // until sh exits instead of reading keys.
+                // until sh exits instead of reading keys. Ctrl-C/Z
+                // target sh's process group meanwhile (0.20.0);
+                // sh moves the foreground to its jobs itself.
+                kernel::set_fg_pgid(id);
                 loop {
                     match kernel::task_exit_code(id) {
                         Some(code) => {
+                            kernel::set_fg_pgid(0);
                             print("[kernel] sh exited with code ");
                             if code < 0 {
                                 print("-");
@@ -3051,7 +3056,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.19.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.20.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

@@ -21,6 +21,9 @@
 //!     CPU affinity masks
 //!   * page cache + demand paging (0.19.0): VMAs, fault-driven
 //!     exec/mmap/brk/stack, COW fork, MAP_SHARED writeback
+//!   * signals + job control (0.20.0): handler delivery with
+//!     siginfo/ucontext frames, stop/continue, process groups
+//!     and sessions, one console foreground group (Ctrl-C/Z)
 //!
 //! No external crates. Interrupt entry stubs are written in global_asm
 //! because stable Rust has no x86-interrupt ABI; the stubs save all GPRs
@@ -2390,6 +2393,7 @@ static mut KEY_RING: [u8; KEY_RING_SIZE] = [0; KEY_RING_SIZE];
 static KEY_HEAD: AtomicUsize = AtomicUsize::new(0); // written by IRQ
 static KEY_TAIL: AtomicUsize = AtomicUsize::new(0); // read by shell
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
 static EXT_PREFIX: AtomicBool = AtomicBool::new(false);
 
@@ -2722,13 +2726,45 @@ fn handle_keyboard_irq() {
     }
     if EXT_PREFIX.swap(false, Ordering::Relaxed) {
         // Ignore extended scancodes (arrow keys, fake shift E0 2A/E0 AA, etc.)
-        // except extended numpad Enter (E0 1C) and '/' (E0 35).
+        // except extended numpad Enter (E0 1C), '/' (E0 35) and
+        // right Ctrl (E0 1D / E0 9D) for job control.
         match sc {
             0x1C => key_push(b'\n'),
             0x35 => key_push(b'/'),
+            0x1D => CTRL_DOWN.store(true, Ordering::Relaxed),
+            0x9D => CTRL_DOWN.store(false, Ordering::Relaxed),
             _ => {}
         }
         return;
+    }
+    match sc {
+        0x1D => {
+            CTRL_DOWN.store(true, Ordering::Relaxed);
+            return;
+        }
+        0x9D => {
+            CTRL_DOWN.store(false, Ordering::Relaxed);
+            return;
+        }
+        _ => {}
+    }
+    if CTRL_DOWN.load(Ordering::Relaxed) && sc & 0x80 == 0 {
+        // Job control (0.20.0): Ctrl-C/Z/\ signal the console
+        // foreground process group instead of queueing a byte.
+        let sig = match sc {
+            0x2E => Some(SIG_INT),  // c
+            0x2C => Some(SIG_TSTP), // z
+            0x2B => Some(SIG_QUIT), // backslash
+            _ => None,
+        };
+        if let Some(sig) = sig {
+            let pgid = fg_pgid();
+            crate::klog!("[kbd] ctrl signal {} to foreground pgid {}", sig, pgid);
+            if pgid != 0 {
+                let _ = send_signal_pgrp(pgid, sig, 128);
+            }
+            return;
+        }
     }
     match sc {
         0x2A | 0x36 => SHIFT_DOWN.store(true, Ordering::Relaxed),
@@ -2794,9 +2830,58 @@ fn exception_name(v: u64) -> &'static str {
     }
 }
 
+/// Signal checkpoint on interrupt return to ring 3 (0.20.0).
+/// Runs on the interrupted task's kernel stack even if the tick
+/// preempted it meanwhile: the dispatch invocation resumes with
+/// that task current again, so delivery targets the right frame.
+fn sig_checkpoint_irq(f: &mut InterruptFrame) {
+    if current_proc().is_none() {
+        return;
+    }
+    let mut regs = SigRegs {
+        rax: f.rax,
+        rbx: f.rbx,
+        rcx: f.rcx,
+        rdx: f.rdx,
+        rsi: f.rsi,
+        rdi: f.rdi,
+        rbp: f.rbp,
+        r8: f.r8,
+        r9: f.r9,
+        r10: f.r10,
+        r11: f.r11,
+        r12: f.r12,
+        r13: f.r13,
+        r14: f.r14,
+        r15: f.r15,
+        rip: f.rip,
+        rsp: f.rsp,
+        rflags: f.rflags,
+    };
+    sig_checkpoint(&mut regs);
+    f.rax = regs.rax;
+    f.rbx = regs.rbx;
+    f.rcx = regs.rcx;
+    f.rdx = regs.rdx;
+    f.rsi = regs.rsi;
+    f.rdi = regs.rdi;
+    f.rbp = regs.rbp;
+    f.r8 = regs.r8;
+    f.r9 = regs.r9;
+    f.r10 = regs.r10;
+    f.r11 = regs.r11;
+    f.r12 = regs.r12;
+    f.r13 = regs.r13;
+    f.r14 = regs.r14;
+    f.r15 = regs.r15;
+    f.rip = regs.rip;
+    f.rsp = regs.rsp;
+    f.rflags = regs.rflags;
+}
+
 #[no_mangle]
 pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
-    let f = unsafe { &*frame };
+    let f = unsafe { &mut *frame };
     match f.vector {
         32 => {
             // PIT IRQ0: the tick in PIC fallback mode; in APIC mode
@@ -2804,7 +2889,11 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             // not started yet) and is masked afterwards.
             TICKS.fetch_add(1, Ordering::Relaxed);
             pic_eoi(0);
-            sched_tick(true, f.cs & 3 == 3);
+            let from_user = f.cs & 3 == 3;
+            sched_tick(true, from_user);
+            if from_user {
+                sig_checkpoint_irq(f);
+            }
         }
         48 => {
             // Local APIC timer (100 Hz, every CPU). EOI first so a
@@ -2815,7 +2904,11 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
             if cpu == 0 {
                 TICKS.fetch_add(1, Ordering::Relaxed);
             }
-            sched_tick(cpu == 0, f.cs & 3 == 3);
+            let from_user = f.cs & 3 == 3;
+            sched_tick(cpu == 0, from_user);
+            if from_user {
+                sig_checkpoint_irq(f);
+            }
         }
         49 => {
             // Reschedule IPI: work appeared; switch if something
@@ -2876,6 +2969,9 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
                 lapic_eoi();
             } else {
                 pic_eoi(1);
+            }
+            if f.cs & 3 == 3 {
+                sig_checkpoint_irq(f);
             }
         }
         44 => {
@@ -3796,6 +3892,9 @@ pub enum TaskState {
     Running,
     Sleeping,
     Finished,
+    /// Stopped by SIGSTOP/SIGTSTP/... (job control, 0.20.0):
+    /// never picked until SIGCONT (or SIGKILL) arrives.
+    Stopped,
 }
 
 impl TaskState {
@@ -3805,6 +3904,7 @@ impl TaskState {
             TaskState::Running => 1,
             TaskState::Sleeping => 2,
             TaskState::Finished => 3,
+            TaskState::Stopped => 4,
         }
     }
     fn from_u8(v: u8) -> TaskState {
@@ -3812,6 +3912,7 @@ impl TaskState {
             1 => TaskState::Running,
             2 => TaskState::Sleeping,
             3 => TaskState::Finished,
+            4 => TaskState::Stopped,
             _ => TaskState::Ready,
         }
     }
@@ -3821,6 +3922,7 @@ impl TaskState {
             TaskState::Running => "running",
             TaskState::Sleeping => "sleeping",
             TaskState::Finished => "finished",
+            TaskState::Stopped => "stopped",
         }
     }
 }
@@ -3872,6 +3974,13 @@ pub struct UserSpace {
     /// VMA list describing the address space (0.19.0 demand
     /// paging). Fork clones the parent's; exec replaces it.
     vmas: alloc::vec::Vec<Vma>,
+    /// Process group / session for a fresh process (0.20.0):
+    /// fork inherits the parent's; 0 = own pid (kernel spawn).
+    pgid: usize,
+    sid: usize,
+    /// Signal dispositions inherited by fork (0.20.0); fresh
+    /// spawns start all-default. Ignored for thread spawns.
+    sig_actions: SigActions,
 }
 
 /// Saved ring-3 register state a fork child resumes with.
@@ -3972,6 +4081,30 @@ enum GroupState {
     ExecKill,
 }
 
+/// One signal disposition (rt_sigaction state, 0.20.0).
+#[derive(Clone, Copy)]
+struct SigAct {
+    handler: u64,  // 0 = SIG_DFL, 1 = SIG_IGN, else user VA
+    flags: u64,    // SA_* bits as passed by musl
+    restorer: u64, // SA_RESTORER trampoline (musl __restore_rt)
+    mask: u64,     // extra signals blocked inside the handler
+}
+
+/// Heap-boxed dispositions: [SigAct; 64] is 2 KiB and must not
+/// ride kernel stacks by value (UserSpace/ProcData move around).
+type SigActions = alloc::boxed::Box<[SigAct]>;
+
+fn sig_actions_default() -> SigActions {
+    alloc::vec![SIG_ACT_DFL; 64].into_boxed_slice()
+}
+
+const SIG_ACT_DFL: SigAct = SigAct {
+    handler: 0,
+    flags: 0,
+    restorer: 0,
+    mask: 0,
+};
+
 struct ProcData {
     /// Leader task id (= getpid for every thread).
     tgid: usize,
@@ -3996,6 +4129,26 @@ struct ProcData {
     exec_owner: usize,
     /// VMA list (0.19.0): every user region, demand-paged.
     vmas: alloc::vec::Vec<Vma>,
+    /// Process group id / session id (0.20.0 job control).
+    pgid: usize,
+    sid: usize,
+    /// Signal dispositions, shared by every thread (0.20.0).
+    /// Index = signal - 1. handler 0 = SIG_DFL, 1 = SIG_IGN.
+    sig_actions: SigActions,
+    /// Process-directed pending signals (bit sig-1).
+    sig_pending: u64,
+    /// Sender pid / si_code per pending signal (boxed: 64 each).
+    sig_senders: alloc::boxed::Box<[i32]>,
+    sig_codes: alloc::boxed::Box<[i32]>,
+    /// True while the whole thread group is stopped.
+    stopped: bool,
+    /// Signal that terminated the process (0 = normal exit);
+    /// wait4 reports it as WIFSIGNALED.
+    term_signal: u8,
+    /// alarm()/setitimer(ITIMER_REAL) deadline in ticks
+    /// (0 = disarmed) and repeat interval in ticks.
+    alarm_deadline: u64,
+    alarm_interval: u64,
 }
 
 struct ProcShared {
@@ -4205,7 +4358,7 @@ struct Task {
     /// exit the kernel writes 0 here and futex-wakes it (this is
     /// how musl releases its thread-list lock). 0 = none.
     clear_tid: u64,
-    /// Blocked-signal mask (rt_sigprocmask storage; no delivery).
+    /// Blocked-signal mask (per-thread, rt_sigprocmask).
     sigmask: u64,
     /// Set by futex_wake; checked by finalize_prev so a wakeup
     /// that lands before the waiter actually sleeps is not lost.
@@ -4249,6 +4402,28 @@ struct Task {
     /// CPU affinity mask (bit per CPU index); pick_next never
     /// places the task outside it. u64::MAX = anywhere.
     affinity: u64,
+    /// Thread-directed pending signals (bit sig-1, 0.20.0).
+    sig_pending: u64,
+    /// Sender/si_code for thread-directed pending (last one).
+    sig_sender: i32,
+    sig_code: i32,
+    /// set_robust_list head (0 = none); walked on thread exit.
+    robust_list: u64,
+    /// Mirror of the process stopped flag for scheduler checks
+    /// that cannot take the process lock (pick_next, tick wake).
+    stopped: bool,
+    /// Leader only: terminating signal (0 = exited normally).
+    term_signal: u8,
+    /// Leader only: unreported stop signal for waitpid
+    /// WUNTRACED (0 = none); cleared when reported or continued.
+    stop_report: u8,
+    /// Leader only: unreported SIGCONT for waitpid WCONTINUED.
+    cont_report: bool,
+    /// sigaltstack registration (0 = none).
+    altstack_sp: u64,
+    /// Pre-sigsuspend mask to restore at sigreturn (0.20.0).
+    sig_suspend_saved: Option<u64>,
+    altstack_size: u64,
     /// CPU this task is running on / last ran on (-1 = never).
     cpu: i32,
     /// Pinned CPU for idle tasks (-1 = may run anywhere / migrate).
@@ -4282,6 +4457,7 @@ pub struct TaskInfo {
     pub policy: u8,
     pub rt_prio: u8,
     pub affinity: u64,
+    pub pgid: usize,
 }
 
 static mut TASKS: [Option<Task>; MAX_TASKS] = [const { None }; MAX_TASKS];
@@ -4459,6 +4635,17 @@ fn init_scheduler() {
             rt_prio: 0,
             vruntime: 0,
             affinity: u64::MAX,
+            sig_pending: 0,
+            sig_sender: 0,
+            sig_code: 0,
+            robust_list: 0,
+            stopped: false,
+            term_signal: 0,
+            stop_report: 0,
+            cont_report: false,
+            altstack_sp: 0,
+            sig_suspend_saved: None,
+            altstack_size: 0,
             cpu: 0,
             pinned_cpu: -1,
             is_idle: false,
@@ -4614,6 +4801,16 @@ fn spawn_inner(
                                         group: GroupState::Running,
                                         exec_owner: 0,
                                         vmas: core::mem::take(&mut u.vmas),
+                                        pgid: if u.pgid != 0 { u.pgid } else { i },
+                                        sid: if u.sid != 0 { u.sid } else { i },
+                                        sig_actions: u.sig_actions,
+                                        sig_pending: 0,
+                                        sig_senders: alloc::vec![0; 64].into_boxed_slice(),
+                                        sig_codes: alloc::vec![0; 64].into_boxed_slice(),
+                                        stopped: false,
+                                        term_signal: 0,
+                                        alarm_deadline: 0,
+                                        alarm_interval: 0,
                                     });
                                     (Some(proc), i, u.parent)
                                 }
@@ -4677,6 +4874,17 @@ fn spawn_inner(
                     rt_prio: inh_rt,
                     vruntime: inh_vruntime,
                     affinity: inh_affinity,
+                    sig_pending: 0,
+                    sig_sender: 0,
+                    sig_code: 0,
+                    robust_list: 0,
+                    stopped: false,
+                    term_signal: 0,
+                    stop_report: 0,
+                    cont_report: false,
+                    altstack_sp: 0,
+                    sig_suspend_saved: None,
+                    altstack_size: 0,
                     cpu: -1,
                     pinned_cpu,
                     is_idle,
@@ -4719,7 +4927,7 @@ fn pick_next(cur: usize, cpu: usize) -> Option<usize> {
     for step in 1..=MAX_TASKS {
         let i = (cur + step) % MAX_TASKS;
         if let Some(t) = &tasks[i] {
-            if t.state != TaskState::Ready {
+            if t.state != TaskState::Ready || t.stopped {
                 continue;
             }
             if t.pinned_cpu >= 0 && t.pinned_cpu as usize != cpu {
@@ -4782,6 +4990,13 @@ fn finalize_prev() {
                 if state == TaskState::Sleeping && t.futex_woken {
                     state = TaskState::Ready;
                     wake_clamp(t);
+                }
+                // A stop signal landed while switching away:
+                // park instead of becoming runnable (0.20.0).
+                if t.stopped
+                    && matches!(state, TaskState::Ready | TaskState::Sleeping)
+                {
+                    state = TaskState::Stopped;
                 }
                 t.state = state;
             }
@@ -4922,6 +5137,10 @@ pub fn sleep_ticks(n: u64) {
         cli();
     }
     sti();
+    // Job control: freeze here while stopped (0.20.0); blocking
+    // poll loops all funnel through sleep_ms, so a stopped
+    // process stops mid-syscall and resumes after SIGCONT.
+    sig_park_if_stopped();
     // exit_group checkpoint: blocking poll loops (pipe/socket/
     // waitpid/nanosleep) all funnel through here, so a thread
     // blocked in one dies within a tick of a group exit instead
@@ -5146,6 +5365,11 @@ pub fn task_snapshot(out: &mut [Option<TaskInfo>; MAX_TASKS]) -> usize {
                 policy: t.policy,
                 rt_prio: t.rt_prio,
                 affinity: t.affinity,
+                pgid: t
+                    .proc
+                    .as_ref()
+                    .map(|p| p.with(|d| d.pgid))
+                    .unwrap_or(0),
             });
             if out[i].is_some() {
                 count += 1;
@@ -5243,11 +5467,12 @@ fn sched_tick(advance_global: bool, from_user: bool) {
     let mut woke = false;
     let mut preempt = false;
     let kill_cur;
+    let stop_cur;
     {
         let flags = SCHED_LOCK.lock();
         let now = ticks();
-        // (policy, rt_prio, vruntime, nice, is_idle, affinity_ok, kill_pending)
-        let mut cur_info = (SCHED_OTHER, 0u8, 0u64, 0i32, true, true, false);
+        // (policy, rt_prio, vruntime, nice, is_idle, affinity_ok, kill_pending, stopped)
+        let mut cur_info = (SCHED_OTHER, 0u8, 0u64, 0i32, true, true, false, false);
         unsafe {
             let tasks = &mut *ptr::addr_of_mut!(TASKS);
             charge_current(cpu, cur);
@@ -5261,14 +5486,21 @@ fn sched_tick(advance_global: bool, from_user: bool) {
                     t.is_idle,
                     cpu >= 64 || t.affinity & (1u64 << cpu) != 0,
                     t.kill_pending && t.proc.is_none(),
+                    t.stopped && t.proc.is_some(),
                 );
             }
             if advance_global {
                 for t in tasks.iter_mut().flatten() {
                     if t.state == TaskState::Sleeping && now >= t.wake_tick {
-                        t.state = TaskState::Ready;
-                        wake_clamp(t);
-                        woke = true;
+                        if t.stopped {
+                            // Deadline passed while stopped: park
+                            // until SIGCONT (0.20.0).
+                            t.state = TaskState::Stopped;
+                        } else {
+                            t.state = TaskState::Ready;
+                            wake_clamp(t);
+                            woke = true;
+                        }
                     }
                 }
             }
@@ -5334,16 +5566,25 @@ fn sched_tick(advance_global: bool, from_user: bool) {
             }
         }
         kill_cur = cur_info.6;
+        stop_cur = cur_info.7;
         SCHED_LOCK.unlock(flags);
     }
     if woke {
         kick_idle_cpus();
+    }
+    if advance_global {
+        sig_alarm_scan();
     }
     if kill_cur {
         // kill() flagged this kernel task while it was running
         // here; terminate from the tick (never returns to it).
         crate::klog!("[sched] killed running task {} (tick)", cur);
         schedule_to(TaskState::Finished);
+    } else if from_user && stop_cur {
+        // Stop signal for the busy ring-3 task on this CPU:
+        // park it from the tick (IRQ frame stays on its kernel
+        // stack; SIGCONT resumes it into the checkpoint).
+        schedule_to(TaskState::Stopped);
     } else if preempt {
         schedule_locked();
     }
@@ -5492,6 +5733,12 @@ const SYS_SYMLINK: u64 = 41;
 const SYS_READLINK: u64 = 42;
 const SYS_SETPRIORITY: u64 = 43; // setpriority(nice) for self, clamped
 const SYS_GETPRIORITY: u64 = 44; // getpriority() -> own nice
+const SYS_KILL: u64 = 45; // kill(pid, sig) — pid forms like Linux
+const SYS_SIGACTION: u64 = 46; // sigaction(sig, handler 0=DFL 1=IGN)
+const SYS_SETPGID: u64 = 47; // setpgid(pid, pgid)
+const SYS_GETPGID: u64 = 48; // getpgid(pid) (0 = self)
+const SYS_TCGETPGRP: u64 = 49; // console foreground pgid
+const SYS_TCSETPGRP: u64 = 50; // set console foreground pgid
 
 const ERR_EBADF: i64 = -9;
 const ERR_ECHILD: i64 = -10;
@@ -6182,7 +6429,7 @@ fn futex_wake(tgid: usize, addr: u64, n: i64, bitset: u32) -> i64 {
             for &id in woken[..count].iter() {
                 if let Some(t) = &mut tasks[id] {
                     t.futex_woken = true;
-                    if t.state == TaskState::Sleeping {
+                    if t.state == TaskState::Sleeping && !t.stopped {
                         t.state = TaskState::Ready;
                         wake_clamp(t);
                     }
@@ -6221,7 +6468,7 @@ fn futex_wake_all(tgid: usize) {
             for &id in woken[..count].iter() {
                 if let Some(t) = &mut tasks[id] {
                     t.futex_woken = true;
-                    if t.state == TaskState::Sleeping {
+                    if t.state == TaskState::Sleeping && !t.stopped {
                         t.state = TaskState::Ready;
                         wake_clamp(t);
                     }
@@ -6302,6 +6549,20 @@ fn futex_wait(addr: u64, val: u32, deadline: u64, bitset: u32) -> i64 {
         sti();
         // Group exit wins over any futex outcome.
         group_exit_checkpoint();
+        // A handler signal interrupts the wait (0.20.0): the
+        // handler runs at syscall return. SA_RESTART waits are
+        // not interrupted (documented: handler deferred).
+        if sig_eintr_pending() {
+            let flags = FUTEX_LOCK.lock();
+            let waiters = unsafe { &mut *ptr::addr_of_mut!(FUTEX_WAITERS) };
+            for slot in waiters.iter_mut() {
+                if matches!(slot, Some(w) if w.task == cur && w.tgid == tgid && w.addr == addr) {
+                    *slot = None;
+                }
+            }
+            FUTEX_LOCK.unlock(flags);
+            return ERR_EINTR;
+        }
         // Still enqueued => we timed out (or a spurious scheduler
         // wakeup); dequeued => a real wake.
         let still_queued = {
@@ -6367,7 +6628,7 @@ fn futex_requeue(addr: u64, wake_n: i64, move_n: i64, addr2: u64) -> i64 {
             for &id in woken[..woken_count].iter() {
                 if let Some(t) = &mut tasks[id] {
                     t.futex_woken = true;
-                    if t.state == TaskState::Sleeping {
+                    if t.state == TaskState::Sleeping && !t.stopped {
                         t.state = TaskState::Ready;
                         wake_clamp(t);
                     }
@@ -6385,15 +6646,76 @@ fn futex_requeue(addr: u64, wake_n: i64, move_n: i64, addr2: u64) -> i64 {
 /// terminates at its next checkpoint; a plain exit ends only this
 /// thread, and the process lives until its last thread ends.
 /// Never returns.
+/// Walk the exiting thread's robust list (0.20.0): mutexes it
+/// still owns get FUTEX_OWNER_DIED and their waiters are woken,
+/// so pthread_mutex_lock returns EOWNERDEAD instead of hanging.
+/// Best-effort against the user list: bounded, pointer-checked,
+/// only present pages (a held mutex is necessarily touched).
+fn robust_list_exit(tgid: usize, tid: usize, cr3: u64, head: u64) {
+    if head == 0 || cr3 == 0 {
+        return;
+    }
+    let read64 = |va: u64| -> Option<u64> {
+        let phys = translate_cr3(cr3, va, false)?;
+        if va % 8 != 0 {
+            return None;
+        }
+        Some(unsafe { *(phys_to_virt(phys) as *const u64) })
+    };
+    let read32 = |va: u64| -> Option<u32> {
+        let phys = translate_cr3(cr3, va, false)?;
+        if va % 4 != 0 {
+            return None;
+        }
+        Some(unsafe { *(phys_to_virt(phys) as *const u32) })
+    };
+    // robust_list_head { list.next, futex_offset, list_op_pending }
+    let (mut entry, offset, pending) =
+        match (read64(head), read64(head + 8), read64(head + 16)) {
+            (Some(a), Some(b), Some(c)) => (a, b as i64, c),
+            _ => return,
+        };
+    let handle = |entry: u64| {
+        let futex_va = (entry as i64).wrapping_add(offset) as u64;
+        if let Some(word) = read32(futex_va) {
+            // Owner tid in low 30 bits; keep WAITERS, set DIED.
+            if word & 0x3fff_ffff == tid as u32 {
+                write_u32_user_cr3(cr3, futex_va, word | 0x4000_0000);
+                futex_wake(tgid, futex_va, 1, u32::MAX);
+            }
+        }
+    };
+    if pending != 0 && pending != head {
+        handle(pending);
+    }
+    for _ in 0..64 {
+        if entry == 0 || entry == head {
+            break;
+        }
+        handle(entry);
+        match read64(entry) {
+            Some(next) => entry = next,
+            None => break,
+        }
+    }
+}
+
 fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
     cli();
     let cur = current_task_id();
-    let (name, proc, tgid, clear_tid, cr3) = {
+    let (name, proc, tgid, clear_tid, cr3, robust_list) = {
         let flags = SCHED_LOCK.lock();
         let out = unsafe {
             match &(*ptr::addr_of!(TASKS))[cur] {
-                Some(t) => (t.name, t.proc.clone(), t.tgid, t.clear_tid, t.cr3),
-                None => ("?", None, cur, 0, 0),
+                Some(t) => (
+                    t.name,
+                    t.proc.clone(),
+                    t.tgid,
+                    t.clear_tid,
+                    t.cr3,
+                    t.robust_list,
+                ),
+                None => ("?", None, cur, 0, 0, 0),
             }
         };
         SCHED_LOCK.unlock(flags);
@@ -6401,7 +6723,11 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
     };
     let mut last = true;
     let mut final_code = code;
+    let mut notify_parent = 0usize;
     if let Some(p) = &proc {
+        // Robust mutexes owned by this thread become owner-died
+        // before joiners are released (0.20.0).
+        robust_list_exit(tgid, cur, cr3, robust_list);
         // clear_child_tid: zero the word and wake its futex before
         // anything is freed. For musl this releases the thread
         // list lock the exiting thread still holds.
@@ -6419,6 +6745,9 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
         last = live == 0;
         if let GroupState::Exiting(c) = group_state {
             final_code = c;
+        }
+        if last {
+            notify_parent = parent;
         }
         if group {
             // Wake blocked threads so they hit the checkpoint.
@@ -6475,6 +6804,7 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
                             leader.exit_code = final_code;
                             leader.exit_deferred = false;
                             leader.parent = parent;
+                            leader.term_signal = p.with(|d| d.term_signal);
                         }
                     }
                 }
@@ -6489,6 +6819,11 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
                 // State stays Running until the incoming task
                 // finalises us as Finished after the switch.
                 t.exit_code = if last { final_code } else { code };
+                if last && cur == tgid {
+                    if let Some(p) = &proc {
+                        t.term_signal = p.with(|d| d.term_signal);
+                    }
+                }
                 if !last && cur == tgid {
                     // Leader gone, threads remain: keep the slot
                     // (tgid must not be reused) and defer the
@@ -6499,6 +6834,9 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
             }
         }
         SCHED_LOCK.unlock(flags);
+    }
+    if notify_parent != 0 {
+        sig_notify_parent(notify_parent, false);
     }
     crate::klog!(
         "[user] task {} ({}) {} code={}{}",
@@ -7719,6 +8057,9 @@ fn sys_read_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
                 if eof {
                     return 0;
                 }
+                if sig_eintr_pending() {
+                    return ERR_EINTR;
+                }
                 sleep_ms(10);
             }
         }
@@ -7752,6 +8093,9 @@ fn sys_read_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
                     None => {
                         if n > 0 {
                             break;
+                        }
+                        if sig_eintr_pending() {
+                            return ERR_EINTR;
                         }
                         sleep_ms(10);
                     }
@@ -7899,14 +8243,27 @@ fn sys_write_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
                     }
                     PIPE_LOCK.unlock(flags);
                     if broken {
-                        return if done + off > 0 {
-                            (done + off) as i64
-                        } else {
-                            ERR_EPIPE
-                        };
+                        if done + off == 0 {
+                            // SIGPIPE for Linux-ABI programs
+                            // (0.20.0); the Muse ABI keeps the
+                            // plain -EPIPE contract sh relies on.
+                            if linux_abi_current() {
+                                let _ = send_signal(
+                                    current_tgid(),
+                                    SIG_PIPE,
+                                    Some(current_task_id()),
+                                    128,
+                                );
+                            }
+                            return ERR_EPIPE;
+                        }
+                        return (done + off) as i64;
                     }
                     off += wrote;
                     if wrote == 0 {
+                        if done == 0 && sig_eintr_pending() {
+                            return ERR_EINTR;
+                        }
                         sleep_ms(10); // ring full: wait for reader
                     }
                 }
@@ -8298,7 +8655,7 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
     let mut frames = alloc::vec::Vec::new();
     let mut pages = 0usize;
     let mut downgraded = false;
-    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, child_cwd, child_vmas) = {
+    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, child_cwd, child_vmas, child_pgid, child_sid, child_actions) = {
         let copied = proc.with(|d| {
             let parent_cr3 = d.cr3;
             let child_vmas = d.vmas.clone();
@@ -8330,6 +8687,9 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
                 d.fds.clone(),
                 d.cwd.clone(),
                 child_vmas,
+                d.pgid,
+                d.sid,
+                d.sig_actions.clone(),
             )
         });
         match copied.0 {
@@ -8342,6 +8702,9 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
                 copied.5,
                 copied.6,
                 copied.7,
+                copied.8,
+                copied.9,
+                copied.10,
             ),
             None => {
                 free_user_frames(&frames);
@@ -8409,6 +8772,9 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
         settid_ptr: 0,
         clear_tid: 0,
         sigmask,
+        pgid: child_pgid,
+        sid: child_sid,
+        sig_actions: child_actions,
         cwd: child_cwd,
         vmas: child_vmas,
     };
@@ -8535,6 +8901,9 @@ fn sys_clone_thread(
             0
         },
         sigmask,
+        pgid: 0, // shared proc: ignored
+        sid: 0,
+        sig_actions: sig_actions_default(),
         cwd: alloc::string::String::from("/"), // shared proc: ignored
         vmas: alloc::vec::Vec::new(), // shared proc: ignored
     };
@@ -8733,6 +9102,17 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
                             d.brk_max = space.brk_max;
                             d.mmap_next = space.mmap_next;
                             d.linux_abi = space.linux_abi;
+                            // execve signal reset (0.20.0):
+                            // caught handlers revert to SIG_DFL,
+                            // SIG_IGN dispositions, the pending
+                            // mask and pgid/sid survive.
+                            for act in d.sig_actions.iter_mut() {
+                                if act.handler > 1 {
+                                    *act = SIG_ACT_DFL;
+                                }
+                            }
+                            d.alarm_deadline = 0;
+                            d.alarm_interval = 0;
                             (old, old_cr3, old_vmas)
                         }),
                         None => (alloc::vec::Vec::new(), 0, alloc::vec::Vec::new()),
@@ -8744,6 +9124,9 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
                     t.fork_regs = None;
                     t.fs_base = 0;
                     t.clear_tid = 0;
+                    t.altstack_sp = 0;
+                    t.altstack_size = 0;
+                    t.sig_suspend_saved = None;
                     t.linux_abi = space.linux_abi;
                     (space.entry, space.rsp, old, old_cr3, old_vmas)
                 }
@@ -8779,75 +9162,1479 @@ fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, has_envp: bool) -> i64 
     }
 }
 
-/// One wait scan: Ok(Some((pid, code))) reaped a zombie,
-/// Ok(None) children exist but none finished, Err(ECHILD) no
-/// (matching) children. A child whose leader exited but whose
-/// threads still run counts as existing, not reapable.
-fn wait_scan(pid_arg: i64) -> Result<Option<(usize, i64)>, i64> {
+/// One waitable child event (0.20.0 job control).
+enum WaitEvent {
+    /// (pid, raw exit code, terminating signal or 0)
+    Exited(usize, i64, u8),
+    /// (pid, stop signal)
+    Stopped(usize, u8),
+    /// (pid)
+    Continued(usize),
+}
+
+const WAIT_WNOHANG: u64 = 1;
+const WAIT_WUNTRACED_LINUX: u64 = 2;
+const WAIT_WCONTINUED_LINUX: u64 = 8;
+
+/// One wait scan: Ok(Some(event)) for a reportable child state
+/// change, Ok(None) children exist but nothing reportable,
+/// Err(ECHILD) no (matching) children. pid forms follow Linux:
+/// >0 that child, -1 any, 0 caller's process group, <-1 that
+/// process group. A child whose leader exited but whose threads
+/// still run counts as existing, not reapable. Stop/continue
+/// reports are consumed exactly once.
+fn wait_scan(pid_arg: i64, options: u64) -> Result<Option<WaitEvent>, i64> {
     let cur_tgid = current_tgid();
+    let caller_pgid = current_proc().map(|p| p.with(|d| d.pgid)).unwrap_or(0);
     let mut found_child = false;
-    let mut reaped: Option<(usize, i64)> = None;
+    let mut event: Option<WaitEvent> = None;
     let flags = SCHED_LOCK.lock();
     unsafe {
         let tasks = &mut *ptr::addr_of_mut!(TASKS);
         for t in tasks.iter_mut().flatten() {
-            if t.id != t.tgid || t.waited {
+            if t.id != t.tgid {
                 continue; // only leaders are waitable
             }
-            let is_child = t.parent == cur_tgid
-                || t.proc
-                    .as_ref()
-                    .map(|p| p.with(|d| d.parent) == cur_tgid)
-                    .unwrap_or(false);
+            let (is_child, child_pgid) = match &t.proc {
+                Some(p) => p.with(|d| (d.parent == cur_tgid, d.pgid)),
+                None => (t.parent == cur_tgid, 0),
+            };
             if !is_child || t.tgid == cur_tgid {
                 continue;
             }
-            if pid_arg > 0 && t.id as i64 != pid_arg {
+            let matches = if pid_arg > 0 {
+                t.id as i64 == pid_arg
+            } else if pid_arg == -1 {
+                true
+            } else if pid_arg == 0 {
+                child_pgid == caller_pgid && caller_pgid != 0
+            } else {
+                child_pgid as i64 == -pid_arg
+            };
+            if !matches {
                 continue;
             }
+            if t.state == TaskState::Finished && t.waited {
+                continue; // already reaped: no longer a child
+            }
             found_child = true;
-            if t.state == TaskState::Finished && !t.exit_deferred {
+            if t.state == TaskState::Finished && !t.exit_deferred && !t.waited {
                 t.waited = true;
-                reaped = Some((t.id, t.exit_code));
+                event = Some(WaitEvent::Exited(t.id, t.exit_code, t.term_signal));
+                break;
+            }
+            if options & WAIT_WUNTRACED_LINUX != 0 && t.stop_report != 0 {
+                let sig = t.stop_report;
+                t.stop_report = 0;
+                event = Some(WaitEvent::Stopped(t.id, sig));
+                break;
+            }
+            if options & WAIT_WCONTINUED_LINUX != 0 && t.cont_report {
+                t.cont_report = false;
+                event = Some(WaitEvent::Continued(t.id));
                 break;
             }
         }
     }
     SCHED_LOCK.unlock(flags);
-    if reaped.is_some() || found_child {
-        Ok(reaped)
+    if event.is_some() || found_child {
+        Ok(event)
     } else {
         Err(ERR_ECHILD)
     }
 }
 
-/// waitpid(pid, status*): block until a child exits, collect its
-/// exit code exactly once. pid -1 waits for any child.
-fn sys_waitpid(pid_arg: i64, status_ptr: u64) -> i64 {
+/// waitpid(pid, status*, options): Muse ABI. Options: WNOHANG 1,
+/// WUNTRACED 2, WCONTINUED 4 (mapped to the Linux bits inside).
+/// Status is the raw exit code (signal death: 128+sig, legacy),
+/// -(1000+sig) for a stop report, -2000 for continued.
+/// Returns -EINTR when a handler signal interrupts the wait.
+fn sys_waitpid(pid_arg: i64, status_ptr: u64, options: u64) -> i64 {
     if status_ptr != 0 && !validate_user_range(status_ptr, 4, true) {
         return ERR_EFAULT;
     }
+    let mut linux_opts = 0u64;
+    if options & 2 != 0 {
+        linux_opts |= WAIT_WUNTRACED_LINUX;
+    }
+    if options & 4 != 0 {
+        linux_opts |= WAIT_WCONTINUED_LINUX;
+    }
     let cur = current_task_id();
     loop {
-        let (found_child, reaped) = match wait_scan(pid_arg) {
+        let (found_child, event) = match wait_scan(pid_arg, linux_opts) {
             Ok(r) => (true, r),
             Err(_) => (false, None),
         };
-        if let Some((id, code)) = reaped {
+        if let Some(ev) = event {
+            let (id, status) = match ev {
+                WaitEvent::Exited(id, code, _) => (id, code),
+                WaitEvent::Stopped(id, sig) => (id, -(1000 + sig as i64)),
+                WaitEvent::Continued(id) => (id, -2000),
+            };
             if status_ptr != 0 {
-                let buf = (code as i32).to_le_bytes();
+                let buf = (status as i32).to_le_bytes();
                 if !copy_to_user(status_ptr, &buf) {
                     return ERR_EFAULT;
                 }
             }
-            crate::klog!("[proc] waitpid: task {} reaped child {} code={}", cur, id, code);
+            crate::klog!("[proc] waitpid: task {} child {} status {}", cur, id, status);
             return id as i64;
         }
         if !found_child {
             return ERR_ECHILD;
         }
+        if options & WAIT_WNOHANG != 0 {
+            return 0;
+        }
+        if sig_eintr_pending() {
+            return ERR_EINTR;
+        }
         sleep_ms(10);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Signals + job control (0.20.0).
+//
+// Dispositions live in ProcData (shared by threads, inherited by
+// fork, caught handlers reset to SIG_DFL by execve, SIG_IGN kept).
+// Pending state is a bitmask per thread (tgkill/pthread_kill) plus
+// one process-directed mask; standard signals coalesce, RT signals
+// (32..64) are accepted with the same coalescing (no queueing —
+// documented). SIGKILL/SIGSTOP cannot be caught, blocked or
+// ignored.
+//
+// Delivery points, all on the way back to ring 3 so a handler
+// frame can be built on the user stack:
+//   * syscall return (both ABIs),
+//   * interrupt return (timer/keyboard/mouse) to ring 3,
+//   * synchronous faults (#PF SIGSEGV/SIGBUS, other exceptions).
+// The frame is the Linux rt frame: [restorer][siginfo 128]
+// [ucontext], handler called as (sig, &siginfo, &ucontext) when
+// SA_SIGINFO, else (sig). musl supplies __restore_rt as restorer,
+// which issues rt_sigreturn; the kernel restores registers and
+// the saved mask from the ucontext. XMM state is not saved
+// (fpregs = NULL): SysV treats xmm as caller-saved.
+//
+// Default actions run at send time when unblocked (terminate /
+// stop / continue / ignore), so a busy-looping, sleeping or
+// stopped process reacts without needing a checkpoint; blocked
+// default-action signals stay pending and act at delivery.
+// Handler signals stay pending until a delivery point; blocking
+// syscall poll loops return EINTR for them unless SA_RESTART
+// (then the handler is deferred until the call completes —
+// documented deviation; the call itself is never failed).
+//
+// Job control: pgid/sid per process (fork inherits, fresh spawns
+// are their own group/session leaders), one console foreground
+// pgid. Ctrl-C/Ctrl-Z/Ctrl-\ in the PS/2 IRQ send SIGINT/SIGTSTP/
+// SIGQUIT to the foreground group. Stopping parks every thread
+// (TaskState::Stopped, plus a per-task mirror flag the scheduler
+// checks); SIGCONT resumes them. Parents get SIGCHLD and
+// waitpid WUNTRACED/WCONTINUED reports.
+//
+// Locking: SCHED -> PROC as elsewhere. send_signal may be called
+// from IRQ context (keyboard, alarm tick): it never allocates and
+// every lock it takes is IRQ-off spin, so it cannot deadlock
+// against a holder on the same CPU.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+const SIG_HUP: u8 = 1;
+const SIG_INT: u8 = 2;
+const SIG_QUIT: u8 = 3;
+const SIG_ILL: u8 = 4;
+const SIG_TRAP: u8 = 5;
+#[allow(dead_code)]
+const SIG_ABRT: u8 = 6;
+const SIG_BUS: u8 = 7;
+const SIG_FPE: u8 = 8;
+const SIG_KILL: u8 = 9;
+#[allow(dead_code)]
+const SIG_USR1: u8 = 10;
+const SIG_SEGV: u8 = 11;
+#[allow(dead_code)]
+const SIG_USR2: u8 = 12;
+const SIG_PIPE: u8 = 13;
+const SIG_ALRM: u8 = 14;
+#[allow(dead_code)]
+const SIG_TERM: u8 = 15;
+const SIG_CHLD: u8 = 17;
+const SIG_CONT: u8 = 18;
+const SIG_STOP: u8 = 19;
+const SIG_TSTP: u8 = 20;
+const SIG_TTIN: u8 = 21;
+const SIG_TTOU: u8 = 22;
+const SIG_URG: u8 = 23;
+const SIG_WINCH: u8 = 28;
+
+const SA_NOCLDSTOP: u64 = 1;
+#[allow(dead_code)]
+const SA_SIGINFO: u64 = 4;
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+
+const ERR_EINTR: i64 = -4;
+const ERR_ESRCH_SIG: i64 = -3;
+const ERR_EPERM_SIG: i64 = -1;
+
+/// Console foreground process group (0 = kernel shell itself).
+static FG_PGID: AtomicUsize = AtomicUsize::new(0);
+
+pub fn fg_pgid() -> usize {
+    FG_PGID.load(Ordering::Relaxed)
+}
+
+pub fn set_fg_pgid(pgid: usize) {
+    FG_PGID.store(pgid, Ordering::Relaxed);
+}
+
+fn sig_bit(sig: u8) -> u64 {
+    1u64 << (sig - 1)
+}
+
+/// Signals that can never be blocked/caught/ignored.
+fn sig_uncatchable(sig: u8) -> bool {
+    sig == SIG_KILL || sig == SIG_STOP
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SigDefault {
+    Term,
+    Ign,
+    Stop,
+    Cont,
+}
+
+fn sig_default(sig: u8) -> SigDefault {
+    match sig {
+        SIG_CHLD | SIG_URG | SIG_WINCH => SigDefault::Ign,
+        SIG_CONT => SigDefault::Cont,
+        SIG_STOP | SIG_TSTP | SIG_TTIN | SIG_TTOU => SigDefault::Stop,
+        _ => SigDefault::Term,
+    }
+}
+
+/// Snapshot of one process for signal routing.
+struct SigTarget {
+    proc: alloc::sync::Arc<ProcShared>,
+    tgid: usize,
+    parent: usize,
+    pgid: usize,
+    sid: usize,
+    finished: bool,
+}
+
+/// Find a process by tgid (leader slot). None = no such process.
+fn sig_find_proc(tgid: usize) -> Option<SigTarget> {
+    if tgid == 0 || tgid >= MAX_TASKS {
+        return None;
+    }
+    let flags = SCHED_LOCK.lock();
+    let out = unsafe {
+        match &(*ptr::addr_of!(TASKS))[tgid] {
+            Some(t) if t.tgid == tgid => t.proc.as_ref().map(|p| {
+                let (parent, pgid, sid) = p.with(|d| (d.parent, d.pgid, d.sid));
+                SigTarget {
+                    proc: p.clone(),
+                    tgid,
+                    parent,
+                    pgid,
+                    sid,
+                    finished: t.state == TaskState::Finished,
+                }
+            }),
+            _ => None,
+        }
+    };
+    SCHED_LOCK.unlock(flags);
+    out
+}
+
+/// Wake threads of `tgid` so they reach a signal checkpoint:
+/// sleeping poll loops get their deadline pulled to now, stopped
+/// tasks become Ready when `unstick` (SIGKILL/SIGCONT), and one
+/// futex waiter of the group is dequeued (its wait returns EINTR
+/// or spurious-0 after re-checking, never a lost wakeup for the
+/// futex word itself because waiters re-validate the value).
+fn sig_wake_threads(tgid: usize, only_tid: Option<usize>, unstick: bool) {
+    let flags = SCHED_LOCK.lock();
+    let now = ticks();
+    unsafe {
+        for t in (*ptr::addr_of_mut!(TASKS)).iter_mut().flatten() {
+            if t.tgid != tgid || t.proc.is_none() {
+                continue;
+            }
+            if let Some(tid) = only_tid {
+                if t.id != tid {
+                    continue;
+                }
+            }
+            match t.state {
+                TaskState::Sleeping => {
+                    t.wake_tick = now;
+                    t.futex_woken = true;
+                }
+                TaskState::Stopped if unstick => {
+                    t.state = TaskState::Ready;
+                    wake_clamp(t);
+                }
+                _ => {}
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    // Dequeue futex waiters of the target thread(s): a thread
+    // blocked in FUTEX_WAIT must observe the signal. Siblings
+    // woken this way re-check the futex word and re-wait.
+    {
+        let flags = FUTEX_LOCK.lock();
+        let waiters = unsafe { &mut *ptr::addr_of_mut!(FUTEX_WAITERS) };
+        for slot in waiters.iter_mut() {
+            let hit = matches!(slot, Some(w) if w.tgid == tgid
+                && only_tid.map_or(true, |tid| w.task == tid));
+            if hit {
+                *slot = None;
+            }
+        }
+        FUTEX_LOCK.unlock(flags);
+    }
+    kick_idle_cpus();
+}
+
+/// Mark every thread of the group stopped/unstopped (mirror flag
+/// + proc flag). Returns true if the state actually changed.
+fn sig_set_stopped(tgid: usize, stopped: bool) -> bool {
+    let target = match sig_find_proc(tgid) {
+        Some(t) => t,
+        None => return false,
+    };
+    let changed = target.proc.with(|d| {
+        let was = d.stopped;
+        d.stopped = stopped;
+        was != stopped
+    });
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        for t in (*ptr::addr_of_mut!(TASKS)).iter_mut().flatten() {
+            if t.tgid == tgid && t.proc.is_some() {
+                t.stopped = stopped;
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    changed
+}
+
+/// Notify the parent of a child state change (exit/stop/cont):
+/// SIGCHLD, honouring SA_NOCLDSTOP for stop/cont reports.
+fn sig_notify_parent(parent: usize, stop_or_cont: bool) {
+    if parent == 0 {
+        return;
+    }
+    if stop_or_cont {
+        if let Some(p) = sig_find_proc(parent) {
+            let nocl = p
+                .proc
+                .with(|d| d.sig_actions[(SIG_CHLD - 1) as usize].flags & SA_NOCLDSTOP != 0);
+            if nocl {
+                return;
+            }
+        }
+    }
+    let _ = send_signal(parent, SIG_CHLD, None, 1);
+}
+
+/// Terminate a whole process by signal: group-exit with the
+/// legacy 128+sig code, term_signal recorded for wait4.
+fn sig_kill_process(target: &SigTarget, sig: u8) {
+    let code = 128 + sig as i64;
+    target.proc.with(|d| {
+        if d.group == GroupState::Running {
+            d.group = GroupState::Exiting(code);
+            d.term_signal = sig;
+        }
+        d.stopped = false;
+    });
+    // Unstick stopped/sleeping threads so they hit the group-exit
+    // checkpoint now (SIGKILL must work on a stopped process).
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        for t in (*ptr::addr_of_mut!(TASKS)).iter_mut().flatten() {
+            if t.tgid == target.tgid && t.proc.is_some() {
+                t.stopped = false;
+                if t.state == TaskState::Stopped {
+                    t.state = TaskState::Ready;
+                    wake_clamp(t);
+                }
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    sig_wake_threads(target.tgid, None, true);
+    futex_wake_all(target.tgid);
+    crate::klog!(
+        "[sig] process {} terminated by signal {} (exit {})",
+        target.tgid,
+        sig,
+        code
+    );
+}
+
+/// Stop a whole process (default stop action). Records the
+/// waitpid stop report on the leader and notifies the parent.
+fn sig_stop_process(target: &SigTarget, sig: u8) {
+    // Pending SIGCONT is discarded by a stop, and vice versa.
+    target
+        .proc
+        .with(|d| d.sig_pending &= !sig_bit(SIG_CONT));
+    if !sig_set_stopped(target.tgid, true) {
+        return; // already stopped
+    }
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        if let Some(leader) = &mut (*ptr::addr_of_mut!(TASKS))[target.tgid] {
+            if leader.tgid == target.tgid {
+                leader.stop_report = sig;
+                leader.cont_report = false;
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    crate::klog!("[sig] process {} stopped by signal {}", target.tgid, sig);
+    sig_notify_parent(target.parent, true);
+}
+
+/// Continue a stopped process (SIGCONT default action).
+fn sig_continue_process(target: &SigTarget) {
+    // Pending stop signals are discarded by SIGCONT.
+    target.proc.with(|d| {
+        d.sig_pending &= !(sig_bit(SIG_STOP)
+            | sig_bit(SIG_TSTP)
+            | sig_bit(SIG_TTIN)
+            | sig_bit(SIG_TTOU));
+    });
+    // Also drop thread-directed pending stops.
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        for t in (*ptr::addr_of_mut!(TASKS)).iter_mut().flatten() {
+            if t.tgid == target.tgid {
+                t.sig_pending &= !(sig_bit(SIG_STOP)
+                    | sig_bit(SIG_TSTP)
+                    | sig_bit(SIG_TTIN)
+                    | sig_bit(SIG_TTOU));
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    if sig_set_stopped(target.tgid, false) {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            if let Some(leader) = &mut (*ptr::addr_of_mut!(TASKS))[target.tgid] {
+                if leader.tgid == target.tgid {
+                    leader.stop_report = 0;
+                    leader.cont_report = true;
+                }
+            }
+        }
+        SCHED_LOCK.unlock(flags);
+        crate::klog!("[sig] process {} continued", target.tgid);
+        sig_wake_threads(target.tgid, None, true);
+        sig_notify_parent(target.parent, true);
+    }
+}
+
+/// Is `sig` blocked in the given thread (or in every thread of
+/// the group when `tid` is None)? Also returns a tid that has it
+/// unblocked, for waking.
+fn sig_blocked_state(tgid: usize, tid: Option<usize>, sig: u8) -> (bool, Option<usize>) {
+    if sig_uncatchable(sig) {
+        return (false, None);
+    }
+    let flags = SCHED_LOCK.lock();
+    let mut any_unblocked = None;
+    let mut target_blocked = true;
+    unsafe {
+        for t in (*ptr::addr_of!(TASKS)).iter().flatten() {
+            if t.tgid != tgid || t.proc.is_none() || t.state == TaskState::Finished {
+                continue;
+            }
+            let blocked = t.sigmask & sig_bit(sig) != 0;
+            if let Some(want) = tid {
+                if t.id == want {
+                    target_blocked = blocked;
+                    if !blocked {
+                        any_unblocked = Some(t.id);
+                    }
+                }
+            } else if !blocked && any_unblocked.is_none() {
+                any_unblocked = Some(t.id);
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    match tid {
+        Some(_) => (target_blocked, any_unblocked),
+        None => (any_unblocked.is_none(), any_unblocked),
+    }
+}
+
+/// Send `sig` to a process (tid = None) or one thread.
+/// `notify` is false for the internal SIGCHLD path to bound
+/// recursion. Returns 0 or -errno.
+fn send_signal(tgid: usize, sig: u8, tid: Option<usize>, si_code: i32) -> i64 {
+    if sig == 0 {
+        // Existence check only.
+        return if sig_find_proc(tgid).is_some() {
+            0
+        } else {
+            ERR_ESRCH_SIG
+        };
+    }
+    if sig > 64 {
+        return ERR_EINVAL;
+    }
+    let target = match sig_find_proc(tgid) {
+        Some(t) => t,
+        None => return ERR_ESRCH_SIG,
+    };
+    if target.finished {
+        return 0; // zombie: kill succeeds, nothing happens
+    }
+    if let Some(want) = tid {
+        // The thread must exist in this group.
+        let flags = SCHED_LOCK.lock();
+        let ok = unsafe {
+            matches!(&(*ptr::addr_of!(TASKS))[want.min(MAX_TASKS - 1)],
+                Some(t) if t.tgid == tgid && t.proc.is_some()
+                    && t.state != TaskState::Finished)
+        };
+        SCHED_LOCK.unlock(flags);
+        if want >= MAX_TASKS || !ok {
+            return ERR_ESRCH_SIG;
+        }
+    }
+    let act = target
+        .proc
+        .with(|d| d.sig_actions[(sig - 1) as usize]);
+    let (blocked, unblocked_tid) = sig_blocked_state(tgid, tid, sig);
+
+    // SIGCONT always continues first, handler or not.
+    if sig == SIG_CONT {
+        sig_continue_process(&target);
+        if act.handler <= 1 {
+            return 0;
+        }
+        // Handler installed: fall through to pending delivery.
+    }
+    // SIGKILL: immediate, uncatchable.
+    if sig == SIG_KILL {
+        sig_kill_process(&target, sig);
+        return 0;
+    }
+    // SIGSTOP: immediate stop, uncatchable.
+    if sig == SIG_STOP {
+        sig_stop_process(&target, sig);
+        return 0;
+    }
+    if act.handler == 1 {
+        return 0; // SIG_IGN: discarded even when blocked
+    }
+    if act.handler == 0 {
+        match sig_default(sig) {
+            SigDefault::Ign => {
+                if !blocked {
+                    return 0;
+                }
+                // Blocked default-ignore stays pending (sigwait).
+            }
+            SigDefault::Cont => return 0, // handled above
+            SigDefault::Stop => {
+                if !blocked {
+                    sig_stop_process(&target, sig);
+                    return 0;
+                }
+            }
+            SigDefault::Term => {
+                if !blocked {
+                    sig_kill_process(&target, sig);
+                    return 0;
+                }
+            }
+        }
+    }
+    // Pending delivery (handler, or blocked default action).
+    // Record sender for siginfo (kernel-generated: pid 0).
+    let sender = if current_proc().is_some() {
+        current_tgid() as i32
+    } else {
+        0
+    };
+    match tid {
+        Some(want) => {
+            let flags = SCHED_LOCK.lock();
+            unsafe {
+                if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[want] {
+                    t.sig_pending |= sig_bit(sig);
+                    t.sig_sender = sender;
+                    t.sig_code = si_code;
+                }
+            }
+            SCHED_LOCK.unlock(flags);
+            sig_wake_threads(tgid, Some(want), false);
+        }
+        None => {
+            target.proc.with(|d| {
+                d.sig_pending |= sig_bit(sig);
+                d.sig_senders[(sig - 1) as usize] = sender;
+                d.sig_codes[(sig - 1) as usize] = si_code;
+            });
+            sig_wake_threads(tgid, unblocked_tid, false);
+        }
+    }
+    0
+}
+
+/// Send to every process in a process group. Returns 0 if at
+/// least one process was signalled, else -ESRCH.
+fn send_signal_pgrp(pgid: usize, sig: u8, si_code: i32) -> i64 {
+    if pgid == 0 {
+        return ERR_ESRCH_SIG;
+    }
+    let mut members: [usize; MAX_TASKS] = [0; MAX_TASKS];
+    let mut n = 0usize;
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        for t in (*ptr::addr_of!(TASKS)).iter().flatten() {
+            if t.id == t.tgid && t.proc.is_some() && t.state != TaskState::Finished {
+                if let Some(p) = &t.proc {
+                    if p.with(|d| d.pgid) == pgid {
+                        members[n] = t.id;
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    if n == 0 {
+        return ERR_ESRCH_SIG;
+    }
+    for &tgid in &members[..n] {
+        let _ = send_signal(tgid, sig, None, si_code);
+    }
+    0
+}
+
+/// Deliverable handler signal pending for the current thread?
+/// Used by blocking loops to decide EINTR. Returns the signal
+/// and whether its handler has SA_RESTART.
+fn sig_pending_handler() -> Option<(u8, bool)> {
+    let proc = current_proc()?;
+    let (mask, thread_pending) =
+        current_task_field(|t| (t.sigmask, t.sig_pending)).unwrap_or((0, 0));
+    proc.with(|d| {
+        let pending = (thread_pending | d.sig_pending) & !mask;
+        for sig in 1..=64u8 {
+            if pending & sig_bit(sig) != 0 {
+                let act = d.sig_actions[(sig - 1) as usize];
+                if act.handler > 1 {
+                    return Some((sig, act.flags & SA_RESTART != 0));
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Blocking-loop EINTR check: true when a handler signal is
+/// pending without SA_RESTART (the loop should return -EINTR;
+/// the handler then runs at syscall return).
+fn sig_eintr_pending() -> bool {
+    matches!(sig_pending_handler(), Some((_, false)))
+}
+
+/// Full register set saved into / restored from a signal frame.
+#[derive(Clone, Copy, Default)]
+struct SigRegs {
+    rax: u64,
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rbp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rip: u64,
+    rsp: u64,
+    rflags: u64,
+}
+
+/// Build the rt signal frame on the user stack and rewrite
+/// `regs` to enter the handler. `saved_mask` is the mask to
+/// restore at sigreturn; the handler runs with mask | act.mask
+/// | sig (unless SA_NODEFER). Returns false if the frame could
+/// not be written (bad stack: caller kills with SIGSEGV).
+fn sig_build_frame(
+    regs: &mut SigRegs,
+    sig: u8,
+    act: &SigAct,
+    saved_mask: u64,
+    si_code: i32,
+    si_addr: u64,
+    si_pid: i32,
+    si_status: i32,
+) -> bool {
+    // Stack selection: sigaltstack when SA_ONSTACK and registered.
+    let (alt_sp, alt_size) =
+        current_task_field(|t| (t.altstack_sp, t.altstack_size)).unwrap_or((0, 0));
+    let top = if act.flags & SA_ONSTACK != 0 && alt_sp != 0 && alt_size >= 2048 {
+        alt_sp + alt_size
+    } else {
+        // Skip the 128-byte red zone like Linux.
+        regs.rsp.saturating_sub(128)
+    };
+    // Layout: [rsp]=restorer, rsp+8=siginfo(128), rsp+136=ucontext.
+    // Handler entry rsp % 16 == 8 (as after a call).
+    const UC_SIZE: u64 = 1024;
+    let frame_size = 8 + 128 + UC_SIZE;
+    let mut rsp = top.saturating_sub(frame_size) & !0xF;
+    rsp = rsp.wrapping_sub(8); // now rsp % 16 == 8
+    if rsp < USER_BASE || rsp + frame_size > USER_LIMIT {
+        return false;
+    }
+    let siginfo_va = rsp + 8;
+    let ucontext_va = rsp + 8 + 128;
+    // siginfo_t (128 bytes).
+    let mut si = [0u8; 128];
+    si[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    si[8..12].copy_from_slice(&si_code.to_le_bytes());
+    // _sifields at 16: fault signals carry si_addr there;
+    // kill/timer/chld carry si_pid (16), si_uid (20, always 0),
+    // and SIGCHLD si_status (24).
+    if si_addr != 0 {
+        si[16..24].copy_from_slice(&si_addr.to_le_bytes());
+    } else {
+        si[16..20].copy_from_slice(&si_pid.to_le_bytes());
+        if sig == SIG_CHLD {
+            si[24..28].copy_from_slice(&si_status.to_le_bytes());
+        }
+    }
+    // ucontext_t: flags, link, stack(24), mcontext gregs[23] at
+    // offset 40, fpregs NULL, reserved, uc_sigmask at 296.
+    let mut uc = [0u8; 1024];
+    let gregs: [u64; 23] = [
+        regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14,
+        regs.r15, regs.rdi, regs.rsi, regs.rbp, regs.rbx, regs.rdx, regs.rax,
+        regs.rcx, regs.rsp, regs.rip, regs.rflags, 0x23, 0, 0, saved_mask, si_addr,
+    ];
+    for (i, g) in gregs.iter().enumerate() {
+        uc[40 + i * 8..48 + i * 8].copy_from_slice(&g.to_le_bytes());
+    }
+    uc[296..304].copy_from_slice(&saved_mask.to_le_bytes());
+    if !copy_to_user(rsp, &act.restorer.to_le_bytes())
+        || !copy_to_user(siginfo_va, &si)
+        || !copy_to_user(ucontext_va, &uc)
+    {
+        return false;
+    }
+    // Enter the handler.
+    regs.rdi = sig as u64;
+    regs.rsi = siginfo_va;
+    regs.rdx = ucontext_va;
+    regs.rip = act.handler;
+    regs.rsp = rsp;
+    regs.rflags = (regs.rflags | 0x202) & !0x100; // IF on, TF off
+    // Handler mask.
+    let cur = current_task_id();
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            let mut m = saved_mask | act.mask;
+            if act.flags & SA_NODEFER == 0 {
+                m |= sig_bit(sig);
+            }
+            t.sigmask = m & !(sig_bit(SIG_KILL) | sig_bit(SIG_STOP));
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    true
+}
+
+/// Claim the next deliverable signal for the current thread.
+/// Returns (sig, action, saved_mask) with the pending bit
+/// cleared, or None. Default-action signals are returned too
+/// (handler 0) so the checkpoint can act on them.
+fn sig_claim_next() -> Option<(u8, SigAct, u64, i32, i32)> {
+    let proc = current_proc()?;
+    let cur = current_task_id();
+    let (mask, thread_pending, t_sender, t_code) = current_task_field(|t| {
+        (t.sigmask, t.sig_pending, t.sig_sender, t.sig_code)
+    })
+    .unwrap_or((0, 0, 0, 0));
+    let found = proc.with(|d| {
+        let pending = (thread_pending | d.sig_pending) & !mask;
+        (1..=64u8).find_map(|sig| {
+            if pending & sig_bit(sig) != 0 {
+                let (sender, code) = if thread_pending & sig_bit(sig) != 0 {
+                    (t_sender, t_code)
+                } else {
+                    (
+                        d.sig_senders[(sig - 1) as usize],
+                        d.sig_codes[(sig - 1) as usize],
+                    )
+                };
+                Some((sig, d.sig_actions[(sig - 1) as usize], sender, code))
+            } else {
+                None
+            }
+        })
+    });
+    if let Some((sig, act, sender, code)) = found {
+        if act.handler == 1 {
+            // Ignored after being queued: drop it, look again.
+            sig_clear_pending(sig);
+            return sig_claim_next();
+        }
+        sig_clear_pending(sig);
+        // sigsuspend: sigreturn restores the pre-suspend mask,
+        // not the suspend mask the handler was delivered under.
+        let saved = {
+            let flags = SCHED_LOCK.lock();
+            let v = unsafe {
+                match &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                    Some(t) => t.sig_suspend_saved.take(),
+                    None => None,
+                }
+            };
+            SCHED_LOCK.unlock(flags);
+            v.unwrap_or(mask)
+        };
+        return Some((sig, act, saved, sender, code));
+    }
+    None
+}
+
+fn sig_clear_pending(sig: u8) {
+    let cur = current_task_id();
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.sig_pending &= !sig_bit(sig);
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    if let Some(p) = current_proc() {
+        p.with(|d| d.sig_pending &= !sig_bit(sig));
+    }
+}
+
+/// Signal checkpoint on the way back to ring 3: park while
+/// stopped, run default actions, and enter at most one handler
+/// (further pending signals deliver at the next checkpoint,
+/// e.g. after rt_sigreturn). `regs` is rewritten in place when
+/// a handler is entered. Never returns when a default-terminate
+/// signal fires.
+fn sig_checkpoint(regs: &mut SigRegs) {
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return,
+    };
+    loop {
+        group_exit_checkpoint();
+        // Park while stopped (unless the process is exiting:
+        // SIGKILL clears stopped, group-exit wins).
+        let (stopped, group) = proc.with(|d| (d.stopped, d.group));
+        if stopped && group == GroupState::Running {
+            cli();
+            schedule_to(TaskState::Stopped);
+            sti();
+            // If nobody else was ready we are still here: wait
+            // for an interrupt instead of spinning.
+            if proc.with(|d| d.stopped) {
+                sti();
+                hlt();
+            }
+            continue;
+        }
+        let (sig, act, saved_mask, sender, si_code) = match sig_claim_next() {
+            Some(v) => v,
+            None => return,
+        };
+        if act.handler == 0 {
+            // Default action for a signal that was blocked when
+            // sent (unblocked ones act at send time).
+            match sig_default(sig) {
+                SigDefault::Ign | SigDefault::Cont => continue,
+                SigDefault::Stop => {
+                    if let Some(t) = sig_find_proc(current_tgid()) {
+                        sig_stop_process(&t, sig);
+                    }
+                    continue;
+                }
+                SigDefault::Term => {
+                    let tgid = current_tgid();
+                    if let Some(t) = sig_find_proc(tgid) {
+                        sig_kill_process(&t, sig);
+                    }
+                    thread_terminate(128 + sig as i64, "killed by signal", true);
+                }
+            }
+        }
+        // Handler delivery. SA_RESETHAND resets to SIG_DFL first.
+        if act.flags & SA_RESETHAND != 0 {
+            proc.with(|d| {
+                d.sig_actions[(sig - 1) as usize].handler = 0;
+            });
+        }
+        if act.restorer == 0 {
+            // No trampoline: the handler could never return.
+            // musl always supplies one; treat as fatal SIGSEGV.
+            crate::klog!("[sig] signal {} handler without restorer", sig);
+            thread_terminate(128 + SIG_SEGV as i64, "signal frame", true);
+        }
+        if !sig_build_frame(regs, sig, &act, saved_mask, si_code, 0, sender, 0) {
+            crate::klog!("[sig] signal {} frame build failed (bad stack)", sig);
+            thread_terminate(128 + SIG_SEGV as i64, "signal frame", true);
+        }
+        return;
+    }
+}
+
+/// Park the current thread while its process is stopped.
+/// Called from sleep_ms so blocking poll loops freeze in place
+/// and resume after SIGCONT.
+fn sig_park_if_stopped() {
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return,
+    };
+    while proc.with(|d| d.stopped && d.group == GroupState::Running) {
+        cli();
+        schedule_to(TaskState::Stopped);
+        sti();
+        if proc.with(|d| d.stopped) {
+            hlt();
+        }
+    }
+}
+
+/// Alarm expiry scan (BSP tick): fire SIGALRM for due timers.
+fn sig_alarm_scan() {
+    let now = ticks();
+    let mut due: [usize; MAX_TASKS] = [0; MAX_TASKS];
+    let mut n = 0usize;
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        for t in (*ptr::addr_of!(TASKS)).iter().flatten() {
+            if t.id != t.tgid || t.state == TaskState::Finished {
+                continue;
+            }
+            if let Some(p) = &t.proc {
+                let fire = p.with(|d| {
+                    if d.alarm_deadline != 0 && now >= d.alarm_deadline {
+                        if d.alarm_interval != 0 {
+                            d.alarm_deadline = now + d.alarm_interval;
+                        } else {
+                            d.alarm_deadline = 0;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if fire {
+                    due[n] = t.id;
+                    n += 1;
+                }
+            }
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    for &tgid in &due[..n] {
+        let _ = send_signal(tgid, SIG_ALRM, None, -2);
+    }
+}
+
+
+/// rt_sigaction(sig, act, oldact, sigsetsize): kernel struct is
+/// {handler, flags, restorer, mask} (musl converts its POSIX
+/// struct). SIGKILL/SIGSTOP cannot be caught.
+fn linux_rt_sigaction(sig: u64, act_ptr: u64, old_ptr: u64, size: u64) -> i64 {
+    if size != 8 || sig == 0 || sig > 64 {
+        return ERR_EINVAL;
+    }
+    let sig = sig as u8;
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EINVAL,
+    };
+    if old_ptr != 0 {
+        let old = proc.with(|d| d.sig_actions[(sig - 1) as usize]);
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&old.handler.to_le_bytes());
+        raw[8..16].copy_from_slice(&old.flags.to_le_bytes());
+        raw[16..24].copy_from_slice(&old.restorer.to_le_bytes());
+        raw[24..32].copy_from_slice(&old.mask.to_le_bytes());
+        if !copy_to_user(old_ptr, &raw) {
+            return ERR_EFAULT;
+        }
+    }
+    if act_ptr != 0 {
+        if sig_uncatchable(sig) {
+            return ERR_EINVAL;
+        }
+        let mut raw = [0u8; 32];
+        if !copy_from_user(&mut raw, act_ptr, 32) {
+            return ERR_EFAULT;
+        }
+        let handler = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        if handler > 1 && !(USER_BASE..USER_LIMIT).contains(&handler) {
+            return ERR_EINVAL;
+        }
+        let act = SigAct {
+            handler,
+            flags: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            restorer: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+            mask: u64::from_le_bytes(raw[24..32].try_into().unwrap())
+                & !(sig_bit(SIG_KILL) | sig_bit(SIG_STOP)),
+        };
+        proc.with(|d| {
+            d.sig_actions[(sig - 1) as usize] = act;
+            // Installing SIG_IGN discards pending instances.
+            if handler == 1 {
+                d.sig_pending &= !sig_bit(sig);
+            }
+        });
+        if handler == 1 {
+            let me = current_tgid();
+            let flags = SCHED_LOCK.lock();
+            unsafe {
+                for t in (*ptr::addr_of_mut!(TASKS)).iter_mut().flatten() {
+                    if t.tgid == me {
+                        t.sig_pending &= !sig_bit(sig);
+                    }
+                }
+            }
+            SCHED_LOCK.unlock(flags);
+        }
+    }
+    0
+}
+
+/// rt_sigreturn: restore registers + mask from the ucontext the
+/// handler frame carries. On entry user_rsp points at siginfo
+/// (the restorer was popped by the handler's ret), so the
+/// ucontext is at user_rsp + 128. Returns the restored rax.
+fn linux_rt_sigreturn(f: &mut SyscallFrame) -> i64 {
+    let uc_va = f.user_rsp.wrapping_add(128);
+    let mut uc = [0u8; 304];
+    if !copy_from_user(&mut uc, uc_va, 304) {
+        thread_terminate(128 + SIG_SEGV as i64, "bad sigreturn frame", true);
+    }
+    let g = |i: usize| -> u64 {
+        u64::from_le_bytes(uc[40 + i * 8..48 + i * 8].try_into().unwrap())
+    };
+    let (rip, rsp) = (g(16), g(15));
+    if !(USER_BASE..USER_LIMIT).contains(&rip)
+        || !(USER_BASE..=USER_LIMIT).contains(&rsp)
+    {
+        thread_terminate(128 + SIG_SEGV as i64, "bad sigreturn context", true);
+    }
+    f.r8 = g(0);
+    f.r9 = g(1);
+    f.r10 = g(2);
+    f.r11 = g(17); // rflags slot in the syscall frame
+    f.r12 = g(4);
+    f.r13 = g(5);
+    f.r14 = g(6);
+    f.r15 = g(7);
+    f.rdi = g(8);
+    f.rsi = g(9);
+    f.rbp = g(10);
+    f.rbx = g(11);
+    f.rdx = g(12);
+    f.rcx = rip;
+    f.user_rsp = rsp;
+    // Restore the saved mask (uc_sigmask at offset 296).
+    let mask = u64::from_le_bytes(uc[296..304].try_into().unwrap())
+        & !(sig_bit(SIG_KILL) | sig_bit(SIG_STOP));
+    let cur = current_task_id();
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.sigmask = mask;
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    g(13) as i64 // restored rax
+}
+
+/// kill(pid, sig): pid > 0 process, 0 caller's group,
+/// -1 every process except the caller (kernel tasks excluded),
+/// < -1 process group -pid.
+fn linux_kill(pid: i64, sig: u64) -> i64 {
+    if sig > 64 {
+        return ERR_EINVAL;
+    }
+    let sig = sig as u8;
+    if pid > 0 {
+        return send_signal(pid as usize, sig, None, 0);
+    }
+    if pid == 0 {
+        let pgid = current_proc().map(|p| p.with(|d| d.pgid)).unwrap_or(0);
+        return send_signal_pgrp(pgid, sig, 0);
+    }
+    if pid == -1 {
+        let me = current_tgid();
+        let mut any = false;
+        for tgid in 1..MAX_TASKS {
+            if tgid != me && sig_find_proc(tgid).is_some() {
+                if send_signal(tgid, sig, None, 0) == 0 {
+                    any = true;
+                }
+            }
+        }
+        return if any { 0 } else { ERR_ESRCH_SIG };
+    }
+    send_signal_pgrp((-pid) as usize, sig, 0)
+}
+
+/// setpgid(pid, pgid): move a process (self or a child that has
+/// not exec'd — we do not track exec for this, documented) to a
+/// group in the same session. pgid 0 = pid.
+fn linux_setpgid(pid: u64, pgid: u64) -> i64 {
+    let me = current_tgid();
+    let target_pid = if pid == 0 { me } else { pid as usize };
+    let target = match sig_find_proc(target_pid) {
+        Some(t) => t,
+        None => return ERR_ESRCH_SIG,
+    };
+    if target_pid != me && target.parent != me {
+        return ERR_ESRCH_SIG;
+    }
+    let new_pgid = if pgid == 0 { target_pid } else { pgid as usize };
+    if new_pgid == target.pgid {
+        return 0; // already there
+    }
+    if target.sid == target_pid && target_pid == me {
+        return ERR_EPERM_SIG; // session leader cannot change group
+    }
+    // The group must exist in the same session, or be the
+    // target's own pid (creating a new group).
+    if new_pgid != target_pid {
+        let mut exists = false;
+        for tgid in 1..MAX_TASKS {
+            if let Some(p) = sig_find_proc(tgid) {
+                if p.pgid == new_pgid && p.sid == target.sid {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        if !exists {
+            return ERR_EPERM_SIG;
+        }
+    }
+    target.proc.with(|d| d.pgid = new_pgid);
+    0
+}
+
+/// setsid(): new session + group with the caller as leader.
+/// Fails with EPERM when already a group leader.
+fn linux_setsid() -> i64 {
+    let me = current_tgid();
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EPERM_SIG,
+    };
+    let pgid = proc.with(|d| d.pgid);
+    if pgid == me {
+        return ERR_EPERM_SIG;
+    }
+    proc.with(|d| {
+        d.sid = me;
+        d.pgid = me;
+    });
+    me as i64
+}
+
+/// alarm(seconds) / setitimer(ITIMER_REAL): one real timer per
+/// process, SIGALRM on expiry (tick granularity 10 ms).
+fn linux_alarm(seconds: u64) -> i64 {
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return 0,
+    };
+    let now = ticks();
+    let prev = proc.with(|d| {
+        let prev = if d.alarm_deadline > now {
+            (d.alarm_deadline - now + 99) / 100
+        } else {
+            0
+        };
+        d.alarm_interval = 0;
+        d.alarm_deadline = if seconds == 0 {
+            0
+        } else {
+            now + seconds.saturating_mul(100)
+        };
+        prev
+    });
+    prev as i64
+}
+
+fn linux_setitimer(which: u64, new_ptr: u64, old_ptr: u64) -> i64 {
+    if which != 0 {
+        return ERR_EINVAL; // only ITIMER_REAL
+    }
+    let proc = match current_proc() {
+        Some(p) => p,
+        None => return ERR_EINVAL,
+    };
+    let now = ticks();
+    if old_ptr != 0 {
+        let (interval, remain) = proc.with(|d| {
+            (
+                d.alarm_interval,
+                d.alarm_deadline.saturating_sub(now),
+            )
+        });
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&((interval / 100) as i64).to_le_bytes());
+        raw[8..16].copy_from_slice(&(((interval % 100) * 10_000) as i64).to_le_bytes());
+        raw[16..24].copy_from_slice(&((remain / 100) as i64).to_le_bytes());
+        raw[24..32].copy_from_slice(&(((remain % 100) * 10_000) as i64).to_le_bytes());
+        if !copy_to_user(old_ptr, &raw) {
+            return ERR_EFAULT;
+        }
+    }
+    if new_ptr != 0 {
+        let mut raw = [0u8; 32];
+        if !copy_from_user(&mut raw, new_ptr, 32) {
+            return ERR_EFAULT;
+        }
+        let rd = |i: usize| i64::from_le_bytes(raw[i..i + 8].try_into().unwrap());
+        let (isec, iusec, vsec, vusec) = (rd(0), rd(8), rd(16), rd(24));
+        if isec < 0 || vsec < 0 || !(0..1_000_000).contains(&iusec)
+            || !(0..1_000_000).contains(&vusec)
+        {
+            return ERR_EINVAL;
+        }
+        let to_ticks = |sec: i64, usec: i64| -> u64 {
+            (sec as u64) * 100 + ((usec as u64) + 9_999) / 10_000
+        };
+        let value = to_ticks(vsec, vusec);
+        proc.with(|d| {
+            d.alarm_interval = to_ticks(isec, iusec);
+            d.alarm_deadline = if value == 0 { 0 } else { now + value.max(1) };
+        });
+    }
+    0
+}
+
+/// pause(): sleep until a handler signal arrives, then EINTR.
+fn linux_pause() -> i64 {
+    loop {
+        if sig_eintr_pending() {
+            return ERR_EINTR;
+        }
+        sleep_ms(10);
+    }
+}
+
+/// rt_sigsuspend(mask, sigsetsize): atomically install `mask`
+/// and wait for a deliverable signal; returns EINTR with the
+/// handler delivered at syscall return and the original mask
+/// restored by sigreturn (saved-mask override below).
+fn linux_sigsuspend(mask_ptr: u64, size: u64) -> i64 {
+    if size != 8 {
+        return ERR_EINVAL;
+    }
+    let mut raw = [0u8; 8];
+    if !copy_from_user(&mut raw, mask_ptr, 8) {
+        return ERR_EFAULT;
+    }
+    let new_mask = u64::from_le_bytes(raw)
+        & !(sig_bit(SIG_KILL) | sig_bit(SIG_STOP));
+    let cur = current_task_id();
+    let old_mask = current_task_field(|t| t.sigmask).unwrap_or(0);
+    let set_mask = |m: u64| {
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                t.sigmask = m;
+            }
+        }
+        SCHED_LOCK.unlock(flags);
+    };
+    set_mask(new_mask);
+    loop {
+        // Deliverable = handler pending, or a default-action
+        // signal that will terminate/stop at the checkpoint.
+        let proc = match current_proc() {
+            Some(p) => p,
+            None => break,
+        };
+        let thread_pending =
+            current_task_field(|t| t.sig_pending).unwrap_or(0);
+        let deliverable = proc.with(|d| {
+            let pending = (thread_pending | d.sig_pending) & !new_mask;
+            (1..=64u8).any(|sig| {
+                pending & sig_bit(sig) != 0
+                    && d.sig_actions[(sig - 1) as usize].handler != 1
+            })
+        });
+        if deliverable {
+            break;
+        }
+        sleep_ms(10);
+    }
+    // Leave the suspend mask installed for delivery; sigreturn
+    // must restore the pre-suspend mask, so stash it where
+    // sig_claim_next picks it up as the saved mask.
+    let flags = SCHED_LOCK.lock();
+    unsafe {
+        if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+            t.sig_suspend_saved = Some(old_mask);
+        }
+    }
+    SCHED_LOCK.unlock(flags);
+    ERR_EINTR
+}
+
+/// rt_sigtimedwait(set, info, timeout, sigsetsize): consume a
+/// pending signal from `set` (which the caller blocks), waiting
+/// up to the timeout (NULL = forever). Returns the signal.
+fn linux_sigtimedwait(set_ptr: u64, info_ptr: u64, timeout_ptr: u64, size: u64) -> i64 {
+    if size != 8 {
+        return ERR_EINVAL;
+    }
+    let mut raw = [0u8; 8];
+    if !copy_from_user(&mut raw, set_ptr, 8) {
+        return ERR_EFAULT;
+    }
+    let set = u64::from_le_bytes(raw);
+    let deadline = if timeout_ptr == 0 {
+        u64::MAX
+    } else {
+        let mut traw = [0u8; 16];
+        if !copy_from_user(&mut traw, timeout_ptr, 16) {
+            return ERR_EFAULT;
+        }
+        let sec = i64::from_le_bytes(traw[0..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(traw[8..16].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return ERR_EINVAL;
+        }
+        ticks() + (sec as u64) * 100 + ((nsec as u64) + 9_999_999) / 10_000_000
+    };
+    loop {
+        let proc = match current_proc() {
+            Some(p) => p,
+            None => return ERR_EINVAL,
+        };
+        let cur = current_task_id();
+        let thread_pending =
+            current_task_field(|t| t.sig_pending).unwrap_or(0);
+        let proc_pending = proc.with(|d| d.sig_pending);
+        let hit = (thread_pending | proc_pending) & set;
+        if hit != 0 {
+            let sig = (hit.trailing_zeros() + 1) as u8;
+            // Consume it from wherever it was queued.
+            let flags = SCHED_LOCK.lock();
+            unsafe {
+                if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                    t.sig_pending &= !sig_bit(sig);
+                }
+            }
+            SCHED_LOCK.unlock(flags);
+            proc.with(|d| d.sig_pending &= !sig_bit(sig));
+            if info_ptr != 0 {
+                let mut si = [0u8; 128];
+                si[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+                if !copy_to_user(info_ptr, &si) {
+                    return ERR_EFAULT;
+                }
+            }
+            return sig as i64;
+        }
+        if ticks() >= deadline {
+            return ERR_EAGAIN;
+        }
+        if sig_eintr_pending() {
+            return ERR_EINTR;
+        }
+        sleep_ms(10);
+    }
+}
+
+/// rt_sigpending(set, sigsetsize): blocked-and-pending mask.
+fn linux_sigpending(set_ptr: u64, size: u64) -> i64 {
+    if size != 8 {
+        return ERR_EINVAL;
+    }
+    let (mask, thread_pending) =
+        current_task_field(|t| (t.sigmask, t.sig_pending)).unwrap_or((0, 0));
+    let proc_pending = current_proc()
+        .map(|p| p.with(|d| d.sig_pending))
+        .unwrap_or(0);
+    let pending = (thread_pending | proc_pending) & mask;
+    if copy_to_user(set_ptr, &pending.to_le_bytes()) {
+        0
+    } else {
+        ERR_EFAULT
+    }
+}
+
+/// sigaltstack(ss, old_ss): register the alternate signal stack.
+fn linux_sigaltstack(ss_ptr: u64, old_ptr: u64) -> i64 {
+    let cur = current_task_id();
+    let (sp, size) =
+        current_task_field(|t| (t.altstack_sp, t.altstack_size)).unwrap_or((0, 0));
+    if old_ptr != 0 {
+        let mut raw = [0u8; 24];
+        raw[0..8].copy_from_slice(&sp.to_le_bytes());
+        raw[8..12].copy_from_slice(&(if sp == 0 { 2i32 } else { 0 }).to_le_bytes());
+        raw[16..24].copy_from_slice(&size.to_le_bytes());
+        if !copy_to_user(old_ptr, &raw) {
+            return ERR_EFAULT;
+        }
+    }
+    if ss_ptr != 0 {
+        let mut raw = [0u8; 24];
+        if !copy_from_user(&mut raw, ss_ptr, 24) {
+            return ERR_EFAULT;
+        }
+        let new_sp = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let new_flags = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let new_size = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let flags = SCHED_LOCK.lock();
+        unsafe {
+            if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                if new_flags & 2 != 0 {
+                    // SS_DISABLE
+                    t.altstack_sp = 0;
+                    t.altstack_size = 0;
+                } else {
+                    t.altstack_sp = new_sp;
+                    t.altstack_size = new_size;
+                }
+            }
+        }
+        SCHED_LOCK.unlock(flags);
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -9507,6 +11294,9 @@ fn sock_connect(fd: u64, addr_ptr: u64, len: u64) -> i64 {
                 if crate::net::sock_nonblock(id) {
                     return -115; // EINPROGRESS
                 }
+                if sig_eintr_pending() {
+                    return ERR_EINTR;
+                }
                 sleep_ms(10);
             }
             Err(e) => return -e,
@@ -9545,6 +11335,10 @@ fn sock_accept(fd: u64, addr_ptr: u64, len_ptr: u64) -> i64 {
                     store_fd(new_fd, None);
                     return -crate::net::EAGAIN;
                 }
+                if sig_eintr_pending() {
+                    store_fd(new_fd, None);
+                    return ERR_EINTR;
+                }
                 sleep_ms(10);
             }
             Err(e) => {
@@ -9572,6 +11366,9 @@ fn sock_send_blocking(id: u32, data: &[u8], dst: Option<(crate::net::Ip, u16)>) 
                     return done as i64;
                 }
                 if n == 0 {
+                    if done == 0 && sig_eintr_pending() {
+                        return ERR_EINTR;
+                    }
                     sleep_ms(10);
                 }
             }
@@ -9582,6 +11379,9 @@ fn sock_send_blocking(id: u32, data: &[u8], dst: Option<(crate::net::Ip, u16)>) 
                     } else {
                         -crate::net::EAGAIN
                     };
+                }
+                if done == 0 && sig_eintr_pending() {
+                    return ERR_EINTR;
                 }
                 sleep_ms(10);
             }
@@ -9617,6 +11417,9 @@ fn sock_recvfrom_blocking(
             Err(e) if e == crate::net::EAGAIN => {
                 if dontwait || crate::net::sock_nonblock(id) || ticks() >= deadline {
                     return Err(crate::net::EAGAIN);
+                }
+                if sig_eintr_pending() {
+                    return Err(4); // EINTR
                 }
                 sleep_ms(10);
             }
@@ -10519,23 +12322,12 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         10 => sys_mprotect(a, b, c),                 // mprotect
         11 => sys_munmap(a, b),                      // munmap
         12 => sys_brk(a),                            // brk
-        13 => {
-            // rt_sigaction: accepted, never delivered (no signals
-            // yet). Zero the old-action buffer when asked.
-            if c != 0 {
-                let zero = [0u8; 32];
-                if !copy_to_user(c, &zero) {
-                    return ERR_EFAULT;
-                }
-            }
-            0
-        }
+        13 => linux_rt_sigaction(a, b, c, d), // rt_sigaction
+        15 => linux_rt_sigreturn(f),          // rt_sigreturn
         14 => {
-            // rt_sigprocmask(how, set, oldset): per-thread mask is
-            // stored and the previous one reported, so musl's
-            // save/restore around pthread_create/exit round-trips.
-            // No signal is ever delivered, so the mask has no
-            // other effect yet. how: 0=BLOCK 1=UNBLOCK 2=SETMASK.
+            // rt_sigprocmask(how, set, oldset): per-thread mask.
+            // SIGKILL/SIGSTOP bits are silently dropped (they
+            // cannot be blocked). how: 0=BLOCK 1=UNBLOCK 2=SETMASK.
             let cur = current_task_id();
             let old = current_task_field(|t| t.sigmask).unwrap_or(0);
             if b != 0 {
@@ -10549,7 +12341,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                     1 => old & !set,
                     2 => set,
                     _ => return ERR_EINVAL,
-                };
+                } & !(sig_bit(SIG_KILL) | sig_bit(SIG_STOP));
                 let irq = SCHED_LOCK.lock();
                 unsafe {
                     if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
@@ -10567,6 +12359,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             // ioctl: TCGETS/TIOCGWINSZ on the console, else ENOTTY.
             const TCGETS: u64 = 0x5401;
             const TIOCGWINSZ: u64 = 0x5413;
+            const TIOCGPGRP: u64 = 0x540F;
+            const TIOCSPGRP: u64 = 0x5410;
             let is_tty = matches!(
                 current_fd(a),
                 Some(OpenFd::Stdin) | Some(OpenFd::Stdout) | Some(OpenFd::Stderr)
@@ -10597,6 +12391,26 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                     } else {
                         ERR_EFAULT
                     }
+                }
+                TIOCGPGRP => {
+                    // Foreground process group of the console.
+                    if copy_to_user(c, &(fg_pgid() as i32).to_le_bytes()) {
+                        0
+                    } else {
+                        ERR_EFAULT
+                    }
+                }
+                TIOCSPGRP => {
+                    let mut raw = [0u8; 4];
+                    if !copy_from_user(&mut raw, c, 4) {
+                        return ERR_EFAULT;
+                    }
+                    let pgid = i32::from_le_bytes(raw);
+                    if pgid <= 0 {
+                        return ERR_EINVAL;
+                    }
+                    set_fg_pgid(pgid as usize);
+                    0
                 }
                 _ => -25, // ENOTTY
             }
@@ -10725,8 +12539,32 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
                 return ERR_EINVAL;
             }
-            sleep_ms(((sec as u64) * 1000 + (nsec as u64) / 1_000_000).min(60_000));
-            0
+            // Chunked so a handler signal interrupts with EINTR
+            // and the remaining time in `rem` (0.20.0). The old
+            // 60 s cap is gone: the deadline is tick-based.
+            let total_ms = (sec as u64) * 1000 + (nsec as u64) / 1_000_000;
+            let deadline = ticks() + (total_ms + 9) / 10;
+            loop {
+                if sig_eintr_pending() {
+                    if b != 0 {
+                        let remain_ticks = deadline.saturating_sub(ticks());
+                        let mut out = [0u8; 16];
+                        out[0..8].copy_from_slice(
+                            &((remain_ticks / 100) as i64).to_le_bytes(),
+                        );
+                        out[8..16].copy_from_slice(
+                            &(((remain_ticks % 100) * 10_000_000) as i64)
+                                .to_le_bytes(),
+                        );
+                        let _ = copy_to_user(b, &out);
+                    }
+                    return ERR_EINTR;
+                }
+                if ticks() >= deadline {
+                    return 0;
+                }
+                sleep_ms(10);
+            }
         }
         39 => current_tgid() as i64,                 // getpid (process)
         41 => sys_socket(a, b, c),                   // socket
@@ -10824,8 +12662,10 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         231 => thread_terminate(a as i64, "exit_group", true),
         61 => {
             // wait4(pid, status, options, rusage): Linux status
-            // encoding (exit code << 8), WNOHANG honoured, rusage
-            // zeroed when requested.
+            // encoding — exited: code<<8, signalled: sig,
+            // stopped: (sig<<8)|0x7f, continued: 0xffff.
+            // WNOHANG/WUNTRACED/WCONTINUED honoured, rusage
+            // zeroed when requested, EINTR on handler signals.
             if d != 0 {
                 let zero = [0u8; 144];
                 if !copy_to_user(d, &zero) {
@@ -10833,36 +12673,91 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                 }
             }
             loop {
-                let (found_child, reaped) = match wait_scan(a as i64) {
+                let (found_child, event) = match wait_scan(a as i64, c) {
                     Ok(r) => (true, r),
                     Err(_) => (false, None),
                 };
-                if let Some((id, code)) = reaped {
-                    if b != 0 {
-                        let status = (((code & 0xFF) as i32) << 8).to_le_bytes();
-                        if !copy_to_user(b, &status) {
-                            return ERR_EFAULT;
+                if let Some(ev) = event {
+                    let (id, status) = match ev {
+                        WaitEvent::Exited(id, code, sig) => {
+                            if sig != 0 {
+                                (id, sig as i32)
+                            } else {
+                                (id, ((code & 0xFF) as i32) << 8)
+                            }
                         }
+                        WaitEvent::Stopped(id, sig) => {
+                            (id, ((sig as i32) << 8) | 0x7f)
+                        }
+                        WaitEvent::Continued(id) => (id, 0xffff),
+                    };
+                    if b != 0 && !copy_to_user(b, &status.to_le_bytes()) {
+                        return ERR_EFAULT;
                     }
                     return id as i64;
                 }
                 if !found_child {
                     return ERR_ECHILD;
                 }
-                if c & 1 != 0 {
-                    return 0; // WNOHANG: children exist, none done
+                if c & WAIT_WNOHANG != 0 {
+                    return 0;
+                }
+                if sig_eintr_pending() {
+                    return ERR_EINTR;
                 }
                 sleep_ms(10);
             }
         }
-        62 => ERR_ENOSYS, // kill: no signal delivery
+        62 => linux_kill(a as i64, b), // kill(pid, sig)
+        200 => {
+            // tkill(tid, sig): thread-directed.
+            let tid = a as usize;
+            let flags = SCHED_LOCK.lock();
+            let tgid = unsafe {
+                if tid < MAX_TASKS {
+                    match &(*ptr::addr_of!(TASKS))[tid] {
+                        Some(t) if t.proc.is_some() => Some(t.tgid),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            SCHED_LOCK.unlock(flags);
+            match tgid {
+                Some(g) => send_signal(g, b as u8, Some(tid), -6),
+                None => ERR_ESRCH_SIG,
+            }
+        }
+        234 => {
+            // tgkill(tgid, tid, sig)
+            if b as usize >= MAX_TASKS {
+                ERR_ESRCH_SIG
+            } else {
+                send_signal(a as usize, c as u8, Some(b as usize), -6)
+            }
+        }
+        37 => linux_alarm(a), // alarm(seconds)
+        36 => linux_setitimer(a, 0, b), // getitimer
+        38 => linux_setitimer(a, b, c), // setitimer
+        34 => linux_pause(), // pause
+        127 => linux_sigpending(a, b), // rt_sigpending
+        128 => linux_sigtimedwait(a, b, c, d), // rt_sigtimedwait
+        129 => {
+            // rt_sigqueueinfo(pid, sig, info): queued value is
+            // not carried (standard-signal coalescing); the
+            // signal itself is delivered like kill.
+            linux_kill(a as i64, b)
+        }
+        130 => linux_sigsuspend(a, b), // rt_sigsuspend
+        131 => linux_sigaltstack(a, b), // sigaltstack (was below; kept here)
         63 => {
             // uname: struct utsname, 6 x 65-byte fields.
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.19.0",
-                "MuseOS 0.19.0 page-cache+demand-paging musl+net+smp+pthread+dynlink",
+                "0.20.0",
+                "MuseOS 0.20.0 signals+job-control musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -10939,10 +12834,25 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         88 => linux_symlink_at(a, AT_FDCWD, b),      // symlink
         89 => linux_readlink_at(AT_FDCWD, a, b, c),  // readlink
         105 | 106 | 113 | 114 | 117 | 119 => 0, // setuid/setgid/setreuid/setregid/setresuid/setresgid: single user (uid 0)
-        109 => 0, // setpgid: no process groups yet (accepted, documented)
-        111 => current_tgid() as i64, // getpgrp
-        112 => current_tgid() as i64, // setsid: no sessions yet; report own pid
-        121 => current_tgid() as i64, // getpgid
+        109 => linux_setpgid(a, b), // setpgid(pid, pgid)
+        111 => current_proc().map(|p| p.with(|d| d.pgid as i64)).unwrap_or(0), // getpgrp
+        112 => linux_setsid(), // setsid
+        121 => {
+            // getpgid(pid): 0 = caller
+            let pid = if a == 0 { current_tgid() } else { a as usize };
+            match sig_find_proc(pid) {
+                Some(t) => t.pgid as i64,
+                None => ERR_ESRCH_SIG,
+            }
+        }
+        124 => {
+            // getsid(pid): 0 = caller
+            let pid = if a == 0 { current_tgid() } else { a as usize };
+            match sig_find_proc(pid) {
+                Some(t) => t.sid as i64,
+                None => ERR_ESRCH_SIG,
+            }
+        }
         96 => {
             // gettimeofday(tv, tz)
             let (sec, nsec) = linux_realtime();
@@ -10959,7 +12869,6 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         110 => current_proc() // getppid
             .map(|p| p.with(|d| d.parent as i64))
             .unwrap_or(0),
-        131 => 0, // sigaltstack: accepted, unused (no signals)
         157 => 0, // prctl: name etc. accepted and ignored
         158 => {
             // arch_prctl(code, addr): ARCH_SET_FS / ARCH_GET_FS.
@@ -11152,7 +13061,54 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
         316 => linux_rename_at(a as i64, b, c as i64, d, e), // renameat2
         267 => linux_readlink_at(a as i64, b, c, d), // readlinkat
         269 => linux_access_at(a as i64, b),         // faccessat
-        273 => 0, // set_robust_list: accepted; robust mutexes unsupported
+        273 => {
+            // set_robust_list(head, len): stored per thread and
+            // walked at thread exit (robust mutexes, 0.20.0).
+            if b != 24 {
+                ERR_EINVAL
+            } else {
+                let cur = current_task_id();
+                let flags = SCHED_LOCK.lock();
+                unsafe {
+                    if let Some(t) = &mut (*ptr::addr_of_mut!(TASKS))[cur] {
+                        t.robust_list = a;
+                    }
+                }
+                SCHED_LOCK.unlock(flags);
+                0
+            }
+        }
+        274 => {
+            // get_robust_list(pid, &head, &len): musl probes this
+            // in pthread_mutexattr_setrobust; report the stored
+            // head (0 if none) and the 24-byte head size.
+            let tid = if a == 0 { current_task_id() } else { a as usize };
+            let head = {
+                let flags = SCHED_LOCK.lock();
+                let v = unsafe {
+                    if tid < MAX_TASKS {
+                        match &(*ptr::addr_of!(TASKS))[tid] {
+                            Some(t) if t.proc.is_some() => Some(t.robust_list),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                SCHED_LOCK.unlock(flags);
+                v
+            };
+            match head {
+                Some(h)
+                    if copy_to_user(b, &h.to_le_bytes())
+                        && copy_to_user(c, &24u64.to_le_bytes()) =>
+                {
+                    0
+                }
+                Some(_) => ERR_EFAULT,
+                None => ERR_ESRCH_SIG,
+            }
+        }
         309 => {
             // getcpu(cpu*, node*, cache): musl sched_getcpu.
             if a != 0 && !copy_to_user(a, &(cpu_id() as u32).to_le_bytes()) {
@@ -11248,11 +13204,56 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
     }
 }
 
+/// Signal checkpoint on syscall return (0.20.0): park while
+/// stopped, run default actions, enter a pending handler by
+/// rewriting the syscall frame (rcx = handler RIP, user_rsp =
+/// signal frame, r11 = rflags).
+fn sig_checkpoint_syscall(f: &mut SyscallFrame) {
+    let mut regs = SigRegs {
+        rax: f.rax,
+        rbx: f.rbx,
+        rcx: f.rcx,
+        rdx: f.rdx,
+        rsi: f.rsi,
+        rdi: f.rdi,
+        rbp: f.rbp,
+        r8: f.r8,
+        r9: f.r9,
+        r10: f.r10,
+        r11: f.r11,
+        r12: f.r12,
+        r13: f.r13,
+        r14: f.r14,
+        r15: f.r15,
+        rip: f.rcx,
+        rsp: f.user_rsp,
+        rflags: f.r11,
+    };
+    sig_checkpoint(&mut regs);
+    f.rax = regs.rax;
+    f.rbx = regs.rbx;
+    f.rcx = regs.rip;
+    f.rdx = regs.rdx;
+    f.rsi = regs.rsi;
+    f.rdi = regs.rdi;
+    f.rbp = regs.rbp;
+    f.r8 = regs.r8;
+    f.r9 = regs.r9;
+    f.r10 = regs.r10;
+    f.r11 = regs.rflags;
+    f.r12 = regs.r12;
+    f.r13 = regs.r13;
+    f.r14 = regs.r14;
+    f.r15 = regs.r15;
+    f.user_rsp = regs.rsp;
+}
+
 #[no_mangle]
 pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
     let f = unsafe { &mut *frame };
     if linux_abi_current() {
         f.rax = linux_dispatch(f) as u64;
+        sig_checkpoint_syscall(f);
         return;
     }
     group_exit_checkpoint();
@@ -11307,11 +13308,55 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         SYS_MUNMAP => sys_munmap(f.rdi, f.rsi),
         SYS_FORK => sys_fork(f),
         SYS_EXECVE => sys_exec(f.rdi, f.rsi, 0, false),
-        SYS_WAITPID => sys_waitpid(f.rdi as i64, f.rsi),
+        SYS_WAITPID => sys_waitpid(f.rdi as i64, f.rsi, f.rdx),
         SYS_PIPE => sys_pipe(f.rdi),
         SYS_DUP => sys_dup(f.rdi),
         SYS_DUP2 => sys_dup2(f.rdi, f.rsi),
         SYS_GETPPID => current_task_field(|t| t.parent as i64).unwrap_or(0),
+        SYS_KILL => linux_kill(f.rdi as i64, f.rsi),
+        SYS_SIGACTION => {
+            // Muse ABI dispositions are DFL/IGN only (no
+            // restorer trampoline in Rust userland); handlers
+            // proper are a Linux-ABI feature.
+            let sig = f.rdi;
+            if sig == 0 || sig > 64 || sig_uncatchable(sig as u8) || f.rsi > 1 {
+                ERR_EINVAL
+            } else if let Some(p) = current_proc() {
+                p.with(|d| {
+                    d.sig_actions[(sig - 1) as usize] = SigAct {
+                        handler: f.rsi,
+                        ..SIG_ACT_DFL
+                    };
+                    if f.rsi == 1 {
+                        d.sig_pending &= !sig_bit(sig as u8);
+                    }
+                });
+                0
+            } else {
+                ERR_EINVAL
+            }
+        }
+        SYS_SETPGID => linux_setpgid(f.rdi, f.rsi),
+        SYS_GETPGID => {
+            let pid = if f.rdi == 0 {
+                current_tgid()
+            } else {
+                f.rdi as usize
+            };
+            match sig_find_proc(pid) {
+                Some(t) => t.pgid as i64,
+                None => ERR_ESRCH_SIG,
+            }
+        }
+        SYS_TCGETPGRP => fg_pgid() as i64,
+        SYS_TCSETPGRP => {
+            if f.rdi == 0 {
+                ERR_EINVAL
+            } else {
+                set_fg_pgid(f.rdi as usize);
+                0
+            }
+        }
         SYS_SOCKET => sys_socket(f.rdi, f.rsi, f.rdx),
         SYS_CONNECT => sock_connect(f.rdi, f.rsi, f.rdx),
         SYS_BIND => match sock_id_of(f.rdi) {
@@ -11356,6 +13401,7 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
         }
     };
     f.rax = ret as u64;
+    sig_checkpoint_syscall(f);
 }
 
 /// Allocate one zeroed frame and record ownership in `frames`.
@@ -11532,6 +13578,9 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             settid_ptr: 0,
             clear_tid: 0,
             sigmask: 0,
+            pgid: 0,
+            sid: 0,
+            sig_actions: sig_actions_default(),
             cwd: alloc::string::String::from("/"),
             vmas: alloc::vec![
                 Vma {
@@ -11928,7 +13977,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.19",
+                "MUSEOS=0.20",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
@@ -12085,6 +14134,9 @@ fn build_elf_space(
             settid_ptr: 0,
             clear_tid: 0,
             sigmask: 0,
+            pgid: 0,
+            sid: 0,
+            sig_actions: sig_actions_default(),
             cwd: alloc::string::String::from("/"),
             vmas,
         })
@@ -12721,21 +14773,103 @@ pub fn spawn_user_busy() -> Option<usize> {
 /// process (Linux fatal-signal-to-group semantics; there is no
 /// signal handler to run), but the kernel and shell keep running.
 /// Called from the IRQ dispatcher.
-fn handle_user_fault(frame: &InterruptFrame) -> ! {
-    handle_user_fault_code(frame, 128 + frame.vector as i64, "killed by fault")
+/// Synchronous fault signal for an exception vector / legacy
+/// fault code (0.20.0): #PF is SIGSEGV (legacy code 142 kept),
+/// past-EOF file pages SIGBUS (135), #DE SIGFPE, #UD SIGILL,
+/// #BP SIGTRAP, #GP SIGSEGV.
+fn fault_signal(vector: u64, code: i64) -> u8 {
+    if code == 128 + SIG_BUS as i64 {
+        return SIG_BUS;
+    }
+    match vector {
+        0 => SIG_FPE,
+        3 => SIG_TRAP,
+        6 => SIG_ILL,
+        _ => SIG_SEGV,
+    }
 }
 
-/// Fatal ring-3 fault with an explicit exit code: 142 (128+14)
-/// for a generic #PF / bad address / permission (the historical
-/// code selftest collects), 135 (128+7, SIGBUS) for a
-/// file page past EOF. No signal is delivered (none exist yet);
-/// the code is how the death surfaces to waitpid.
-fn handle_user_fault_code(frame: &InterruptFrame, code: i64, why: &str) -> ! {
+fn handle_user_fault(frame: &mut InterruptFrame) {
+    // Legacy code 128+vector (selftest collects 142 for #PF);
+    // the wait4 signal is fault_signal's, recorded separately.
+    let code = if frame.vector == 14 {
+        128 + 14
+    } else {
+        128 + frame.vector as i64
+    };
+    handle_user_fault_code(frame, code, "killed by fault");
+}
+
+/// Fatal ring-3 fault: deliver SIGSEGV/SIGBUS/... to a handler
+/// when one is installed and unblocked (0.20.0); otherwise kill
+/// the process with the legacy exit code (142 #PF, 135 SIGBUS)
+/// and term_signal set so wait4 reports WIFSIGNALED.
+fn handle_user_fault_code(frame: &mut InterruptFrame, code: i64, why: &str) {
     let cr2: u64;
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
     }
     let cur = current_task_id();
+    let sig = fault_signal(frame.vector, code);
+    // Handler delivery attempt.
+    if let Some(proc) = current_proc() {
+        let act = proc.with(|d| d.sig_actions[(sig - 1) as usize]);
+        let mask = current_task_field(|t| t.sigmask).unwrap_or(0);
+        if act.handler > 1 && act.restorer != 0 && mask & sig_bit(sig) == 0 {
+            let mut regs = SigRegs {
+                rax: frame.rax,
+                rbx: frame.rbx,
+                rcx: frame.rcx,
+                rdx: frame.rdx,
+                rsi: frame.rsi,
+                rdi: frame.rdi,
+                rbp: frame.rbp,
+                r8: frame.r8,
+                r9: frame.r9,
+                r10: frame.r10,
+                r11: frame.r11,
+                r12: frame.r12,
+                r13: frame.r13,
+                r14: frame.r14,
+                r15: frame.r15,
+                rip: frame.rip,
+                rsp: frame.rsp,
+                rflags: frame.rflags,
+            };
+            // si_code: SEGV_MAPERR(1) / BUS_ADRERR(2) approx.
+            let si_code = if sig == SIG_BUS { 2 } else { 1 };
+            if sig_build_frame(&mut regs, sig, &act, mask, si_code, cr2, 0, 0) {
+                crate::klog!(
+                    "[sig] task {} fault signal {} delivered to handler {:#x} (rip={:#x} cr2={:#x})",
+                    cur, sig, act.handler, frame.rip, cr2
+                );
+                frame.rax = regs.rax;
+                frame.rbx = regs.rbx;
+                frame.rcx = regs.rcx;
+                frame.rdx = regs.rdx;
+                frame.rsi = regs.rsi;
+                frame.rdi = regs.rdi;
+                frame.rbp = regs.rbp;
+                frame.r8 = regs.r8;
+                frame.r9 = regs.r9;
+                frame.r10 = regs.r10;
+                frame.r11 = regs.r11;
+                frame.r12 = regs.r12;
+                frame.r13 = regs.r13;
+                frame.r14 = regs.r14;
+                frame.r15 = regs.r15;
+                frame.rip = regs.rip;
+                frame.rsp = regs.rsp;
+                frame.rflags = regs.rflags;
+                return;
+            }
+        }
+        proc.with(|d| {
+            if d.term_signal == 0 {
+                d.term_signal = sig;
+            }
+        });
+    }
     crate::klog!(
         "[user] task {} fault in ring 3: {} vector={} error={:#x} rip={:#x} cr2={:#x} ({}) - killing process, exit {}",
         cur,
