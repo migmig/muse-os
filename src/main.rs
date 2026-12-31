@@ -1,4 +1,4 @@
-//! MuseOS 0.20.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.21.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -737,7 +737,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.20.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.21.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -754,7 +754,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.20.0", COL_CYAN),
+        ("MuseOS 0.21.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1456,13 +1456,19 @@ fn print_locked(s: &str) {
 
 /// Console output for the write syscall: terminal + serial mirror so
 /// user program output is visible in the kernel log too.
+/// Serial mirror line state: [user-out] prefixes only at a
+/// line start, so chunked writes (sh println pieces) stay on
+/// one serial line instead of gaining a newline per write.
+static SERIAL_LINE_START: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
 pub(crate) fn user_write(bytes: &[u8]) {
     // Sanitise: printable ASCII + newline/tab only.
     let mut buf = [0u8; 1024];
     let n = bytes.len().min(buf.len());
     for i in 0..n {
         let b = bytes[i];
-        buf[i] = if b == b'\n' || b == b'\t' || (0x20..0x7F).contains(&b) {
+        buf[i] = if b == b'\n' || b == b'\r' || b == b'\t' || b == 0x08 || (0x20..0x7F).contains(&b) {
             b
         } else {
             b'?'
@@ -1476,10 +1482,42 @@ pub(crate) fn user_write(bytes: &[u8]) {
         print_locked(text);
         set_color(COL_WHITE);
     });
-    kernel::serial_write_str("[user-out] ");
+    use core::sync::atomic::Ordering;
+    if !text.is_empty() && SERIAL_LINE_START.swap(false, Ordering::Relaxed) {
+        kernel::serial_write_str("[user-out] ");
+    }
     kernel::serial_write_str(text);
-    if !text.ends_with('\n') {
-        kernel::serial_write_str("\n");
+    if text.ends_with('\n') {
+        SERIAL_LINE_START.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Line-discipline echo for the console tty (0.21.0): drawn
+/// in white on the terminal, mirrored to serial without the
+/// [user-out] prefix so typed input reads naturally in logs.
+pub(crate) fn tty_echo(bytes: &[u8]) {
+    let mut buf = [0u8; 64];
+    let n = bytes.len().min(buf.len());
+    for i in 0..n {
+        let b = bytes[i];
+        buf[i] = if b == b'\n' || b == b'\r' || b == b'\t' || b == 0x08
+            || (0x20..0x7F).contains(&b)
+        {
+            b
+        } else {
+            b'?'
+        };
+    }
+    let text = unsafe { core::str::from_utf8_unchecked(&buf[..n]) };
+    with_console_lock(|| {
+        set_color(COL_WHITE);
+        print_locked(text);
+    });
+    kernel::serial_write_str(text);
+    if text.ends_with('\n') {
+        SERIAL_LINE_START.store(true, core::sync::atomic::Ordering::Relaxed);
+    } else if !text.is_empty() {
+        SERIAL_LINE_START.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1652,7 +1690,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.20.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.21.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -2522,7 +2560,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.20.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.21.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "cache" => print_cache(),
@@ -2829,10 +2867,10 @@ fn run_command(line: &str) {
                 print_u64(id as u64);
                 print(" (foreground; 'exit' returns here)\n");
                 // Foreground: the kernel shell must not compete
-                // with sh for the shared keyboard ring, so sleep
-                // until sh exits instead of reading keys. Ctrl-C/Z
-                // target sh's process group meanwhile (0.20.0);
-                // sh moves the foreground to its jobs itself.
+                // with sh for tty0 input, so sleep until sh exits
+                // instead of reading lines. The tty0 line
+                // discipline sends Ctrl-C/Z/\ to the foreground
+                // group; sh moves it to its jobs itself.
                 kernel::set_fg_pgid(id);
                 loop {
                     match kernel::task_exit_code(id) {
@@ -3056,7 +3094,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.20.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.21.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
@@ -3108,41 +3146,30 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
 pub fn shell_main() -> ! {
     if let Some(scr) = gfx() {
         with_console_lock(|| draw_scene(&scr));
+        let (rows, cols) = unsafe {
+            let term = &*ptr::addr_of!(TERM);
+            (term.rows as u16, term.cols as u16)
+        };
+        kernel::tty_set_console_winsize(rows, cols);
     }
     banner();
-    klog!("[kernel] shell ready (PS/2 keyboard + mouse input)");
+    klog!("[kernel] shell ready (tty0 line discipline, PS/2 keyboard + mouse)");
 
-    let mut line = [0u8; 128];
-    let mut len: usize;
+    let mut line = [0u8; 256];
     let mut last_uptime_sec = kernel::uptime_secs();
 
     loop {
         set_color(COL_GREEN);
         print("museos> ");
         set_color(COL_WHITE);
-        len = 0;
 
-        loop {
-            match kernel::read_key() {
-                Some(b'\n') | Some(b'\r') => {
-                    print("\n");
-                    break;
-                }
-                Some(0x08) => {
-                    if len > 0 {
-                        len -= 1;
-                        print("\u{8}");
-                    }
-                }
-                Some(b) if (0x20..=0x7E).contains(&b) => {
-                    if len < line.len() {
-                        line[len] = b;
-                        len += 1;
-                        let ch = [b];
-                        print(unsafe { core::str::from_utf8_unchecked(&ch) });
-                    }
-                }
-                Some(_) => {}
+        // The tty0 line discipline echoes and edits (canonical
+        // mode); we just wait for a complete line. While a
+        // foreground job owns the console this loop is not
+        // running (cmd sh sleeps), so input goes to the job.
+        let len = loop {
+            match kernel::console_poll_line(&mut line) {
+                Some(n) => break n,
                 None => {
                     // Idle until next interrupt (timer/key/mouse IRQ).
                     kernel::hlt();
@@ -3164,11 +3191,19 @@ pub fn shell_main() -> ! {
                     }
                 }
             }
-        }
+        };
 
-        let cmd_line = unsafe { core::str::from_utf8_unchecked(&line[..len]) };
-        klog!("[shell] command: {}", cmd_line.trim());
-        run_command(cmd_line);
+        // Strip the line terminator (canonical lines end in \n;
+        // ^D partial lines and raw chunks may not).
+        let mut end = len;
+        while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+            end -= 1;
+        }
+        let cmd_line = unsafe { core::str::from_utf8_unchecked(&line[..end]) };
+        if !cmd_line.trim().is_empty() {
+            klog!("[shell] command: {}", cmd_line.trim());
+            run_command(cmd_line);
+        }
     }
 }
 

@@ -1512,36 +1512,59 @@ fn selftest() -> i64 {
 // Main loop
 // ---------------------------------------------------------------------------
 
-/// Read one line from stdin, echoing as we go (the kernel keyboard
-/// ring does not echo; the kernel shell echoes for itself).
-/// Returns None on EOF.
+/// Read one line from stdin. The tty line discipline echoes
+/// and edits in canonical mode (0.21.0), so a read returns a
+/// whole line; pipes/files return chunks. Leftover bytes from
+/// a chunk are kept for the next call. Returns None on EOF.
+static mut LEFTOVER: [u8; 512] = [0; 512];
+static mut LEFTOVER_LEN: usize = 0;
+
 fn read_line(buf: &mut [u8]) -> Option<usize> {
     let mut len = 0usize;
     loop {
-        let mut byte = [0u8; 1];
-        let n = read(0, &mut byte);
+        // Serve from leftover first.
+        let (have, chunk) = unsafe {
+            let have = *ptr::addr_of!(LEFTOVER_LEN);
+            let mut chunk = [0u8; 512];
+            chunk[..have].copy_from_slice(&(&*ptr::addr_of!(LEFTOVER))[..have]);
+            (have, chunk)
+        };
+        if have > 0 {
+            let mut i = 0usize;
+            while i < have {
+                let b = chunk[i];
+                i += 1;
+                if b == b'\n' || b == b'\r' {
+                    // Keep the rest for next time.
+                    unsafe {
+                        let rest = have - i;
+                        (&mut *ptr::addr_of_mut!(LEFTOVER))[..rest]
+                            .copy_from_slice(&chunk[i..have]);
+                        *ptr::addr_of_mut!(LEFTOVER_LEN) = rest;
+                    }
+                    return Some(len);
+                }
+                if (0x20..=0x7E).contains(&b) || b == b'\t' {
+                    if len < buf.len() {
+                        buf[len] = b;
+                        len += 1;
+                    }
+                }
+            }
+            unsafe {
+                *ptr::addr_of_mut!(LEFTOVER_LEN) = 0;
+            }
+            continue;
+        }
+        let mut chunk = [0u8; 512];
+        let n = read(0, &mut chunk);
         if n <= 0 {
             return if len > 0 { Some(len) } else { None };
         }
-        match byte[0] {
-            b'\n' | b'\r' => {
-                let _ = write_all(1, b"\n");
-                return Some(len);
-            }
-            0x08 | 0x7F => {
-                if len > 0 {
-                    len -= 1;
-                    let _ = write_all(1, b"\x08 \x08");
-                }
-            }
-            b if (0x20..=0x7E).contains(&b) => {
-                if len < buf.len() {
-                    buf[len] = b;
-                    len += 1;
-                    let _ = write_all(1, &[b]);
-                }
-            }
-            _ => {}
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LEFTOVER))[..n as usize]
+                .copy_from_slice(&chunk[..n as usize]);
+            *ptr::addr_of_mut!(LEFTOVER_LEN) = n as usize;
         }
     }
 }

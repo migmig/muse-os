@@ -1,4 +1,4 @@
-# MuseOS 0.20.0 — Rust로 만든 진짜 커널
+# MuseOS 0.21.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -526,9 +526,26 @@ setitimer, EINTR/SA_RESTART, sigsuspend/sigwait, 프로세스
 pthread_kill/pthread_cancel, robust mutex, exec 시 disposition
 리셋). 셸 작업 제어는 `sleep 30 &` 후 `jobs`, `fg`로 앞으로
 가져와 Ctrl-Z로 멈추고, `bg`로 재개, 다시 `fg` 후 Ctrl-C로
-종료하는 흐름으로 확인합니다(Ctrl-C/Z/\는 키보드 IRQ가
-콘솔 포그라운드 프로세스 그룹에 SIGINT/SIGTSTP/SIGQUIT를
-보냅니다). `kill [-sig] <pid|%job>` 내장 명령도 있습니다.
+종료하는 흐름으로 확인합니다(Ctrl-C/Z/\는 tty0 라인 규율이
+ISIG 설정에 따라 포그라운드 프로세스 그룹에
+SIGINT/SIGTSTP/SIGQUIT를 보냅니다). `kill [-sig] <pid|%job>`
+내장 명령도 있습니다.
+
+tty/pty 확인법: 콘솔은 tty0입니다. 커널 셸과 `sh` 모두
+canonical 라인 규율로 입력받아 백스페이스·Ctrl-U(줄 지우기)·
+Ctrl-W(단어 지우기)·Ctrl-D(EOF)가 셸이 아닌 커널에서
+동작하고, 에코도 라인 규율이 합니다. `sh` 안에서 `ttydemo`가
+`ttydemo: PASS 45/45`를 찍는지 봅니다(termios 기본값·isatty·
+윈도우 크기, posix_openpt/ptsname pty 쌍, canonical 편집과
+에코 바이트열, TCSAFLUSH/tcflush, cfmakeraw raw 모드에서
+Ctrl-C가 바이트로 전달되고 에코가 꺼지는 것, VMIN/VTIME,
+O_NONBLOCK EAGAIN, OPOST/ONLCR, TIOCSWINSZ+SIGWINCH, pty
+포그라운드 그룹 ISIG, pty로 실제 `sh` 구동(입력 주입→출력
+캡처), 백그라운드 읽기 SIGTTIN·TOSTOP 쓰기 SIGTTOU 정지와
+fg 후 재개, 마스터 닫힘 SIGHUP, 상대 닫힘 뒤 EIO, /dev/tty와
+tcgetsid, 고아 정지 그룹 SIGHUP+SIGCONT).
+
+![MuseOS tty/pty 화면](boot-screenshot-tty.png)
 
 ![MuseOS 시그널/작업 제어 화면](boot-screenshot-sigdemo.png)
 
@@ -599,8 +616,10 @@ pthread_kill/pthread_cancel, robust mutex, exec 시 disposition
 | 50 | tcsetpgrp | pgid | 0 / -22 EINVAL |
 | 21 | waitpid | pid, status*, options(1=WNOHANG 2=WUNTRACED 4=WCONTINUED) | pid / -10 ECHILD. *status: 종료 코드(시그널 사망 128+sig), 정지 -(1000+sig), 재개 -2000 |
 
-파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 stdin(키보드,
-블로킹 읽기; 셸과 키보드 링을 공유)/stdout/stderr로 시작합니다.
+파일 fd 모델: 프로세스마다 fd 테이블 16개, 0/1/2는 콘솔
+tty0(읽기 전용 stdin, 쓰기 전용 stdout/stderr)로 시작합니다.
+tty fd는 방향이 강제되어 stdin에 쓰거나 stdout에서 읽으면
+-EBADF입니다.
 open 플래그는 Linux 값 그대로입니다: 접근 모드 하위 2비트
 (0=O_RDONLY, 1=O_WRONLY, 2=O_RDWR), O_CREAT=64, O_EXCL=128,
 O_TRUNC=512, O_APPEND=1024. 경로는 NUL 종료 문자열(최대 255바이트)이며
@@ -640,7 +659,10 @@ rt_sigtimedwait(sigwait)/rt_sigqueueinfo(값 미전달),
 kill/tkill/tgkill(프로세스 그룹 대상 포함), alarm/setitimer/
 getitimer(ITIMER_REAL), pause, sigaltstack,
 setpgid/getpgid/getpgrp/setsid/getsid(실제 동작),
-ioctl(TCGETS/TIOCGWINSZ/TIOCGPGRP/TIOCSPGRP, 그 외 ENOTTY),
+ioctl(TCGETS/TCSETS/TCSETSW/TCSETSF, TIOCGWINSZ/TIOCSWINSZ
+(+SIGWINCH), TIOCGPGRP/TIOCSPGRP, TIOCSCTTY/TIOCNOTTY/TIOCGSID,
+TIOCGPTN/TIOCSPTLCK/TIOCGPTLCK, TCFLSH/TCXONC/TCSBRK, FIONREAD,
+TIOCOUTQ, TIOCSTI, FIONBIO; tty 아닌 fd는 ENOTTY),
 pread/pwrite, readv/writev,
 access/faccessat, pipe/pipe2, sched_yield, madvise, dup/dup2/dup3,
 nanosleep, getpid(tgid)/getppid/gettid,
@@ -650,7 +672,7 @@ CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
 wait4(WNOHANG/WUNTRACED/WCONTINUED, Linux 상태 인코딩:
 종료 코드<<8, 시그널 사망은 sig, 정지 (sig<<8)|0x7f, 재개
-0xffff), uname("MuseOS 0.20.0"),
+0xffff), uname("MuseOS 0.21.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -673,10 +695,15 @@ getdents64, set_tid_address(clear+ wake), set_robust_list(수용만),
 prlimit64(스택 256KiB, fd 16개로 정직하게), getrandom(xorshift,
 암호용 아님), /dev/null·/dev/zero, 커널이 현재 네트워크 설정으로
 생성하는 /etc/resolv.conf와 /etc/hosts(musl `getaddrinfo()`용),
-/proc/vmstat(캐시·폴트 카운터).
+/proc/vmstat(캐시·폴트 카운터), /dev/console·/dev/tty0·
+/dev/tty(제어 터미널)·/dev/ptmx·/dev/pts/N(pty 8쌍).
+termios는 tcgetattr/tcsetattr(TCSANOW/TCSADRAIN/TCSAFLUSH),
+cfmakeraw 수준 플래그, VMIN/VTIME, tcflush/tcdrain/tcsendbreak가
+동작합니다. 제어 터미널은 setsid 후 슬레이브 열기(O_NOCTTY
+없을 때)나 TIOCSCTTY로 획득합니다.
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.20, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.21, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
@@ -869,9 +896,9 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   BSP로만 라우팅되고, 네트워크/디스크는 폴링이라 인터럽트 분산이
   없습니다. 아직 unsafe한 지점: 셸의 색상 지정(`set_color` 후
   출력 쌍)은 콘솔 락 밖이라 다른 태스크 출력과 색이 섞일 수 있는
-  미용상의 경합이 있고, 키보드 링은 셸과 유저 stdin이 공유하는
-  기존 설계 그대로입니다(생산자는 BSP IRQ 하나, 소비자는 사실상
-  한 태스크). GUI 상태 읽기의 일부(`mouse` 명령 등)는 셸 태스크
+  미용상의 경합이 있습니다. 키보드 입력은 tty0 라인 규율로
+  들어가고 생산자는 BSP IRQ 하나입니다. GUI 상태 읽기의
+  일부(`mouse` 명령 등)는 셸 태스크
   전용이라는 전제로 락 없이 읽습니다
 - fork는 COW 공유입니다. 시그널 전달·프로세스 그룹/세션·
   작업 제어가 동작합니다(핸들러 없으면 치명 폴트 종료 코드
@@ -880,9 +907,7 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   합쳐지고 큐잉되지 않으며 sigqueue 값은 전달되지 않습니다.
   SA_RESTART 블로킹 호출은 핸들러를 호출 완료 뒤로 미룹니다
   (EINTR로 실패하지는 않음). poll/select는 EINTR을 반환하지
-  않습니다. tty가 없어 포그라운드 그룹은 콘솔 전체에 하나뿐
-  이고, 백그라운드 그룹의 stdin 읽기 SIGTTIN·고아 프로세스
-  그룹 SIGHUP·SA_NOCLDWAIT 자동 회수는 없습니다. 핸들러
+  않습니다. SA_NOCLDWAIT 자동 회수는 없습니다. 핸들러
   프레임은 XMM 상태를 저장하지 않습니다(호출자 저장 규약).
   setpgid의 자식 exec 추적은 없습니다.
   ELF는 ET_EXEC/ET_DYN(정적 PIE + PT_INTERP 동적 링크),
@@ -890,9 +915,9 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   최대 4MiB.
   태스크 테이블 32개가 동시 프로세스 수 상한이고, 파이프는
   16개·각 4KiB입니다. 블로킹은 wait 큐가 아니라 10ms sleep 폴링이라
-  파이프 처리량에 타이머 입자가 묻습니다. 유저 셸은 따옴표·글롭·
-  환경 변수가 없고(백그라운드 `&`·jobs/fg/bg/kill은 있음), 커널 셸과 키보드 링을 공유해
-  `sh` 실행 중에는 커널 셸이 포그라운드로 양보합니다(마우스 창
+  파이프/tty 처리량에 타이머 입자가 묻습니다. 유저 셸은 따옴표·글롭·
+  환경 변수가 없고(백그라운드 `&`·jobs/fg/bg/kill은 있음),
+  `sh` 실행 중에는 커널 셸이 tty0 포그라운드를 양보합니다(마우스 창
   조작은 그 동안 멈춥니다)
 - 스토리지는 레거시 virtio-blk(폴링) + FAT12/16/32 읽기/쓰기만
   (AHCI/NVMe/USB 스토리지, 현대 virtio 1.0 없음). 새로 만드는 이름은
@@ -900,6 +925,18 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   나면 볼륨이 깨질 수 있습니다. 디스크는 하나만 마운트하고,
   파일 크기 상한은 32MiB입니다.
   `make run`은 `disable-modern=on`으로 레거시 인터페이스를 씁니다
+- tty는 콘솔 tty0 + pty 8쌍이 상한입니다. /proc/self/fd가
+  없어 musl ttyname()은 동작하지 않습니다(ptsname은 동작).
+  TCSADRAIN은 하드웨어 드레인을 기다리지 않습니다(출력은
+  프레임버퍼 동기 쓰기거나 마스터 큐잉). VKILL/VWERASE의
+  시각적 지우기는 최대 8칸까지만 그립니다. 패킷 모드
+  (TIOCPKT)·모뎀 라인·보레이트 하드웨어 효과는 없고 cflag
+  속도는 저장만 합니다. IXOFF 입력 흐름 제어는 상대에게
+  알리지 않습니다. 커널 셸이 포그라운드인 동안(포그라운드
+  그룹 0)에는 SIGTTIN/TOSTOP 게이트가 걸리지 않는 의도적
+  예외가 있고, 커널이 직접 띄운 프로세스는 전부 콘솔을
+  제어 터미널로 상속합니다(다중 세션 콘솔 모델 아님).
+  마스터 닫힘 SIGHUP은 다음 타이머 틱 스윕에서 전달됩니다
 - 입력은 PS/2 키보드/마우스만 (USB HID 없음). 창은 셸+About
   2개 고정, 크기 조절·최대화 없음. 휠은 `mouse` 명령의
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
@@ -943,4 +980,4 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 ## 다음 단계 로드맵
 
 USB HID (실하드웨어 입력) →
-tty/pty + termios (포그라운드 개념의 완성)
+실하드웨어 스토리지 (AHCI/NVMe 중 하나)

@@ -23,7 +23,11 @@
 //!     exec/mmap/brk/stack, COW fork, MAP_SHARED writeback
 //!   * signals + job control (0.20.0): handler delivery with
 //!     siginfo/ucontext frames, stop/continue, process groups
-//!     and sessions, one console foreground group (Ctrl-C/Z)
+//!     and sessions
+//!   * tty/pty + termios (0.21.0): line discipline (canonical
+//!     editing, echo, ISIG, OPOST/ONLCR, raw mode, VMIN/VTIME),
+//!     console as tty0, /dev/ptmx + /dev/pts/N pairs, controlling
+//!     tty per session, SIGTTIN/SIGTTOU gates, SIGHUP hangups
 //!
 //! No external crates. Interrupt entry stubs are written in global_asm
 //! because stable Rust has no x86-interrupt ABI; the stubs save all GPRs
@@ -2385,39 +2389,15 @@ extern "C" fn ap_entry(cpu: u64) -> ! {
 
 
 // ---------------------------------------------------------------------------
-// PS/2 keyboard (IRQ1, scancode set 1)
+// PS/2 keyboard (IRQ1, scancode set 1). Translated bytes feed
+// the tty0 line discipline directly (0.21.0); there is no
+// separate key ring any more.
 // ---------------------------------------------------------------------------
 
-const KEY_RING_SIZE: usize = 256;
-static mut KEY_RING: [u8; KEY_RING_SIZE] = [0; KEY_RING_SIZE];
-static KEY_HEAD: AtomicUsize = AtomicUsize::new(0); // written by IRQ
-static KEY_TAIL: AtomicUsize = AtomicUsize::new(0); // read by shell
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
 static EXT_PREFIX: AtomicBool = AtomicBool::new(false);
-
-fn key_push(b: u8) {
-    let head = KEY_HEAD.load(Ordering::Relaxed);
-    let next = (head + 1) % KEY_RING_SIZE;
-    if next != KEY_TAIL.load(Ordering::Acquire) {
-        unsafe {
-            (*ptr::addr_of_mut!(KEY_RING))[head] = b;
-        }
-        KEY_HEAD.store(next, Ordering::Release);
-    }
-}
-
-/// Pop one translated key byte (ASCII, '\n', or 0x08 backspace).
-pub fn read_key() -> Option<u8> {
-    let tail = KEY_TAIL.load(Ordering::Relaxed);
-    if tail == KEY_HEAD.load(Ordering::Acquire) {
-        return None;
-    }
-    let b = unsafe { (*ptr::addr_of!(KEY_RING))[tail] };
-    KEY_TAIL.store((tail + 1) % KEY_RING_SIZE, Ordering::Release);
-    Some(b)
-}
 
 const SCAN_LOWER: [u8; 128] = [
     0, 27, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 45, 61, 8, 9,
@@ -2729,8 +2709,8 @@ fn handle_keyboard_irq() {
         // except extended numpad Enter (E0 1C), '/' (E0 35) and
         // right Ctrl (E0 1D / E0 9D) for job control.
         match sc {
-            0x1C => key_push(b'\n'),
-            0x35 => key_push(b'/'),
+            0x1C => tty_input(0, b"\n"),
+            0x35 => tty_input(0, b"/"),
             0x1D => CTRL_DOWN.store(true, Ordering::Relaxed),
             0x9D => CTRL_DOWN.store(false, Ordering::Relaxed),
             _ => {}
@@ -2749,20 +2729,25 @@ fn handle_keyboard_irq() {
         _ => {}
     }
     if CTRL_DOWN.load(Ordering::Relaxed) && sc & 0x80 == 0 {
-        // Job control (0.20.0): Ctrl-C/Z/\ signal the console
-        // foreground process group instead of queueing a byte.
-        let sig = match sc {
-            0x2E => Some(SIG_INT),  // c
-            0x2C => Some(SIG_TSTP), // z
-            0x2B => Some(SIG_QUIT), // backslash
-            _ => None,
+        // Ctrl+key produces the control byte; the tty0 line
+        // discipline decides what it means (ISIG characters
+        // signal the foreground group, ^D is EOF, ^U kills the
+        // line, raw mode delivers the byte itself). 0.21.0.
+        let idx = (sc & 0x7F) as usize;
+        let base = SCAN_UPPER[idx];
+        let b = match base {
+            b'A'..=b'Z' => base - b'A' + 1,
+            b'[' => 27,
+            0x5c => 28,
+            b']' => 29,
+            b'^' => 30,
+            b'_' => 31,
+            b' ' => 0,
+            b'?' => 0x7f,
+            _ => 0xff,
         };
-        if let Some(sig) = sig {
-            let pgid = fg_pgid();
-            crate::klog!("[kbd] ctrl signal {} to foreground pgid {}", sig, pgid);
-            if pgid != 0 {
-                let _ = send_signal_pgrp(pgid, sig, 128);
-            }
+        if b != 0xff {
+            tty_input(0, &[b]);
             return;
         }
     }
@@ -2788,7 +2773,7 @@ fn handle_keyboard_irq() {
                 };
             }
             if b != 0 {
-                key_push(b);
+                tty_input(0, &[b]);
             }
         }
     }
@@ -3981,6 +3966,10 @@ pub struct UserSpace {
     /// Signal dispositions inherited by fork (0.20.0); fresh
     /// spawns start all-default. Ignored for thread spawns.
     sig_actions: SigActions,
+    /// Controlling tty id (0.21.0): 0 = console, 1.. = pts,
+    /// -1 = none. Fork inherits; kernel spawns start on the
+    /// console; setsid clears it. Ignored for thread spawns.
+    ctty: i16,
 }
 
 /// Saved ring-3 register state a fork child resumes with.
@@ -4016,9 +4005,19 @@ struct UserRegs {
 /// never adjust the counts.
 #[derive(Clone)]
 enum OpenFd {
-    Stdin,
-    Stdout,
-    Stderr,
+    /// A tty endpoint (0.21.0): id 0 is the console (tty0),
+    /// 1..=8 are pty slaves; `master` is the ptmx side of a
+    /// pty. Refcounted in the tty table like pipes (console
+    /// fds are not counted: tty0 never hangs up). Direction
+    /// bits come from the open access mode; stdio starts as
+    /// read-only stdin / write-only stdout+stderr on tty0.
+    Tty {
+        id: u8,
+        master: bool,
+        readable: bool,
+        writable: bool,
+        nonblock: bool,
+    },
     File {
         handle: crate::storage::FileHandle,
         offset: u64,
@@ -4045,10 +4044,19 @@ fn empty_fds() -> [Option<OpenFd>; MAX_FDS] {
 }
 
 fn stdio_fds() -> [Option<OpenFd>; MAX_FDS] {
+    let tty = |readable: bool, writable: bool| {
+        Some(OpenFd::Tty {
+            id: 0,
+            master: false,
+            readable,
+            writable,
+            nonblock: false,
+        })
+    };
     let mut fds = empty_fds();
-    fds[0] = Some(OpenFd::Stdin);
-    fds[1] = Some(OpenFd::Stdout);
-    fds[2] = Some(OpenFd::Stderr);
+    fds[0] = tty(true, false);
+    fds[1] = tty(false, true);
+    fds[2] = tty(false, true);
     fds
 }
 
@@ -4132,6 +4140,9 @@ struct ProcData {
     /// Process group id / session id (0.20.0 job control).
     pgid: usize,
     sid: usize,
+    /// Controlling tty (0.21.0): 0 = console, 1.. = pts,
+    /// -1 = none (after setsid, until TIOCSCTTY / slave open).
+    ctty: i16,
     /// Signal dispositions, shared by every thread (0.20.0).
     /// Index = signal - 1. handler 0 = SIG_DFL, 1 = SIG_IGN.
     sig_actions: SigActions,
@@ -4268,6 +4279,10 @@ fn pipe_alloc() -> Option<u32> {
 /// A new fd slot now references this pipe end (dup/fork).
 /// Socket fds share the same refcount discipline.
 fn pipe_ref(fd: &OpenFd) {
+    if matches!(fd, OpenFd::Tty { .. }) {
+        tty_ref(fd);
+        return;
+    }
     if let OpenFd::Socket(id) = fd {
         crate::net::sock_ref(*id);
         return;
@@ -4293,6 +4308,10 @@ fn pipe_ref(fd: &OpenFd) {
 /// An fd slot referencing this pipe end was destroyed. The pipe is
 /// freed when both counts reach zero.
 fn pipe_unref(fd: &OpenFd) {
+    if matches!(fd, OpenFd::Tty { .. }) {
+        tty_unref(fd);
+        return;
+    }
     if let OpenFd::Socket(id) = fd {
         crate::net::sock_unref(*id);
         return;
@@ -4327,6 +4346,1152 @@ fn release_fds(fds: &mut [Option<OpenFd>; MAX_FDS]) {
         if let Some(f) = fd.take() {
             pipe_unref(&f);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TTY core, line discipline, pty pairs (0.21.0).
+//
+// One table of ttys: id 0 is the console (PS/2 keyboard in,
+// framebuffer terminal out), ids 1..=8 are pty slaves whose
+// master side is a /dev/ptmx fd. Every tty has a termios, a
+// winsize, a foreground process group, an owning session (the
+// session that has it as controlling tty, 0 = none/kernel), a
+// canonical edit buffer, a cooked/raw input queue and — for
+// ptys — an output queue the master reads.
+//
+// Input bytes (keyboard IRQ, pty master write, TIOCSTI) run
+// through the line discipline: ICRNL/INLCR/IGNCR mapping, ISIG
+// characters (INTR/QUIT/SUSP -> signal to the foreground
+// group, line flushed unless NOFLSH), canonical editing
+// (ERASE/KILL/WERASE/EOF/EOL), echo (ECHO/ECHOE/ECHOK/ECHONL,
+// control chars as ^X when ECHOCTL), IXON start/stop output
+// flow control. Output bytes (slave/console write, echo) run
+// through OPOST/ONLCR/OCRNL.
+//
+// Locking: TTY_LOCK is a leaf-ish IRQ-off spinlock. It is taken
+// under SCHED/PROC in reap_finished's backstop fd release
+// (SCHED -> PROC -> TTY), so tty code must never take SCHED or
+// PROC while holding it: signal delivery and console echo are
+// collected under the lock and performed after dropping it.
+// Master-close hangup SIGHUP is deferred to a timer-tick sweep
+// for the same reason (fd release can run under SCHED_LOCK).
+// Blocking reads/writes poll at 10 ms granularity like pipes.
+// ---------------------------------------------------------------------------
+
+const MAX_TTYS: usize = 9; // 0 = console, 1..=8 = pts
+const TTY_IN_CAP: usize = 4096;
+const TTY_OUT_CAP: usize = 4096;
+const TTY_LINE_CAP: usize = 512;
+const TTY_MAX_LINES: usize = 64;
+
+const ERR_EIO: i64 = -5;
+const ERR_ENXIO: i64 = -6;
+const ERR_ENOTTY: i64 = -25;
+
+// termios flag bits (Linux asm-generic values, as musl sees them)
+#[allow(dead_code)]
+const I_IGNBRK: u32 = 0o000001;
+#[allow(dead_code)]
+const I_BRKINT: u32 = 0o000002;
+#[allow(dead_code)]
+const I_IGNPAR: u32 = 0o000004;
+#[allow(dead_code)]
+const I_PARMRK: u32 = 0o000010;
+#[allow(dead_code)]
+const I_INPCK: u32 = 0o000020;
+const I_ISTRIP: u32 = 0o000040;
+const I_INLCR: u32 = 0o000100;
+const I_IGNCR: u32 = 0o000200;
+const I_ICRNL: u32 = 0o000400;
+const I_IXON: u32 = 0o002000;
+const I_IXANY: u32 = 0o004000;
+#[allow(dead_code)]
+const I_IXOFF: u32 = 0o010000;
+#[allow(dead_code)]
+const I_IUTF8: u32 = 0o040000;
+
+const O_OPOST: u32 = 0o000001;
+const O_ONLCR: u32 = 0o000004;
+const O_OCRNL: u32 = 0o000010;
+#[allow(dead_code)]
+const O_ONOCR: u32 = 0o000020;
+#[allow(dead_code)]
+const O_ONLRET: u32 = 0o000040;
+
+const L_ISIG: u32 = 0o000001;
+const L_ICANON: u32 = 0o000002;
+const L_ECHO: u32 = 0o000010;
+const L_ECHOE: u32 = 0o000020;
+const L_ECHOK: u32 = 0o000040;
+const L_ECHONL: u32 = 0o000100;
+const L_NOFLSH: u32 = 0o000200;
+const L_TOSTOP: u32 = 0o000400;
+const L_IEXTEN: u32 = 0o100000;
+const L_ECHOCTL: u32 = 0o001000;
+const L_ECHOKE: u32 = 0o004000;
+
+// c_cc indices (kernel termios carries 19)
+const CC_VINTR: usize = 0;
+const CC_VQUIT: usize = 1;
+const CC_VERASE: usize = 2;
+const CC_VKILL: usize = 3;
+const CC_VEOF: usize = 4;
+const CC_VTIME: usize = 5;
+const CC_VMIN: usize = 6;
+const CC_VSTART: usize = 8;
+const CC_VSTOP: usize = 9;
+const CC_VSUSP: usize = 10;
+const CC_VEOL: usize = 11;
+const CC_VREPRINT: usize = 12;
+const CC_VDISCARD: usize = 13;
+const CC_VWERASE: usize = 14;
+const CC_VLNEXT: usize = 15;
+const CC_VEOL2: usize = 16;
+
+/// Kernel struct termios (TCGETS/TCSETS): 4 flag words, line
+/// discipline byte, 19 control chars = 36 bytes. musl's
+/// tcgetattr/tcsetattr pass this layout through unchanged.
+#[derive(Clone, Copy)]
+struct Termios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    line: u8,
+    cc: [u8; 19],
+}
+
+impl Termios {
+    const fn default_tty() -> Termios {
+        let mut cc = [0u8; 19];
+        cc[CC_VINTR] = 3; // ^C
+        cc[CC_VQUIT] = 28; // ^\
+        cc[CC_VERASE] = 127; // DEL (keyboard 0x08 also erases)
+        cc[CC_VKILL] = 21; // ^U
+        cc[CC_VEOF] = 4; // ^D
+        cc[CC_VTIME] = 0;
+        cc[CC_VMIN] = 1;
+        cc[CC_VSTART] = 17; // ^Q
+        cc[CC_VSTOP] = 19; // ^S
+        cc[CC_VSUSP] = 26; // ^Z
+        cc[CC_VREPRINT] = 18; // ^R
+        cc[CC_VDISCARD] = 15; // ^O
+        cc[CC_VWERASE] = 23; // ^W
+        cc[CC_VLNEXT] = 22; // ^V
+        Termios {
+            iflag: I_ICRNL | I_IXON,
+            oflag: O_OPOST | O_ONLCR,
+            // B38400 | CS8 | CREAD | HUPCL
+            cflag: 0o010017 | 0o000060 | 0o000200 | 0o002000,
+            lflag: L_ISIG | L_ICANON | L_ECHO | L_ECHOE | L_ECHOK | L_IEXTEN | L_ECHOCTL
+                | L_ECHOKE,
+            line: 0,
+            cc,
+        }
+    }
+    fn canonical(&self) -> bool {
+        self.lflag & L_ICANON != 0
+    }
+    fn to_bytes(&self) -> [u8; 36] {
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(&self.iflag.to_le_bytes());
+        b[4..8].copy_from_slice(&self.oflag.to_le_bytes());
+        b[8..12].copy_from_slice(&self.cflag.to_le_bytes());
+        b[12..16].copy_from_slice(&self.lflag.to_le_bytes());
+        b[16] = self.line;
+        b[17..36].copy_from_slice(&self.cc);
+        b
+    }
+    fn from_bytes(b: &[u8; 36]) -> Termios {
+        let mut cc = [0u8; 19];
+        cc.copy_from_slice(&b[17..36]);
+        Termios {
+            iflag: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            oflag: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            cflag: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            lflag: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            line: b[16],
+            cc,
+        }
+    }
+}
+
+struct Tty {
+    /// pts slot in use (console is always in use).
+    allocated: bool,
+    /// Slave locked until unlockpt (TIOCSPTLCK 0).
+    locked: bool,
+    termios: Termios,
+    rows: u16,
+    cols: u16,
+    /// Foreground process group (0 = none / kernel shell).
+    fg_pgid: usize,
+    /// Session that has this as controlling tty (0 = none).
+    session: usize,
+    master_refs: u32,
+    slave_refs: u32,
+    /// Cooked lines / raw bytes waiting for slave reads.
+    in_q: [u8; TTY_IN_CAP],
+    in_len: usize,
+    /// Lengths of complete canonical lines at the head of
+    /// in_q (0 = EOF marker). Unused in raw mode.
+    line_lens: [u16; TTY_MAX_LINES],
+    line_head: usize,
+    line_count: usize,
+    /// Canonical edit buffer (not yet a complete line).
+    edit: [u8; TTY_LINE_CAP],
+    edit_len: usize,
+    /// Slave output waiting for master reads (pty only).
+    out_q: [u8; TTY_OUT_CAP],
+    out_len: usize,
+    /// IXON output stopped (^S) until ^Q / IXANY input.
+    out_stopped: bool,
+    /// VLNEXT: next input byte is literal.
+    lnext: bool,
+    /// Master closed while slave open: deliver SIGHUP to the
+    /// foreground group from the timer sweep (fd release may
+    /// run under SCHED_LOCK, where signalling would deadlock).
+    hup_pending: bool,
+}
+
+impl Tty {
+    const fn new() -> Tty {
+        Tty {
+            allocated: false,
+            locked: false,
+            termios: Termios::default_tty(),
+            rows: 24,
+            cols: 80,
+            fg_pgid: 0,
+            session: 0,
+            master_refs: 0,
+            slave_refs: 0,
+            in_q: [0; TTY_IN_CAP],
+            in_len: 0,
+            line_lens: [0; TTY_MAX_LINES],
+            line_head: 0,
+            line_count: 0,
+            edit: [0; TTY_LINE_CAP],
+            edit_len: 0,
+            out_q: [0; TTY_OUT_CAP],
+            out_len: 0,
+            out_stopped: false,
+            lnext: false,
+            hup_pending: false,
+        }
+    }
+    fn reset(&mut self) {
+        let rows = self.rows;
+        let cols = self.cols;
+        *self = Tty::new();
+        self.rows = rows;
+        self.cols = cols;
+    }
+    fn push_line_len(&mut self, len: u16) {
+        if self.line_count < TTY_MAX_LINES {
+            let idx = (self.line_head + self.line_count) % TTY_MAX_LINES;
+            self.line_lens[idx] = len;
+            self.line_count += 1;
+        }
+    }
+    fn pop_line_len(&mut self) -> Option<u16> {
+        if self.line_count == 0 {
+            return None;
+        }
+        let len = self.line_lens[self.line_head];
+        self.line_head = (self.line_head + 1) % TTY_MAX_LINES;
+        self.line_count -= 1;
+        Some(len)
+    }
+    fn first_line_len(&self) -> Option<u16> {
+        if self.line_count == 0 {
+            None
+        } else {
+            Some(self.line_lens[self.line_head])
+        }
+    }
+    /// Append to the input queue; false when full (byte dropped,
+    /// like a real tty overrun).
+    fn in_push(&mut self, bytes: &[u8]) -> bool {
+        if self.in_len + bytes.len() > TTY_IN_CAP {
+            return false;
+        }
+        self.in_q[self.in_len..self.in_len + bytes.len()].copy_from_slice(bytes);
+        self.in_len += bytes.len();
+        true
+    }
+    fn in_consume(&mut self, n: usize) {
+        let n = n.min(self.in_len);
+        self.in_q.copy_within(n..self.in_len, 0);
+        self.in_len -= n;
+    }
+    fn flush_input(&mut self) {
+        self.in_len = 0;
+        self.line_head = 0;
+        self.line_count = 0;
+        self.edit_len = 0;
+    }
+    fn flush_output(&mut self) {
+        self.out_len = 0;
+        self.out_stopped = false;
+    }
+}
+
+static mut TTYS: [Tty; MAX_TTYS] = [const { Tty::new() }; MAX_TTYS];
+static TTY_LOCK: SpinLock = SpinLock::new();
+
+fn tty_with<R>(id: u8, f: impl FnOnce(&mut Tty) -> R) -> R {
+    let flags = TTY_LOCK.lock();
+    let out = f(unsafe { &mut (*ptr::addr_of_mut!(TTYS))[id as usize] });
+    TTY_LOCK.unlock(flags);
+    out
+}
+
+/// Console winsize from the framebuffer terminal geometry.
+pub fn tty_set_console_winsize(rows: u16, cols: u16) {
+    tty_with(0, |t| {
+        t.rows = rows;
+        t.cols = cols;
+    });
+}
+
+/// A new fd slot references this tty endpoint (dup/fork/open).
+/// Console fds are not counted (tty0 never hangs up); the open
+/// path counts the first reference itself via tty_ref too.
+fn tty_ref(fd: &OpenFd) {
+    if let OpenFd::Tty { id, master, .. } = fd {
+        if *id == 0 {
+            return;
+        }
+        tty_with(*id, |t| {
+            if *master {
+                t.master_refs += 1;
+            } else {
+                t.slave_refs += 1;
+            }
+        });
+    }
+}
+
+/// An fd slot referencing this tty endpoint was destroyed.
+/// Last master close hangs the slave up (SIGHUP deferred to
+/// the timer sweep); the slot is freed when both sides close.
+fn tty_unref(fd: &OpenFd) {
+    if let OpenFd::Tty { id, master, .. } = fd {
+        if *id == 0 {
+            return;
+        }
+        tty_with(*id, |t| {
+            if *master {
+                t.master_refs = t.master_refs.saturating_sub(1);
+                if t.master_refs == 0 && t.slave_refs > 0 {
+                    t.hup_pending = true;
+                }
+            } else {
+                t.slave_refs = t.slave_refs.saturating_sub(1);
+            }
+            if t.master_refs == 0 && t.slave_refs == 0 {
+                t.reset();
+            }
+        });
+    }
+}
+
+/// Timer-tick sweep: deliver deferred master-close SIGHUPs.
+/// Called with no locks held (tick context; send_signal is
+/// IRQ-safe like the alarm path).
+pub fn tty_hangup_sweep() {
+    for id in 1..MAX_TTYS as u8 {
+        let fg = tty_with(id, |t| {
+            if t.hup_pending {
+                t.hup_pending = false;
+                t.fg_pgid
+            } else {
+                0
+            }
+        });
+        if fg != 0 {
+            crate::klog!("[tty] pts{} master closed: SIGHUP to fg pgid {}", id, fg);
+            let _ = send_signal_pgrp(fg, SIG_HUP, 128);
+            let _ = send_signal_pgrp(fg, SIG_CONT, 128);
+        }
+    }
+}
+
+/// Allocate a pty pair for /dev/ptmx. Returns the pts id.
+/// The slave starts locked (unlockpt) with default termios,
+/// inheriting the console winsize like a fresh terminal.
+fn tty_alloc_pty() -> Option<u8> {
+    let flags = TTY_LOCK.lock();
+    let ttys = unsafe { &mut *ptr::addr_of_mut!(TTYS) };
+    let (rows, cols) = (ttys[0].rows, ttys[0].cols);
+    let mut out = None;
+    for id in 1..MAX_TTYS {
+        if !ttys[id].allocated {
+            ttys[id].reset();
+            ttys[id].allocated = true;
+            ttys[id].locked = true;
+            ttys[id].rows = rows;
+            ttys[id].cols = cols;
+            out = Some(id as u8);
+            break;
+        }
+    }
+    TTY_LOCK.unlock(flags);
+    out
+}
+
+/// Output post-processing (OPOST): ONLCR maps NL to CR-NL,
+/// OCRNL maps CR to NL. Returns bytes written into `out`.
+fn tty_opost(t: &Tty, bytes: &[u8], out: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    for &b in bytes {
+        if t.termios.oflag & O_OPOST != 0 {
+            if b == b'\n' && t.termios.oflag & O_ONLCR != 0 {
+                if n + 2 > out.len() {
+                    break;
+                }
+                out[n] = b'\r';
+                out[n + 1] = b'\n';
+                n += 2;
+                continue;
+            }
+            if b == b'\r' && t.termios.oflag & O_OCRNL != 0 {
+                if n + 1 > out.len() {
+                    break;
+                }
+                out[n] = b'\n';
+                n += 1;
+                continue;
+            }
+        }
+        if n + 1 > out.len() {
+            break;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    n
+}
+
+/// Actions collected while processing one input byte under
+/// TTY_LOCK, executed after dropping it.
+struct TtyInputAction {
+    echo: [u8; 32],
+    echo_len: usize,
+    signal: u8, // 0 = none
+    fg_pgid: usize,
+}
+
+impl TtyInputAction {
+    fn none() -> TtyInputAction {
+        TtyInputAction {
+            echo: [0; 32],
+            echo_len: 0,
+            signal: 0,
+            fg_pgid: 0,
+        }
+    }
+    fn echo_bytes(&mut self, t: &Tty, bytes: &[u8]) {
+        // Echo goes through output post-processing (NL -> CR-NL
+        // under ONLCR), capped at the action buffer.
+        let mut tmp = [0u8; 32];
+        let n = tty_opost(t, bytes, &mut tmp);
+        let room = self.echo.len() - self.echo_len;
+        let n = n.min(room);
+        self.echo[self.echo_len..self.echo_len + n].copy_from_slice(&tmp[..n]);
+        self.echo_len += n;
+    }
+    fn echo_char(&mut self, t: &Tty, b: u8) {
+        if t.termios.lflag & L_ECHO == 0 {
+            // ECHONL: echo NL even with ECHO off (canonical).
+            if b == b'\n'
+                && t.termios.lflag & L_ECHONL != 0
+                && t.termios.canonical()
+            {
+                self.echo_bytes(t, b"\n");
+            }
+            return;
+        }
+        if b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b) {
+            self.echo_bytes(t, &[b]);
+        } else if t.termios.lflag & L_ECHOCTL != 0 && b < 0x20 {
+            // ^X notation for control characters.
+            self.echo_bytes(t, &[b'^', b + 0x40]);
+        } else if b == 0x7f && t.termios.lflag & L_ECHOCTL != 0 {
+            self.echo_bytes(t, b"^?");
+        }
+    }
+}
+
+/// Process one input byte through the line discipline.
+/// Caller must NOT hold TTY_LOCK; echo/signal happen here
+/// after the lock is dropped.
+fn tty_input_byte(id: u8, raw: u8) {
+    let act = tty_with(id, |t| {
+        let mut act = TtyInputAction::none();
+        act.fg_pgid = t.fg_pgid;
+        let tio = t.termios;
+        let mut b = raw;
+        // Input mapping.
+        if tio.iflag & I_ISTRIP != 0 {
+            b &= 0x7f;
+        }
+        if b == b'\r' {
+            if tio.iflag & I_IGNCR != 0 {
+                return act;
+            }
+            if tio.iflag & I_ICRNL != 0 {
+                b = b'\n';
+            }
+        } else if b == b'\n' && tio.iflag & I_INLCR != 0 {
+            b = b'\r';
+        }
+        // IXON flow control characters are consumed, not queued.
+        if tio.iflag & I_IXON != 0 && !t.lnext {
+            if b == tio.cc[CC_VSTOP] && b != 0 {
+                t.out_stopped = true;
+                return act;
+            }
+            if b == tio.cc[CC_VSTART] && b != 0 {
+                t.out_stopped = false;
+                return act;
+            }
+            if t.out_stopped && tio.iflag & I_IXANY != 0 {
+                t.out_stopped = false;
+            }
+        }
+        let literal = t.lnext;
+        t.lnext = false;
+        if !literal && tio.lflag & L_IEXTEN != 0 && b == tio.cc[CC_VLNEXT] && b != 0 {
+            t.lnext = true;
+            if tio.lflag & L_ECHO != 0 {
+                act.echo_bytes(t, b"^V");
+            }
+            return act;
+        }
+        // ISIG characters: signal the foreground group, flush
+        // the edit line (unless NOFLSH), echo ^C etc.
+        if !literal && tio.lflag & L_ISIG != 0 {
+            let sig = if b == tio.cc[CC_VINTR] && b != 0 {
+                SIG_INT
+            } else if b == tio.cc[CC_VQUIT] && b != 0 {
+                SIG_QUIT
+            } else if b == tio.cc[CC_VSUSP] && b != 0 {
+                SIG_TSTP
+            } else {
+                0
+            };
+            if sig != 0 {
+                act.echo_char(t, b);
+                if tio.lflag & L_ECHO != 0 {
+                    act.echo_bytes(t, b"\n");
+                }
+                if tio.lflag & L_NOFLSH == 0 {
+                    t.flush_input();
+                }
+                act.signal = sig;
+                return act;
+            }
+        }
+        if !tio.canonical() {
+            // Raw mode: queue as-is (echo still applies).
+            if t.in_push(&[b]) {
+                act.echo_char(t, b);
+            }
+            return act;
+        }
+        // Canonical mode editing.
+        let erase = tio.cc[CC_VERASE];
+        if !literal && (b == erase && b != 0 || b == 0x08 && (erase == 0x7f || erase == 0x08))
+        {
+            if t.edit_len > 0 {
+                t.edit_len -= 1;
+                if tio.lflag & L_ECHO != 0 && tio.lflag & L_ECHOE != 0 {
+                    act.echo_bytes(t, b"\x08 \x08");
+                }
+            }
+            return act;
+        }
+        if !literal && b == tio.cc[CC_VKILL] && b != 0 {
+            if tio.lflag & L_ECHO != 0 {
+                if tio.lflag & L_ECHOKE != 0 && tio.lflag & L_ECHOE != 0 {
+                    // Erase the echoed line visually.
+                    for _ in 0..t.edit_len.min(8) {
+                        act.echo_bytes(t, b"\x08 \x08");
+                    }
+                }
+                if tio.lflag & L_ECHOK != 0 {
+                    act.echo_char(t, b);
+                    act.echo_bytes(t, b"\n");
+                }
+            }
+            t.edit_len = 0;
+            return act;
+        }
+        if !literal && tio.lflag & L_IEXTEN != 0 && b == tio.cc[CC_VWERASE] && b != 0 {
+            // Erase trailing blanks, then the word before them.
+            let mut n = t.edit_len;
+            while n > 0 && (t.edit[n - 1] == b' ' || t.edit[n - 1] == b'\t') {
+                n -= 1;
+            }
+            while n > 0 && t.edit[n - 1] != b' ' && t.edit[n - 1] != b'\t' {
+                n -= 1;
+            }
+            if tio.lflag & L_ECHO != 0 && tio.lflag & L_ECHOE != 0 {
+                for _ in 0..(t.edit_len - n).min(8) {
+                    act.echo_bytes(t, b"\x08 \x08");
+                }
+            }
+            t.edit_len = n;
+            return act;
+        }
+        if !literal && b == tio.cc[CC_VEOF] && b != 0 {
+            // EOF: the edit buffer becomes a readable line
+            // without a newline; empty buffer reads as EOF.
+            let len = t.edit_len;
+            let mut line = [0u8; TTY_LINE_CAP];
+            line[..len].copy_from_slice(&t.edit[..len]);
+            if t.in_push(&line[..len]) {
+                t.push_line_len(len as u16);
+            }
+            t.edit_len = 0;
+            return act;
+        }
+        if b == b'\n'
+            || (!literal
+                && ((b == tio.cc[CC_VEOL] && b != 0)
+                    || (b == tio.cc[CC_VEOL2] && b != 0)))
+        {
+            // End of line: queue edit buffer + the terminator.
+            let len = t.edit_len;
+            let mut line = [0u8; TTY_LINE_CAP + 1];
+            line[..len].copy_from_slice(&t.edit[..len]);
+            line[len] = b;
+            if t.in_push(&line[..len + 1]) {
+                t.push_line_len((len + 1) as u16);
+            }
+            t.edit_len = 0;
+            act.echo_char(t, b'\n');
+            return act;
+        }
+        if t.edit_len < TTY_LINE_CAP {
+            t.edit[t.edit_len] = b;
+            t.edit_len += 1;
+            act.echo_char(t, b);
+        }
+        act
+    });
+    // Echo first (so ^C is visible before the job dies), then
+    // the signal. Console echo draws on the framebuffer;
+    // pty echo goes to the master's output queue.
+    if act.echo_len > 0 {
+        if id == 0 {
+            crate::tty_echo(&act.echo[..act.echo_len]);
+        } else {
+            tty_with(id, |t| {
+                let n = act.echo_len.min(TTY_OUT_CAP - t.out_len);
+                t.out_q[t.out_len..t.out_len + n]
+                    .copy_from_slice(&act.echo[..n]);
+                t.out_len += n;
+            });
+        }
+    }
+    if act.signal != 0 && act.fg_pgid != 0 {
+        crate::klog!(
+            "[tty] {} signal {} to fg pgid {}",
+            if id == 0 { "console" } else { "pts" },
+            act.signal,
+            act.fg_pgid
+        );
+        let _ = send_signal_pgrp(act.fg_pgid, act.signal, 128);
+    }
+}
+
+/// Feed input bytes (keyboard, master write, TIOCSTI).
+fn tty_input(id: u8, bytes: &[u8]) {
+    for &b in bytes {
+        tty_input_byte(id, b);
+    }
+}
+
+/// Caller context for job-control checks.
+struct TtyCaller {
+    pgid: usize,
+    sid: usize,
+    ctty: i16,
+    /// Disposition of `sig` for the caller: 0 DFL, 1 IGN, >1 handler.
+    sig_handler: u64,
+    sig_blocked: bool,
+}
+
+fn tty_caller(sig: u8) -> Option<TtyCaller> {
+    let proc = current_proc()?;
+    let mask = current_task_field(|t| t.sigmask).unwrap_or(0);
+    Some(proc.with(|d| TtyCaller {
+        pgid: d.pgid,
+        sid: d.sid,
+        ctty: d.ctty,
+        sig_handler: d.sig_actions[(sig - 1) as usize].handler,
+        sig_blocked: mask & sig_bit(sig) != 0,
+    }))
+}
+
+/// Job-control gate for tty read (SIGTTIN), TOSTOP write and
+/// tcsetpgrp (SIGTTOU). Returns Ok to proceed, or an errno:
+/// EIO when the signal is blocked/ignored (read/write), EINTR
+/// when a handler is installed, and otherwise sends the
+/// signal (default action stops the group) and waits in the
+/// kernel until the group becomes foreground — the Linux
+/// restart-after-SIGCONT behaviour. A tty with no foreground
+/// group (kernel shell owns the console) never gates.
+fn tty_jobctl_gate(id: u8, sig: u8, allow_ignored: bool) -> Result<(), i64> {
+    let mut sent_for_fg = usize::MAX;
+    loop {
+        let (fg, session) = tty_with(id, |t| (t.fg_pgid, t.session));
+        let caller = match tty_caller(sig) {
+            Some(c) => c,
+            None => return Ok(()), // kernel task: no job control
+        };
+        if fg == 0 || caller.pgid == fg {
+            return Ok(());
+        }
+        // Only the controlling-tty session is job-controlled;
+        // an unrelated session touching the same pty (the demo
+        // parent driving a child's slave) is not gated.
+        if caller.ctty != id as i16 && session != 0 && session != caller.sid {
+            return Ok(());
+        }
+        if caller.sig_blocked || caller.sig_handler == 1 {
+            // Blocked/ignored: read/write fail EIO, tcsetpgrp
+            // proceeds (that is how sh reclaims the terminal).
+            return if allow_ignored {
+                Ok(())
+            } else {
+                Err(ERR_EIO)
+            };
+        }
+        if caller.sig_handler > 1 {
+            let _ = send_signal_pgrp(caller.pgid, sig, 128);
+            return Err(ERR_EINTR);
+        }
+        if sent_for_fg != fg {
+            sent_for_fg = fg;
+            crate::klog!(
+                "[tty] bg pgid {} {} on tty{} (fg {})",
+                caller.pgid,
+                if sig == SIG_TTIN { "read" } else { "write/tcsetpgrp" },
+                id,
+                fg
+            );
+            let _ = send_signal_pgrp(caller.pgid, sig, 128);
+        }
+        if sig_eintr_pending() {
+            return Err(ERR_EINTR);
+        }
+        sleep_ms(10);
+    }
+}
+
+/// Read from a tty slave/console fd into a kernel buffer.
+/// Blocking semantics per termios (canonical line / VMIN /
+/// VTIME), O_NONBLOCK, hangup EIO, SIGTTIN gate.
+fn tty_slave_read(id: u8, nonblock: bool, buf: &mut [u8]) -> i64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    if let Err(e) = tty_jobctl_gate(id, SIG_TTIN, false) {
+        return e;
+    }
+    let start = ticks();
+    let mut first_byte_at: Option<u64> = None;
+    loop {
+        enum St {
+            Data(usize),
+            Wait,
+            Eof,
+            Hangup,
+            Again,
+            Timeout,
+        }
+        let st = tty_with(id, |t| {
+            let tio = t.termios;
+            if tio.canonical() {
+                if let Some(line_len) = t.first_line_len() {
+                    if line_len == 0 {
+                        t.pop_line_len();
+                        return St::Eof;
+                    }
+                    let n = (line_len as usize).min(buf.len()).min(t.in_len);
+                    buf[..n].copy_from_slice(&t.in_q[..n]);
+                    t.in_consume(n);
+                    // Shrink the head line by what we took.
+                    let head = t.line_head;
+                    t.line_lens[head] -= n as u16;
+                    if t.line_lens[head] == 0 {
+                        t.pop_line_len();
+                    }
+                    return St::Data(n);
+                }
+            } else {
+                let vmin = tio.cc[CC_VMIN] as usize;
+                let vtime = tio.cc[CC_VTIME] as u64; // deciseconds
+                if t.in_len > 0 {
+                    if first_byte_at.is_none() {
+                        first_byte_at = Some(ticks());
+                    }
+                    let want = vmin.min(buf.len());
+                    let interbyte_expired = vtime > 0
+                        && first_byte_at
+                            .map(|f| ticks() >= f + vtime * 10)
+                            .unwrap_or(false);
+                    if t.in_len >= want || interbyte_expired || vmin == 0 {
+                        let n = t.in_len.min(buf.len());
+                        buf[..n].copy_from_slice(&t.in_q[..n]);
+                        t.in_consume(n);
+                        return St::Data(n);
+                    }
+                    // VMIN not yet met: keep waiting (VTIME is
+                    // the inter-byte timer once data arrives).
+                } else if vmin == 0 {
+                    if vtime == 0 {
+                        return St::Timeout; // poll: return 0 now
+                    }
+                    if ticks() >= start + vtime * 10 {
+                        return St::Timeout;
+                    }
+                }
+            }
+            if id != 0 && t.master_refs == 0 {
+                return St::Hangup;
+            }
+            if nonblock {
+                return St::Again;
+            }
+            St::Wait
+        });
+        match st {
+            St::Data(n) => return n as i64,
+            St::Eof | St::Timeout => return 0,
+            St::Hangup => return ERR_EIO,
+            St::Again => return ERR_EAGAIN,
+            St::Wait => {
+                if sig_eintr_pending() {
+                    return ERR_EINTR;
+                }
+                // Re-check the gate: fg may have moved away
+                // while we slept (another job took the tty).
+                if let Err(e) = tty_jobctl_gate(id, SIG_TTIN, false) {
+                    return e;
+                }
+                sleep_ms(10);
+            }
+        }
+    }
+}
+
+/// Write to a tty slave/console fd (output processing, TOSTOP
+/// gate, IXON stop). Console output draws on the framebuffer
+/// with the serial mirror; pty output queues for the master.
+fn tty_slave_write(id: u8, nonblock: bool, bytes: &[u8]) -> i64 {
+    let tostop = tty_with(id, |t| t.termios.lflag & L_TOSTOP != 0);
+    if tostop {
+        if let Err(e) = tty_jobctl_gate(id, SIG_TTOU, false) {
+            return e;
+        }
+    }
+    if id == 0 {
+        // IXON: wait while output is stopped (^S), unless a
+        // signal interrupts. Echo is not gated (Linux echoes
+        // even while stopped... it does not, but our echo is
+        // already queued by the input path; documented).
+        loop {
+            let stopped = tty_with(0, |t| t.out_stopped);
+            if !stopped {
+                break;
+            }
+            if nonblock {
+                return ERR_EAGAIN;
+            }
+            if sig_eintr_pending() {
+                return ERR_EINTR;
+            }
+            sleep_ms(10);
+        }
+        let mut out = [0u8; 2048];
+        let n = tty_with(0, |t| tty_opost(t, bytes, &mut out));
+        crate::user_write(&out[..n]);
+        return bytes.len() as i64;
+    }
+    // Pty slave: queue processed bytes for the master, blocking
+    // while the queue is full (or EAGAIN when nonblock).
+    let mut done = 0usize;
+    while done < bytes.len() {
+        enum St {
+            Wrote(usize),
+            Full,
+            Hangup,
+        }
+        let st = tty_with(id, |t| {
+            if t.master_refs == 0 {
+                return St::Hangup;
+            }
+            if t.out_stopped {
+                return St::Full;
+            }
+            let room = TTY_OUT_CAP - t.out_len;
+            if room == 0 {
+                return St::Full;
+            }
+            // Process at most `room` input bytes (ONLCR can
+            // expand, so feed half the room at a time).
+            let feed = (bytes.len() - done).min((room / 2).max(1));
+            let mut tmp = [0u8; 1024];
+            let feed = feed.min(tmp.len());
+            let n = tty_opost(t, &bytes[done..done + feed], &mut tmp);
+            let n = n.min(room);
+            t.out_q[t.out_len..t.out_len + n].copy_from_slice(&tmp[..n]);
+            t.out_len += n;
+            St::Wrote(feed)
+        });
+        match st {
+            St::Wrote(n) => done += n,
+            St::Hangup => {
+                return if done > 0 {
+                    done as i64
+                } else {
+                    ERR_EIO
+                }
+            }
+            St::Full => {
+                if nonblock {
+                    return if done > 0 {
+                        done as i64
+                    } else {
+                        ERR_EAGAIN
+                    };
+                }
+                if sig_eintr_pending() {
+                    return if done > 0 {
+                        done as i64
+                    } else {
+                        ERR_EINTR
+                    };
+                }
+                sleep_ms(10);
+            }
+        }
+    }
+    done as i64
+}
+
+/// Read from a pty master: slave output queue. EIO once the
+/// slave side is fully closed and the queue is drained.
+fn tty_master_read(id: u8, nonblock: bool, buf: &mut [u8]) -> i64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    loop {
+        enum St {
+            Data(usize),
+            Wait,
+            Eio,
+            Again,
+        }
+        let st = tty_with(id, |t| {
+            if t.out_len > 0 {
+                let n = t.out_len.min(buf.len());
+                buf[..n].copy_from_slice(&t.out_q[..n]);
+                t.out_q.copy_within(n..t.out_len, 0);
+                t.out_len -= n;
+                return St::Data(n);
+            }
+            if t.slave_refs == 0 {
+                return St::Eio;
+            }
+            if nonblock {
+                return St::Again;
+            }
+            St::Wait
+        });
+        match st {
+            St::Data(n) => return n as i64,
+            St::Eio => return ERR_EIO,
+            St::Again => return ERR_EAGAIN,
+            St::Wait => {
+                if sig_eintr_pending() {
+                    return ERR_EINTR;
+                }
+                sleep_ms(10);
+            }
+        }
+    }
+}
+
+/// Readiness for poll/select: (readable, writable, err, hup).
+fn tty_readiness(id: u8, master: bool) -> (bool, bool, bool, bool) {
+    tty_with(id, |t| {
+        if master {
+            (
+                t.out_len > 0 || t.slave_refs == 0,
+                true,
+                false,
+                t.slave_refs == 0 && t.out_len == 0,
+            )
+        } else {
+            let readable = if t.termios.canonical() {
+                t.line_count > 0
+            } else {
+                t.in_len > 0
+            };
+            let hangup = id != 0 && t.master_refs == 0;
+            (readable || hangup, !hangup, false, hangup)
+        }
+    })
+}
+
+/// Bytes available to read (FIONREAD).
+fn tty_fionread(id: u8, master: bool) -> i64 {
+    tty_with(id, |t| {
+        if master {
+            t.out_len as i64
+        } else if t.termios.canonical() {
+            // Only complete lines count.
+            let mut total = 0i64;
+            for i in 0..t.line_count {
+                total += t.line_lens[(t.line_head + i) % TTY_MAX_LINES] as i64;
+            }
+            total
+        } else {
+            t.in_len as i64
+        }
+    })
+}
+
+/// Non-blocking console line read for the kernel shell: one
+/// canonical line when ready (echo/editing already done by
+/// the line discipline), a raw chunk in raw mode, None when
+/// nothing is ready. EOF (^D on an empty line) yields Some(0).
+pub fn console_poll_line(buf: &mut [u8]) -> Option<usize> {
+    tty_with(0, |t| {
+        if t.termios.canonical() {
+            let line_len = t.first_line_len()?;
+            if line_len == 0 {
+                t.pop_line_len();
+                return Some(0);
+            }
+            let n = (line_len as usize).min(buf.len()).min(t.in_len);
+            buf[..n].copy_from_slice(&t.in_q[..n]);
+            t.in_consume(n);
+            let head = t.line_head;
+            t.line_lens[head] -= n as u16;
+            if t.line_lens[head] == 0 {
+                t.pop_line_len();
+            }
+            Some(n)
+        } else if t.in_len > 0 {
+            let n = t.in_len.min(buf.len());
+            buf[..n].copy_from_slice(&t.in_q[..n]);
+            t.in_consume(n);
+            Some(n)
+        } else {
+            None
+        }
+    })
+}
+
+
+/// Exit-time tty/job-control cleanup (0.21.0), called from
+/// thread_terminate on the last thread after children are
+/// reparented, with no locks held:
+///   * session leader death revokes its controlling tty and
+///     SIGHUP+SIGCONTs the foreground group;
+///   * an orphaned process group (no member has a parent in
+///     a different group of the same session) with a stopped
+///     member gets SIGHUP + SIGCONT, so stopped jobs are not
+///     left frozen forever when their shell dies.
+fn tty_exit_cleanup(dying_tgid: usize) {
+    // Session-leader controlling-tty hangup.
+    if let Some(target) = sig_find_proc(dying_tgid) {
+        let ctty = target.proc.with(|d| d.ctty);
+        if target.sid == dying_tgid && ctty >= 0 {
+            let fg = tty_with(ctty as u8, |t| {
+                if t.session == dying_tgid {
+                    t.session = 0;
+                    let fg = t.fg_pgid;
+                    t.fg_pgid = 0;
+                    fg
+                } else {
+                    0
+                }
+            });
+            if fg != 0 {
+                crate::klog!(
+                    "[tty] session leader {} died: SIGHUP to fg pgid {}",
+                    dying_tgid,
+                    fg
+                );
+                let _ = send_signal_pgrp(fg, SIG_HUP, 128);
+                let _ = send_signal_pgrp(fg, SIG_CONT, 128);
+            }
+        }
+    }
+    // Orphaned stopped groups.
+    // Snapshot: (tgid, parent, pgid, sid, stopped)
+    let mut procs: [(usize, usize, usize, usize, bool); MAX_TASKS] =
+        [(0, 0, 0, 0, false); MAX_TASKS];
+    let mut n = 0usize;
+    for tgid in 1..MAX_TASKS {
+        if tgid == dying_tgid {
+            continue;
+        }
+        if let Some(t) = sig_find_proc(tgid) {
+            if t.finished {
+                continue;
+            }
+            let stopped = t.proc.with(|d| d.stopped);
+            procs[n] = (tgid, t.parent, t.pgid, t.sid, stopped);
+            n += 1;
+        }
+    }
+    let mut hup_groups: [usize; MAX_TASKS] = [0; MAX_TASKS];
+    let mut hn = 0usize;
+    for i in 0..n {
+        let (_, _, pgid, sid, stopped) = procs[i];
+        if !stopped || pgid == 0 {
+            continue;
+        }
+        if hup_groups[..hn].contains(&pgid) {
+            continue;
+        }
+        // Orphaned iff no member has a living parent in a
+        // different group of the same session.
+        let mut has_external_parent = false;
+        for j in 0..n {
+            let (_, parent, mpgid, msid, _) = procs[j];
+            if mpgid != pgid || msid != sid || parent == 0 {
+                continue;
+            }
+            for k in 0..n {
+                let (ptgid, _, ppgid, psid, _) = procs[k];
+                if ptgid == parent && psid == sid && ppgid != pgid {
+                    has_external_parent = true;
+                }
+            }
+        }
+        if !has_external_parent {
+            hup_groups[hn] = pgid;
+            hn += 1;
+        }
+    }
+    for &pgid in &hup_groups[..hn] {
+        crate::klog!(
+            "[tty] orphaned stopped pgid {}: SIGHUP + SIGCONT",
+            pgid
+        );
+        let _ = send_signal_pgrp(pgid, SIG_HUP, 128);
+        let _ = send_signal_pgrp(pgid, SIG_CONT, 128);
     }
 }
 
@@ -4803,6 +5968,7 @@ fn spawn_inner(
                                         vmas: core::mem::take(&mut u.vmas),
                                         pgid: if u.pgid != 0 { u.pgid } else { i },
                                         sid: if u.sid != 0 { u.sid } else { i },
+                                        ctty: u.ctty,
                                         sig_actions: u.sig_actions,
                                         sig_pending: 0,
                                         sig_senders: alloc::vec![0; 64].into_boxed_slice(),
@@ -5574,6 +6740,7 @@ fn sched_tick(advance_global: bool, from_user: bool) {
     }
     if advance_global {
         sig_alarm_scan();
+        tty_hangup_sweep();
     }
     if kill_cur {
         // kill() flagged this kernel task while it was running
@@ -6835,6 +8002,9 @@ fn thread_terminate(code: i64, why: &str, group: bool) -> ! {
         }
         SCHED_LOCK.unlock(flags);
     }
+    if last && proc.is_some() {
+        tty_exit_cleanup(tgid);
+    }
     if notify_parent != 0 {
         sig_notify_parent(notify_parent, false);
     }
@@ -8014,9 +9184,10 @@ fn sys_read_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
     let len = len as usize;
     match current_fd(fd) {
         None => ERR_EBADF,
-        Some(OpenFd::Stdout) | Some(OpenFd::Stderr) | Some(OpenFd::PipeWrite(_)) => {
-            ERR_EBADF
-        }
+        Some(OpenFd::PipeWrite(_)) => ERR_EBADF,
+        Some(OpenFd::Tty {
+            readable: false, ..
+        }) => ERR_EBADF,
         Some(OpenFd::PipeRead(id)) => {
             if len == 0 {
                 return 0;
@@ -8072,40 +9243,28 @@ fn sys_read_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
                 ERR_EFAULT
             }
         }
-        Some(OpenFd::Stdin) => {
-            // Blocking keyboard read: wait for the first key, then
-            // collect what is available up to len / newline. The
-            // keyboard ring is shared with the shell (documented).
+        Some(OpenFd::Tty {
+            id,
+            master,
+            nonblock,
+            ..
+        }) => {
+            // TTY read (0.21.0): line discipline semantics —
+            // canonical lines, raw VMIN/VTIME, hangup EIO,
+            // SIGTTIN for background groups.
             if !validate_user_range(buf_ptr, len, true) {
                 return ERR_EFAULT;
             }
             let mut buf = alloc::vec![0u8; len];
-            let mut n = 0usize;
-            while n < len {
-                match read_key() {
-                    Some(b) => {
-                        buf[n] = b;
-                        n += 1;
-                        if b == b'\n' {
-                            break;
-                        }
-                    }
-                    None => {
-                        if n > 0 {
-                            break;
-                        }
-                        if sig_eintr_pending() {
-                            return ERR_EINTR;
-                        }
-                        sleep_ms(10);
-                    }
-                }
-            }
-            if copy_to_user(buf_ptr, &buf[..n]) {
-                n as i64
+            let n = if master {
+                tty_master_read(id, nonblock, &mut buf)
             } else {
-                ERR_EFAULT
+                tty_slave_read(id, nonblock, &mut buf)
+            };
+            if n > 0 && !copy_to_user(buf_ptr, &buf[..n as usize]) {
+                return ERR_EFAULT;
             }
+            n
         }
         Some(OpenFd::Socket(id)) => {
             if !validate_user_range(buf_ptr, len, true) {
@@ -8201,7 +9360,10 @@ fn sys_write_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
     let len = len as usize;
     match current_fd(fd) {
         None => ERR_EBADF,
-        Some(OpenFd::Stdin) | Some(OpenFd::PipeRead(_)) => ERR_EBADF,
+        Some(OpenFd::PipeRead(_)) => ERR_EBADF,
+        Some(OpenFd::Tty {
+            writable: false, ..
+        }) => ERR_EBADF,
         Some(OpenFd::PipeWrite(id)) => {
             if len == 0 {
                 return 0;
@@ -8278,16 +9440,27 @@ fn sys_write_off(fd: u64, buf_ptr: u64, len: u64, at: Option<u64>) -> i64 {
                 ERR_EFAULT
             }
         }
-        Some(OpenFd::Stdout) | Some(OpenFd::Stderr) => {
-            if len > 1024 {
-                return ERR_EINVAL; // console writes stay small
+        Some(OpenFd::Tty {
+            id,
+            master,
+            nonblock,
+            ..
+        }) => {
+            // TTY write (0.21.0): master writes feed the slave
+            // line discipline; slave/console writes go through
+            // output post-processing (OPOST/ONLCR, TOSTOP).
+            if len > 4096 {
+                return ERR_EINVAL; // tty writes stay bounded
             }
-            let mut buf = [0u8; 1024];
-            if copy_from_user(&mut buf, buf_ptr, len) {
-                crate::user_write(&buf[..len]);
+            let mut buf = [0u8; 4096];
+            if !copy_from_user(&mut buf, buf_ptr, len) {
+                return ERR_EFAULT;
+            }
+            if master {
+                tty_input(id, &buf[..len]);
                 len as i64
             } else {
-                ERR_EFAULT
+                tty_slave_write(id, nonblock, &buf[..len])
             }
         }
         Some(OpenFd::Socket(id)) => {
@@ -8655,7 +9828,7 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
     let mut frames = alloc::vec::Vec::new();
     let mut pages = 0usize;
     let mut downgraded = false;
-    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, child_cwd, child_vmas, child_pgid, child_sid, child_actions) = {
+    let (child_cr3, brk_base, brk_cur, brk_max, mmap_next, mut fds, child_cwd, child_vmas, child_pgid, child_sid, child_actions, child_ctty) = {
         let copied = proc.with(|d| {
             let parent_cr3 = d.cr3;
             let child_vmas = d.vmas.clone();
@@ -8690,6 +9863,7 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
                 d.pgid,
                 d.sid,
                 d.sig_actions.clone(),
+                d.ctty,
             )
         });
         match copied.0 {
@@ -8705,6 +9879,7 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
                 copied.8,
                 copied.9,
                 copied.10,
+                copied.11,
             ),
             None => {
                 free_user_frames(&frames);
@@ -8726,7 +9901,10 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
     for fd in fds.iter().flatten() {
         if matches!(
             fd,
-            OpenFd::PipeRead(_) | OpenFd::PipeWrite(_) | OpenFd::Socket(_)
+            OpenFd::PipeRead(_)
+                | OpenFd::PipeWrite(_)
+                | OpenFd::Socket(_)
+                | OpenFd::Tty { .. }
         ) {
             pipe_ref(fd);
             inherited_pipes.push(fd.clone());
@@ -8774,6 +9952,7 @@ fn sys_fork_rsp(frame: &SyscallFrame, child_rsp: Option<u64>) -> i64 {
         sigmask,
         pgid: child_pgid,
         sid: child_sid,
+        ctty: child_ctty,
         sig_actions: child_actions,
         cwd: child_cwd,
         vmas: child_vmas,
@@ -8903,6 +10082,7 @@ fn sys_clone_thread(
         sigmask,
         pgid: 0, // shared proc: ignored
         sid: 0,
+        ctty: -1, // shared proc: ignored
         sig_actions: sig_actions_default(),
         cwd: alloc::string::String::from("/"), // shared proc: ignored
         vmas: alloc::vec::Vec::new(), // shared proc: ignored
@@ -9327,9 +10507,11 @@ fn sys_waitpid(pid_arg: i64, status_ptr: u64, options: u64) -> i64 {
 // documented deviation; the call itself is never failed).
 //
 // Job control: pgid/sid per process (fork inherits, fresh spawns
-// are their own group/session leaders), one console foreground
-// pgid. Ctrl-C/Ctrl-Z/Ctrl-\ in the PS/2 IRQ send SIGINT/SIGTSTP/
-// SIGQUIT to the foreground group. Stopping parks every thread
+// are their own group/session leaders), foreground pgid per tty
+// (0.21.0). The tty line discipline turns VINTR/VSUSP/VQUIT into
+// SIGINT/SIGTSTP/SIGQUIT for the foreground group; background
+// reads stop with SIGTTIN, TOSTOP writes with SIGTTOU. Stopping
+// parks every thread
 // (TaskState::Stopped, plus a per-task mirror flag the scheduler
 // checks); SIGCONT resumes them. Parents get SIGCHLD and
 // waitpid WUNTRACED/WCONTINUED reports.
@@ -9381,15 +10563,10 @@ const ERR_EINTR: i64 = -4;
 const ERR_ESRCH_SIG: i64 = -3;
 const ERR_EPERM_SIG: i64 = -1;
 
-/// Console foreground process group (0 = kernel shell itself).
-static FG_PGID: AtomicUsize = AtomicUsize::new(0);
-
-pub fn fg_pgid() -> usize {
-    FG_PGID.load(Ordering::Relaxed)
-}
-
+/// Console (tty0) foreground process group (0 = kernel shell
+/// itself owns the console; job-control gates stay open).
 pub fn set_fg_pgid(pgid: usize) {
-    FG_PGID.store(pgid, Ordering::Relaxed);
+    tty_with(0, |t| t.fg_pgid = pgid);
 }
 
 fn sig_bit(sig: u8) -> u64 {
@@ -10365,6 +11542,7 @@ fn linux_setsid() -> i64 {
     proc.with(|d| {
         d.sid = me;
         d.pgid = me;
+        d.ctty = -1; // new session: no controlling tty
     });
     me as i64
 }
@@ -10655,12 +11833,8 @@ fn linux_sigaltstack(ss_ptr: u64, old_ptr: u64) -> i64 {
 // frames; ld-musl maps shared libraries with MAP_PRIVATE +
 // MAP_FIXED remaps, faulting pages in as it touches them).
 //
-// Honest limits: no signal delivery (rt_sigaction accepts and
-// ignores, rt_sigprocmask stores the mask; a fatal fault kills
-// with exit code 142, a past-EOF file page with 135 = SIGBUS).
-// cwd/dirfd-relative paths and execve envp landed in 0.16.0,
-// rename/symlinks in 0.17.0. Unknown numbers return -ENOSYS
-// and are logged.
+// Signals landed in 0.20.0, tty/pty + termios in 0.21.0.
+// Unknown numbers return -ENOSYS and are logged.
 // ---------------------------------------------------------------------------
 
 fn linux_abi_current() -> bool {
@@ -10765,8 +11939,13 @@ fn linux_write_stat(buf_ptr: u64, mode: u32, size: u64, is_dir: bool, ino: u64) 
 
 fn linux_fd_mode(fd: &OpenFd) -> (u32, u64, bool, u64) {
     match fd {
-        OpenFd::Stdin | OpenFd::Stdout | OpenFd::Stderr | OpenFd::DevNull
-        | OpenFd::DevZero => (0o020620, 0, false, 1), // S_IFCHR
+        OpenFd::Tty { id, master, .. } => (
+            0o020620, // S_IFCHR
+            0,
+            false,
+            0x4000 + *id as u64 + if *master { 0x100 } else { 0 },
+        ),
+        OpenFd::DevNull | OpenFd::DevZero => (0o020620, 0, false, 1), // S_IFCHR
         OpenFd::PipeRead(id) | OpenFd::PipeWrite(id) => {
             (0o010600, 0, false, 0x1000 + *id as u64) // S_IFIFO
         }
@@ -10787,6 +11966,108 @@ fn linux_fd_mode(fd: &OpenFd) -> (u32, u64, bool, u64) {
     }
 }
 
+
+/// Open a tty device node (0.21.0): /dev/ptmx allocates a pty
+/// pair, /dev/pts/N opens its slave (EIO while locked),
+/// /dev/tty is the caller's controlling tty, /dev/console and
+/// /dev/tty0 are the console. A session leader with no
+/// controlling tty acquires an unlocked slave it opens
+/// without O_NOCTTY (Linux rule). Returns None for non-tty
+/// paths. The returned fd is NOT yet refcounted; the caller
+/// tty_refs it once an fd slot is reserved.
+fn tty_open_dev(path: &str, flags: u64) -> Option<Result<OpenFd, i64>> {
+    const O_NOCTTY: u64 = 0o400;
+    let acc = flags & 3;
+    let mk = |id: u8, master: bool| OpenFd::Tty {
+        id,
+        master,
+        readable: acc != 1,
+        writable: acc != 0,
+        nonblock: flags & 0o4000 != 0,
+    };
+    match path {
+        "/dev/ptmx" => Some(match tty_alloc_pty() {
+            Some(id) => Ok(mk(id, true)),
+            None => Err(-28), // ENOSPC: musl maps to EAGAIN
+        }),
+        "/dev/console" | "/dev/tty0" => Some(Ok(mk(0, false))),
+        "/dev/tty" => {
+            let ctty = current_proc().map(|p| p.with(|d| d.ctty)).unwrap_or(-1);
+            if ctty < 0 {
+                Some(Err(ERR_ENXIO))
+            } else {
+                Some(Ok(mk(ctty as u8, false)))
+            }
+        }
+        _ => {
+            let rest = path.strip_prefix("/dev/pts/")?;
+            let n: u8 = match rest.parse() {
+                Ok(n) if (1..MAX_TTYS as u8).contains(&n) => n,
+                _ => return Some(Err(ERR_ENOENT)),
+            };
+            let (allocated, locked) = tty_with(n, |t| (t.allocated, t.locked));
+            if !allocated {
+                return Some(Err(ERR_ENOENT));
+            }
+            if locked {
+                return Some(Err(ERR_EIO));
+            }
+            // Controlling-tty acquisition on slave open.
+            if flags & O_NOCTTY == 0 {
+                if let Some(proc) = current_proc() {
+                    let (me, sid, pgid, ctty) =
+                        proc.with(|d| (d.tgid, d.sid, d.pgid, d.ctty));
+                    if sid == me && ctty < 0 {
+                        let acquired = tty_with(n, |t| {
+                            if t.session == 0 {
+                                t.session = sid;
+                                t.fg_pgid = pgid;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if acquired {
+                            proc.with(|d| d.ctty = n as i16);
+                        }
+                    }
+                }
+            }
+            Some(Ok(mk(n, false)))
+        }
+    }
+}
+
+/// Does this path name a tty device node that exists?
+/// (stat/access existence checks.)
+fn tty_dev_exists(path: &str) -> Option<u64> {
+    // Returns the st_ino to report.
+    match path {
+        "/dev/ptmx" => Some(0x40ff),
+        "/dev/console" | "/dev/tty0" => Some(0x4000),
+        "/dev/tty" => {
+            let ctty = current_proc().map(|p| p.with(|d| d.ctty)).unwrap_or(-1);
+            if ctty < 0 {
+                None
+            } else {
+                Some(0x4000 + ctty as u64)
+            }
+        }
+        _ => {
+            let rest = path.strip_prefix("/dev/pts/")?;
+            let n: u8 = rest.parse().ok()?;
+            if !(1..MAX_TTYS as u8).contains(&n) {
+                return None;
+            }
+            if tty_with(n, |t| t.allocated) {
+                Some(0x4000 + n as u64)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn linux_open(path_ptr: u64, flags: u64) -> i64 {
     linux_open_at(AT_FDCWD, path_ptr, flags)
 }
@@ -10800,9 +12081,28 @@ fn linux_open_at(dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    // /dev/null and /dev/zero are the only device nodes; the
-    // /etc files are virtual. Matched on the canonical path, so
-    // "dev/null" from "/" works and from elsewhere does not.
+    // Device nodes (/dev/null, /dev/zero, ttys) and virtual
+    // /etc files, matched on the canonical path, so "dev/null"
+    // from "/" works and from elsewhere does not.
+    if let Some(opened) = tty_open_dev(&path, flags) {
+        let dev = match opened {
+            Ok(d) => d,
+            Err(e) => return e,
+        };
+        return match reserve_fd() {
+            Some(fd) => {
+                tty_ref(&dev);
+                store_fd(fd, Some(dev));
+                fd as i64
+            }
+            None => {
+                // Roll back a fresh pty allocation.
+                tty_ref(&dev);
+                tty_unref(&dev);
+                ERR_EMFILE
+            }
+        };
+    }
     let dev = match path.as_str() {
         "/dev/null" => Some(OpenFd::DevNull),
         "/dev/zero" => Some(OpenFd::DevZero),
@@ -10853,6 +12153,12 @@ fn linux_stat_at(dirfd: i64, path_ptr: u64, buf_ptr: u64, follow: bool) -> i64 {
     };
     if path == "/dev/null" || path == "/dev/zero" {
         return linux_write_stat(buf_ptr, 0o020666, 0, false, 1);
+    }
+    if path.starts_with("/dev/") {
+        return match tty_dev_exists(&path) {
+            Some(ino) => linux_write_stat(buf_ptr, 0o020620, 0, false, ino),
+            None => ERR_ENOENT,
+        };
     }
     let virtual_kind = match path.as_str() {
         "/etc/resolv.conf" => Some(0u8),
@@ -10905,6 +12211,13 @@ fn linux_access_at(dirfd: i64, path_ptr: u64) -> i64 {
         "/etc/resolv.conf" | "/etc/hosts" | "/proc/vmstat" | "/dev/null" | "/dev/zero"
     ) {
         return 0;
+    }
+    if path.starts_with("/dev/") {
+        return if tty_dev_exists(&path).is_some() {
+            0
+        } else {
+            ERR_ENOENT
+        };
     }
     match crate::storage::fs_stat(&path) {
         Ok(_) => 0,
@@ -10965,7 +12278,8 @@ fn linux_readlink_at(dirfd: i64, path_ptr: u64, buf_ptr: u64, buf_len: u64) -> i
     if matches!(
         path.as_str(),
         "/etc/resolv.conf" | "/etc/hosts" | "/dev/null" | "/dev/zero"
-    ) {
+    ) || path.starts_with("/dev/")
+    {
         return ERR_EINVAL;
     }
     match crate::storage::fs_readlink(&path) {
@@ -11697,8 +13011,7 @@ fn fd_readiness(fd: u64) -> Option<(bool, bool, bool, bool)> {
             PIPE_LOCK.unlock(flags);
             Some((false, readers > 0, readers == 0, false))
         }
-        OpenFd::Stdin => Some((true, false, false, false)),
-        OpenFd::Stdout | OpenFd::Stderr => Some((false, true, false, false)),
+        OpenFd::Tty { id, master, .. } => Some(tty_readiness(id, master)),
         _ => Some((true, true, false, false)),
     }
 }
@@ -12146,6 +13459,317 @@ pub fn set_task_affinity(id: usize, mask: u64) -> bool {
     ok
 }
 
+/// ioctl(2) on a tty fd (0.21.0): termios get/set (TCSETS =
+/// TCSANOW, TCSETSW = TCSADRAIN, TCSETSF = TCSAFLUSH — output
+/// is never queued for the console and pty output drains to
+/// the master queue synchronously, so DRAIN only differs by
+/// the flush), winsize + SIGWINCH, foreground group, pty
+/// number/lock, controlling-tty acquire/release, flush/flow/
+/// break, FIONREAD, TIOCSTI input injection.
+fn linux_tty_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TCSETSW: u64 = 0x5403;
+    const TCSETSF: u64 = 0x5404;
+    const TCSBRK: u64 = 0x5409;
+    const TCXONC: u64 = 0x540A;
+    const TCFLSH: u64 = 0x540B;
+    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+    const TIOCOUTQ: u64 = 0x5411;
+    const TIOCSTI: u64 = 0x5412;
+    const TIOCGWINSZ: u64 = 0x5413;
+    const TIOCSWINSZ: u64 = 0x5414;
+    const FIONREAD: u64 = 0x541B;
+    const TIOCNOTTY: u64 = 0x5422;
+    const TIOCGSID: u64 = 0x5429;
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    const TIOCGPTLCK: u64 = 0x8004_5439;
+    const FIONBIO: u64 = 0x5421;
+
+    let (id, master) = match current_fd(fd) {
+        None => return ERR_EBADF,
+        Some(OpenFd::Tty { id, master, .. }) => (id, master),
+        Some(_) => return ERR_ENOTTY,
+    };
+    match req {
+        TCGETS => {
+            let bytes = tty_with(id, |t| t.termios.to_bytes());
+            if copy_to_user(arg, &bytes) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            let mut raw = [0u8; 36];
+            if !copy_from_user(&mut raw, arg, 36) {
+                return ERR_EFAULT;
+            }
+            let new = Termios::from_bytes(&raw);
+            tty_with(id, |t| {
+                let was_canonical = t.termios.canonical();
+                t.termios = new;
+                if req == TCSETSF {
+                    t.flush_input();
+                } else if was_canonical && !new.canonical() && t.edit_len > 0 {
+                    // Canonical -> raw: the partial line becomes
+                    // readable raw bytes.
+                    let len = t.edit_len;
+                    let mut line = [0u8; TTY_LINE_CAP];
+                    line[..len].copy_from_slice(&t.edit[..len]);
+                    t.in_push(&line[..len]);
+                    t.edit_len = 0;
+                } else if !was_canonical && new.canonical() && t.in_len > 0
+                    && t.line_count == 0
+                {
+                    // Raw -> canonical: queued bytes form one line.
+                    let len = t.in_len.min(u16::MAX as usize);
+                    t.push_line_len(len as u16);
+                }
+            });
+            0
+        }
+        TIOCGWINSZ => {
+            let (rows, cols) = tty_with(id, |t| (t.rows, t.cols));
+            let mut ws = [0u8; 8];
+            ws[0..2].copy_from_slice(&rows.to_le_bytes());
+            ws[2..4].copy_from_slice(&cols.to_le_bytes());
+            if copy_to_user(arg, &ws) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TIOCSWINSZ => {
+            let mut ws = [0u8; 8];
+            if !copy_from_user(&mut ws, arg, 8) {
+                return ERR_EFAULT;
+            }
+            let rows = u16::from_le_bytes(ws[0..2].try_into().unwrap());
+            let cols = u16::from_le_bytes(ws[2..4].try_into().unwrap());
+            let (changed, fg) = tty_with(id, |t| {
+                let changed = t.rows != rows || t.cols != cols;
+                t.rows = rows;
+                t.cols = cols;
+                (changed, t.fg_pgid)
+            });
+            if changed && fg != 0 {
+                let _ = send_signal_pgrp(fg, SIG_WINCH, 128);
+            }
+            0
+        }
+        TIOCGPGRP => {
+            let fg = tty_with(id, |t| t.fg_pgid);
+            if copy_to_user(arg, &(fg as i32).to_le_bytes()) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TIOCSPGRP => {
+            let mut raw = [0u8; 4];
+            if !copy_from_user(&mut raw, arg, 4) {
+                return ERR_EFAULT;
+            }
+            let pgid = i32::from_le_bytes(raw);
+            if pgid <= 0 {
+                return ERR_EINVAL;
+            }
+            // Background caller: SIGTTOU unless blocked/ignored
+            // (sh ignores it, which is how it reclaims the tty).
+            if let Err(e) = tty_jobctl_gate(id, SIG_TTOU, true) {
+                return e;
+            }
+            // The group must exist in the caller's session
+            // (console fg 0 / kernel shell is the exception
+            // handled by set_fg_pgid from the kernel side).
+            let caller_sid = current_proc().map(|p| p.with(|d| d.sid)).unwrap_or(0);
+            let mut exists = false;
+            for tgid in 1..MAX_TASKS {
+                if let Some(p) = sig_find_proc(tgid) {
+                    if p.pgid == pgid as usize && p.sid == caller_sid {
+                        exists = true;
+                        break;
+                    }
+                }
+            }
+            if !exists {
+                return ERR_EPERM_SIG;
+            }
+            tty_with(id, |t| t.fg_pgid = pgid as usize);
+            0
+        }
+        TIOCSCTTY => {
+            // Acquire as controlling tty: session leader only,
+            // tty must not belong to another session (arg=1
+            // steals, like Linux's force flag).
+            let proc = match current_proc() {
+                Some(p) => p,
+                None => return ERR_EPERM_SIG,
+            };
+            let (me, sid, pgid, ctty) =
+                proc.with(|d| (d.tgid, d.sid, d.pgid, d.ctty));
+            if sid != me {
+                return ERR_EPERM_SIG;
+            }
+            if ctty >= 0 && ctty != id as i16 {
+                return ERR_EPERM_SIG;
+            }
+            let steal = arg == 1;
+            let ok = tty_with(id, |t| {
+                if t.session != 0 && t.session != sid && !steal {
+                    return false;
+                }
+                t.session = sid;
+                t.fg_pgid = pgid;
+                true
+            });
+            if !ok {
+                return ERR_EPERM_SIG;
+            }
+            proc.with(|d| d.ctty = id as i16);
+            0
+        }
+        TIOCNOTTY => {
+            let proc = match current_proc() {
+                Some(p) => p,
+                None => return ERR_EPERM_SIG,
+            };
+            let (me, sid, ctty) = proc.with(|d| (d.tgid, d.sid, d.ctty));
+            if ctty != id as i16 {
+                return ERR_EINVAL;
+            }
+            if sid == me {
+                // Session leader drops the ctty: foreground
+                // group gets SIGHUP + SIGCONT (Linux revoke).
+                let fg = tty_with(id, |t| {
+                    t.session = 0;
+                    let fg = t.fg_pgid;
+                    t.fg_pgid = 0;
+                    fg
+                });
+                if fg != 0 {
+                    let _ = send_signal_pgrp(fg, SIG_HUP, 128);
+                    let _ = send_signal_pgrp(fg, SIG_CONT, 128);
+                }
+            }
+            proc.with(|d| d.ctty = -1);
+            0
+        }
+        TIOCGSID => {
+            let session = tty_with(id, |t| t.session);
+            if copy_to_user(arg, &(session as i32).to_le_bytes()) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TIOCGPTN => {
+            if !master {
+                return ERR_EINVAL;
+            }
+            if copy_to_user(arg, &(id as u32).to_le_bytes()) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TIOCSPTLCK => {
+            if !master {
+                return ERR_EINVAL;
+            }
+            let mut raw = [0u8; 4];
+            if !copy_from_user(&mut raw, arg, 4) {
+                return ERR_EFAULT;
+            }
+            let lock = i32::from_le_bytes(raw) != 0;
+            tty_with(id, |t| t.locked = lock);
+            0
+        }
+        TIOCGPTLCK => {
+            if !master {
+                return ERR_EINVAL;
+            }
+            let locked = tty_with(id, |t| t.locked);
+            if copy_to_user(arg, &(locked as i32).to_le_bytes()) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TCFLSH => {
+            // arg: 0 TCIFLUSH, 1 TCOFLUSH, 2 TCIOFLUSH.
+            match arg {
+                0 => tty_with(id, |t| t.flush_input()),
+                1 => tty_with(id, |t| t.flush_output()),
+                2 => tty_with(id, |t| {
+                    t.flush_input();
+                    t.flush_output();
+                }),
+                _ => return ERR_EINVAL,
+            }
+            0
+        }
+        TCXONC => {
+            // arg: 0 TCOOFF, 1 TCOON, 2 TCIOFF, 3 TCION.
+            match arg {
+                0 => tty_with(id, |t| t.out_stopped = true),
+                1 => tty_with(id, |t| t.out_stopped = false),
+                2 | 3 => {} // input flow: no peer to signal
+                _ => return ERR_EINVAL,
+            }
+            0
+        }
+        TCSBRK => 0, // break: no serial line to hold; drain is instant
+        FIONREAD => {
+            let n = tty_fionread(id, master);
+            if copy_to_user(arg, &(n as i32).to_le_bytes()) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TIOCOUTQ => {
+            let n = tty_with(id, |t| t.out_len);
+            if copy_to_user(arg, &(n as i32).to_le_bytes()) {
+                0
+            } else {
+                ERR_EFAULT
+            }
+        }
+        TIOCSTI => {
+            // Inject one byte as if typed.
+            let mut raw = [0u8; 1];
+            if !copy_from_user(&mut raw, arg, 1) {
+                return ERR_EFAULT;
+            }
+            tty_input(id, &raw);
+            0
+        }
+        FIONBIO => {
+            let mut raw = [0u8; 4];
+            if !copy_from_user(&mut raw, arg, 4) {
+                return ERR_EFAULT;
+            }
+            let on = i32::from_le_bytes(raw) != 0;
+            if let Some(p) = current_proc() {
+                p.with(|d| {
+                    if let Some(OpenFd::Tty { nonblock, .. }) =
+                        &mut d.fds[fd as usize]
+                    {
+                        *nonblock = on;
+                    }
+                });
+            }
+            0
+        }
+        _ => ERR_ENOTTY,
+    }
+}
+
 fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
     let (a, b, c, d, e, g) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
     // A sibling thread's exit_group/exec kills us here if we were
@@ -12224,9 +13848,19 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                                     revents |= 4; // POLLOUT
                                 }
                             }
-                            Some(OpenFd::Stdin) => {
-                                if events & 1 != 0 {
-                                    revents |= 1;
+                            Some(OpenFd::Tty { id, master, .. }) => {
+                                let (r, w, err, hup) = tty_readiness(id, master);
+                                if events & 1 != 0 && r {
+                                    revents |= 1; // POLLIN
+                                }
+                                if events & 4 != 0 && w {
+                                    revents |= 4; // POLLOUT
+                                }
+                                if err {
+                                    revents |= 0x8; // POLLERR
+                                }
+                                if hup {
+                                    revents |= 0x10; // POLLHUP
                                 }
                             }
                             Some(OpenFd::Socket(id)) => {
@@ -12355,66 +13989,7 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             }
             0
         }
-        16 => {
-            // ioctl: TCGETS/TIOCGWINSZ on the console, else ENOTTY.
-            const TCGETS: u64 = 0x5401;
-            const TIOCGWINSZ: u64 = 0x5413;
-            const TIOCGPGRP: u64 = 0x540F;
-            const TIOCSPGRP: u64 = 0x5410;
-            let is_tty = matches!(
-                current_fd(a),
-                Some(OpenFd::Stdin) | Some(OpenFd::Stdout) | Some(OpenFd::Stderr)
-            );
-            if !is_tty {
-                return if current_fd(a).is_none() {
-                    ERR_EBADF
-                } else {
-                    -25 // ENOTTY
-                };
-            }
-            match b {
-                TCGETS => {
-                    let termios = [0u8; 36];
-                    if copy_to_user(c, &termios) {
-                        0
-                    } else {
-                        ERR_EFAULT
-                    }
-                }
-                TIOCGWINSZ => {
-                    // struct winsize { u16 row, col, xpixel, ypixel }
-                    let mut ws = [0u8; 8];
-                    ws[0..2].copy_from_slice(&50u16.to_le_bytes());
-                    ws[2..4].copy_from_slice(&160u16.to_le_bytes());
-                    if copy_to_user(c, &ws) {
-                        0
-                    } else {
-                        ERR_EFAULT
-                    }
-                }
-                TIOCGPGRP => {
-                    // Foreground process group of the console.
-                    if copy_to_user(c, &(fg_pgid() as i32).to_le_bytes()) {
-                        0
-                    } else {
-                        ERR_EFAULT
-                    }
-                }
-                TIOCSPGRP => {
-                    let mut raw = [0u8; 4];
-                    if !copy_from_user(&mut raw, c, 4) {
-                        return ERR_EFAULT;
-                    }
-                    let pgid = i32::from_le_bytes(raw);
-                    if pgid <= 0 {
-                        return ERR_EINVAL;
-                    }
-                    set_fg_pgid(pgid as usize);
-                    0
-                }
-                _ => -25, // ENOTTY
-            }
-        }
+        16 => linux_tty_ioctl(a, b, c), // ioctl (tty/pty, 0.21.0)
         17 => {
             // pread64(fd, buf, len, offset): lseek+read, restore.
             let cur = sys_lseek(a, 0, 1);
@@ -12756,8 +14331,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.20.0",
-                "MuseOS 0.20.0 signals+job-control musl+net+smp+pthread+dynlink",
+                "0.21.0",
+                "MuseOS 0.21.0 tty+pty+termios signals musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -12780,19 +14355,54 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
                 1 => 0, // F_GETFD: no CLOEXEC tracking
                 2 => 0, // F_SETFD
                 3 => {
-                    // F_GETFL: O_RDWR + O_NONBLOCK for sockets.
-                    let mut flags = 2i64;
-                    if let Some(OpenFd::Socket(id)) = current_fd(a) {
-                        if crate::net::sock_nonblock(id) {
-                            flags |= 0o4000;
+                    // F_GETFL: access mode + O_NONBLOCK.
+                    let mut flags = 2i64; // O_RDWR default
+                    match current_fd(a) {
+                        Some(OpenFd::Socket(id)) => {
+                            if crate::net::sock_nonblock(id) {
+                                flags |= 0o4000;
+                            }
                         }
+                        Some(OpenFd::Tty {
+                            readable,
+                            writable,
+                            nonblock,
+                            ..
+                        }) => {
+                            flags = match (readable, writable) {
+                                (true, true) => 2,
+                                (true, false) => 0,
+                                (false, true) => 1,
+                                (false, false) => 2,
+                            };
+                            if nonblock {
+                                flags |= 0o4000;
+                            }
+                        }
+                        _ => {}
                     }
                     flags
                 }
                 4 => {
-                    // F_SETFL: O_NONBLOCK honoured for sockets.
-                    if let Some(OpenFd::Socket(id)) = current_fd(a) {
-                        crate::net::sock_set_nonblock(id, c & 0o4000 != 0);
+                    // F_SETFL: O_NONBLOCK honoured for sockets
+                    // and ttys.
+                    match current_fd(a) {
+                        Some(OpenFd::Socket(id)) => {
+                            crate::net::sock_set_nonblock(id, c & 0o4000 != 0);
+                        }
+                        Some(OpenFd::Tty { .. }) => {
+                            if let Some(p) = current_proc() {
+                                p.with(|d| {
+                                    if let Some(OpenFd::Tty {
+                                        nonblock, ..
+                                    }) = &mut d.fds[a as usize]
+                                    {
+                                        *nonblock = c & 0o4000 != 0;
+                                    }
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                     0
                 }
@@ -13348,13 +14958,29 @@ pub extern "C" fn muse_syscall_dispatch(frame: *mut SyscallFrame) {
                 None => ERR_ESRCH_SIG,
             }
         }
-        SYS_TCGETPGRP => fg_pgid() as i64,
+        SYS_TCGETPGRP => {
+            // Foreground group of the caller's controlling tty
+            // (console when none, for the kernel-spawned sh).
+            let ctty = current_proc().map(|p| p.with(|d| d.ctty)).unwrap_or(0);
+            let id = if ctty < 0 { 0 } else { ctty as u8 };
+            tty_with(id, |t| t.fg_pgid) as i64
+        }
         SYS_TCSETPGRP => {
             if f.rdi == 0 {
                 ERR_EINVAL
             } else {
-                set_fg_pgid(f.rdi as usize);
-                0
+                let ctty =
+                    current_proc().map(|p| p.with(|d| d.ctty)).unwrap_or(0);
+                let id = if ctty < 0 { 0 } else { ctty as u8 };
+                // Same SIGTTOU gate as the Linux ioctl: sh
+                // ignores SIGTTOU and reclaims its tty this way.
+                match tty_jobctl_gate(id, SIG_TTOU, true) {
+                    Ok(()) => {
+                        tty_with(id, |t| t.fg_pgid = f.rdi as usize);
+                        0
+                    }
+                    Err(e) => e,
+                }
             }
         }
         SYS_SOCKET => sys_socket(f.rdi, f.rsi, f.rdx),
@@ -13580,6 +15206,7 @@ fn build_user_space(code: &[u8]) -> Option<UserSpace> {
             sigmask: 0,
             pgid: 0,
             sid: 0,
+            ctty: 0,
             sig_actions: sig_actions_default(),
             cwd: alloc::string::String::from("/"),
             vmas: alloc::vec![
@@ -13977,7 +15604,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.20",
+                "MUSEOS=0.21",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
@@ -14136,6 +15763,7 @@ fn build_elf_space(
             sigmask: 0,
             pgid: 0,
             sid: 0,
+            ctty: 0,
             sig_actions: sig_actions_default(),
             cwd: alloc::string::String::from("/"),
             vmas,

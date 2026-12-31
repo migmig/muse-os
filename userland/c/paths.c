@@ -73,7 +73,7 @@ int main(int argc, char **argv)
         int ok = test && strcmp(test, "hello42") == 0
               && home && strcmp(home, "/custom") == 0
               && ld && strcmp(ld, "/lib") == 0
-              && ver && strcmp(ver, "0.20") == 0;
+              && ver && strcmp(ver, "0.21") == 0;
         return ok ? 42 : 41;
     }
 
