@@ -28,6 +28,8 @@
 //!     editing, echo, ISIG, OPOST/ONLCR, raw mode, VMIN/VTIME),
 //!     console as tty0, /dev/ptmx + /dev/pts/N pairs, controlling
 //!     tty per session, SIGTTIN/SIGTTOU gates, SIGHUP hangups
+//!   * USB HID (0.22.0, usb.rs): xHCI polling driver + HID boot
+//!     keyboard/mouse feeding the same tty0/mouse paths as PS/2
 //!
 //! No external crates. Interrupt entry stubs are written in global_asm
 //! because stable Rust has no x86-interrupt ABI; the stubs save all GPRs
@@ -2521,6 +2523,18 @@ fn mouse_push(ev: MouseEvent) {
     // the next packet carries fresh button state.
 }
 
+/// Queue a mouse event from another input driver (USB HID
+/// mouse, 0.22.0), updating the shared counters the `mouse`
+/// command reports. Same ring the PS/2 IRQ feeds.
+pub fn mouse_push_external(ev: MouseEvent) {
+    MOUSE_PACKETS.fetch_add(1, Ordering::Relaxed);
+    MOUSE_BUTTONS.store(ev.buttons, Ordering::Relaxed);
+    if ev.wheel != 0 {
+        MOUSE_WHEEL_TOTAL.fetch_add(ev.wheel as i64, Ordering::Relaxed);
+    }
+    mouse_push(ev);
+}
+
 /// Pop one queued mouse event (relative motion + button snapshot).
 pub fn mouse_poll() -> Option<MouseEvent> {
     let tail = MOUSE_TAIL.load(Ordering::Relaxed);
@@ -3092,6 +3106,7 @@ pub extern "C" fn muse_interrupt_dispatch(frame: *mut InterruptFrame) {
 const PTE_P: u64 = 1;
 const PTE_W: u64 = 1 << 1;
 const PTE_U: u64 = 1 << 2; // user-accessible (ring 3)
+const PTE_PCD: u64 = 1 << 4; // cache disable (MMIO)
 const PTE_PS: u64 = 1 << 7;
 const PTE_NX: u64 = 1 << 63;
 const PTE_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
@@ -3303,6 +3318,37 @@ unsafe fn map_2m_range(
         va += PAGE_2M;
     }
     Some(())
+}
+
+/// Map a device MMIO range at its direct-map VA
+/// (phys + PHYS_OFFSET), sparsely, with 2 MiB RW+NX+PCD pages.
+/// The boot-time direct map only covers RAM + low 4 GiB +
+/// framebuffer, but firmware may place a 64-bit PCI BAR far
+/// above that (QEMU puts xHCI at 768 GiB); this extends the
+/// direct map over just the device range (0.22.0). Already
+/// mapped pages are left alone. Returns false when there is no
+/// kernel page table (firmware fallback) or frames run out.
+/// Callers run on the kernel CR3; user spaces created later
+/// copy the new kernel-half entries, existing ones do not see
+/// the mapping and do not need to (supervisor-only either way).
+pub fn map_mmio(phys: u64, len: u64) -> bool {
+    let cr3 = kernel_cr3();
+    if cr3 == 0 || len == 0 {
+        return false;
+    }
+    let end = match phys.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    let pml4 = phys_to_virt(cr3) as *mut u64;
+    let flags = PTE_P | PTE_W | PTE_PCD | PTE_NX;
+    let ok = unsafe { map_2m_range(pml4, PHYS_OFFSET + phys, phys, end, flags).is_some() };
+    if ok {
+        // Other CPUs may hold paging-structure caches for the
+        // previously-absent entries.
+        tlb_shootdown(u64::MAX);
+    }
+    ok
 }
 
 /// Set the 4 KiB mapping of `va` to `phys` with `flags`, or unmap
@@ -5014,6 +5060,13 @@ fn tty_input(id: u8, bytes: &[u8]) {
     for &b in bytes {
         tty_input_byte(id, b);
     }
+}
+
+/// Feed console keyboard bytes from another input driver (USB
+/// HID keyboard, 0.22.0) into the tty0 line discipline, exactly
+/// like the PS/2 IRQ path does.
+pub fn console_input(bytes: &[u8]) {
+    tty_input(0, bytes);
 }
 
 /// Caller context for job-control checks.
@@ -14331,8 +14384,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.21.0",
-                "MuseOS 0.21.0 tty+pty+termios signals musl+net+smp+pthread+dynlink",
+                "0.22.0",
+                "MuseOS 0.22.0 usb-hid tty+pty signals musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -15604,7 +15657,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.21",
+                "MUSEOS=0.22",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
@@ -16804,6 +16857,8 @@ fn kernel_init_high() -> ! {
 
     crate::net::init_net();
 
+    crate::usb::init_usb();
+
     if have_apic {
         // Calibrate the APIC timer against the PIT while the
         // scheduler is still off (tick handler only counts), then
@@ -16858,6 +16913,8 @@ fn kernel_init_high() -> ! {
     }
 
     crate::net::start_netd();
+
+    crate::usb::start_usbd();
 
     sti();
     crate::klog!(

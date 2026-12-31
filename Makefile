@@ -16,6 +16,7 @@
 #   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
 #   NET                     user(기본, slirp 네트워크) / none(NIC 없이 부팅)
 #   SMP                     게스트 CPU 수 (기본 4, SMP=1 단일 코어)
+#   USB                     on(기본, xHCI+USB 키보드/마우스) / only(PS/2 제거, USB만) / none
 
 TARGET  := x86_64-unknown-uefi
 USER_TARGET := x86_64-unknown-none
@@ -45,6 +46,10 @@ NET     ?= user
 # Guest CPUs: the kernel enumerates them from the ACPI MADT and
 # boots APs via INIT-SIPI-SIPI. SMP=1 keeps the single-CPU path.
 SMP     ?= 4
+# USB HID (0.22.0): qemu-xhci + usb-kbd/usb-mouse. USB=only also
+# drops the PS/2 controller (i8042=off) to prove USB-only input;
+# USB=none boots without a controller (PS/2 only, as before).
+USB     ?= on
 PYTHON  ?= python3
 
 UNAME_S := $(shell uname -s)
@@ -94,7 +99,7 @@ $(TOOLS_ELF): userland/tools/src/main.rs userland/tools/Cargo.toml \
 
 img: $(IMG)
 
-$(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs src/storage.rs src/net.rs Cargo.toml .cargo/config.toml $(HELLO_ELF) $(SH_ELF) | check-rust
+$(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs src/storage.rs src/net.rs src/usb.rs Cargo.toml .cargo/config.toml $(HELLO_ELF) $(SH_ELF) | check-rust
 	cargo build --release
 	cp $(EFI_SRC) $(EFI)
 	@echo "OK: $(EFI)"
@@ -214,12 +219,13 @@ run: $(IMG) $(DISK)
 	fi; \
 	echo "QEMU: accel=$$accel smp=$(SMP) firmware=$$code"; \
 	exec qemu-system-x86_64 \
-		-machine q35 -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
+		-machine q35$(if $(filter only,$(USB)),,i8042=off) -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
 		$$drives \
 		-drive format=raw,file=$(IMG) \
 		-drive if=none,format=raw,file=$(DISK),id=musedisk \
 		-device virtio-blk-pci,drive=musedisk,disable-modern=on \
 		$(if $(filter none,$(NET)),-net none,-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on) \
+		$(if $(filter none,$(USB)),,-device qemu-xhci,id=xhci -device usb-kbd -device usb-mouse) \
 		$(QEMU_ARGS)
 
 clean:
@@ -244,6 +250,8 @@ help:
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 + virtio-net user 네트워크)"
 	@echo "                NET=none make run  # NIC 없이 부팅"
 	@echo "                SMP=1 make run     # 단일 코어 부팅 (기본 SMP=4)"
+	@echo "                USB=only make run  # PS/2 없이 USB 키보드/마우스만"
+	@echo "                USB=none make run  # xHCI 없이 PS/2만"
 	@echo "  make clean    빌드 산출물 삭제"
 	@echo ""
 	@echo "준비물:"
@@ -251,5 +259,5 @@ help:
 	@echo "  QEMU:  macOS 'brew install qemu' / Linux 'sudo apt install qemu-system-x86 ovmf'"
 	@echo "  Python 3 (ESP 이미지 생성, 표준 라이브러리만 사용)"
 	@echo ""
-	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, SMP, NET, QEMU_ARGS"
+	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, SMP, NET, USB, QEMU_ARGS"
 	@echo "  예) make run QEMU_ARGS=\"-serial stdio\"   # 시리얼 커널 로그"

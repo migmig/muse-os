@@ -1,4 +1,4 @@
-//! MuseOS 0.21.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.22.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -29,6 +29,7 @@ mod font;
 mod kernel;
 mod net;
 mod storage;
+mod usb;
 
 use core::ffi::c_void;
 use core::panic::PanicInfo;
@@ -737,7 +738,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.21.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.22.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -754,7 +755,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.21.0", COL_CYAN),
+        ("MuseOS 0.22.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1690,7 +1691,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.21.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.22.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -1776,6 +1777,7 @@ fn print_help() {
     print("  int3            trigger breakpoint exception (handler recovers)\n");
     print("  gfx             redraw the graphics desktop\n");
     print("  mouse           PS/2 mouse + window state\n");
+    print("  usb             xHCI controller + USB HID devices (alias: lsusb)\n");
     print("  time            CMOS RTC clock (UTC)\n");
     print("  echo <text>     print text back\n");
     print("  clear           clear the screen\n");
@@ -1983,6 +1985,96 @@ fn print_mem() {
         }
     }
     print_cache();
+}
+
+fn print_usb() {
+    let u = usb::usb_info();
+    // Serial mirror (like print_cache) so headless runs can
+    // assert USB counters without reading the framebuffer.
+    let mut devs = 0u64;
+    for d in u.devices.iter() {
+        if d.active {
+            devs += 1;
+        }
+    }
+    klog!(
+        "[usb] present={} running={} devices={} kbd_reports={} mouse_reports={} key_bytes={} events={} errors={} connects={} disconnects={}",
+        u.present, u.running, devs, u.kbd_reports, u.mouse_reports,
+        u.key_bytes, u.events, u.errors, u.connects, u.disconnects
+    );
+    if !u.present {
+        print("USB: no xHCI controller found (PS/2 input only)\n");
+        return;
+    }
+    print("xHCI at PCI ");
+    print_u32(u.bus as u32);
+    print(":");
+    print_u32(u.dev as u32);
+    print(".");
+    print_u32(u.func as u32);
+    if u.running {
+        print(", version ");
+        print_u32((u.version >> 8) as u32);
+        print(".");
+        print_u32(((u.version >> 4) & 0xF) as u32);
+        print(", ");
+        print_u32(u.ports as u32);
+        print(" ports, ");
+        print_u32(u.slots as u32);
+        print(" slots, polling (usbd)\n");
+    } else {
+        print(", not running (bring-up failed or pending)\n");
+    }
+    let mut any = false;
+    for d in u.devices.iter() {
+        if !d.active {
+            continue;
+        }
+        any = true;
+        print("  port ");
+        print_u32(d.port as u32);
+        print(" slot ");
+        print_u32(d.slot as u32);
+        print(": ");
+        print(match d.kind {
+            usb::USB_KIND_KEYBOARD => "keyboard",
+            usb::USB_KIND_MOUSE => "mouse",
+            usb::USB_KIND_OTHER | _ => "device",
+        });
+        print(" ");
+        print_hex64(d.vid as u64);
+        print(":");
+        print_hex64(d.pid as u64);
+        print(" ");
+        print(match d.speed {
+            1 => "full",
+            2 => "low",
+            3 => "high",
+            4 => "super",
+            _ => "unknown",
+        });
+        print(" speed, reports ");
+        print_u64(d.reports);
+        print("\n");
+    }
+    if !any {
+        print("  no HID devices enumerated\n");
+    }
+    print("  kbd reports ");
+    print_u64(u.kbd_reports);
+    print("  mouse reports ");
+    print_u64(u.mouse_reports);
+    print("  key bytes ");
+    print_u64(u.key_bytes);
+    print("\n  events ");
+    print_u64(u.events);
+    print("  errors ");
+    print_u64(u.errors);
+    print("  connects ");
+    print_u64(u.connects);
+    print("  disconnects ");
+    print_u64(u.disconnects);
+    print("\n");
 }
 
 fn print_cache() {
@@ -2560,10 +2652,11 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.21.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.22.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "cache" => print_cache(),
+        "usb" | "lsusb" => print_usb(),
         "heap" => print_heap(),
         "uptime" => {
             let t = kernel::ticks();
@@ -2595,6 +2688,13 @@ fn run_command(line: &str) {
         },
         "mouse" => {
             let (present, wheel, packets, buttons, wheel_total) = kernel::mouse_state();
+            let usb_mouse = usb::usb_info().mouse_reports;
+            // Serial mirror (like cache/usb) for headless checks.
+            klog!(
+                "[mouse] ps2={} packets={} usb_reports={} cursor=({}, {}) window=({}, {}) buttons={} wheel_total={}",
+                present, packets, usb_mouse, gui().cur_x, gui().cur_y,
+                gui().win_x, gui().win_y, buttons, wheel_total
+            );
             if present {
                 print("PS/2 mouse: present (IRQ12");
                 if wheel {
@@ -2602,7 +2702,16 @@ fn run_command(line: &str) {
                 }
                 print("), packets ");
                 print_u64(packets);
-                print("\n  cursor x=");
+                print("\n");
+            } else if usb_mouse > 0 {
+                print("PS/2 mouse: not detected; USB mouse reports ");
+                print_u64(usb_mouse);
+                print("\n");
+            } else {
+                print("PS/2 mouse: not detected (keyboard-only shell)\n");
+            }
+            if present || usb_mouse > 0 {
+                print("  cursor x=");
                 print_u32(gui().cur_x.max(0) as u32);
                 print(" y=");
                 print_u32(gui().cur_y.max(0) as u32);
@@ -2623,8 +2732,6 @@ fn run_command(line: &str) {
                 print_u32(gui().win_y.max(0) as u32);
                 print(if gui().shell_visible { " visible" } else { " hidden" });
                 print(if gui().about_open { ", about open\n" } else { ", about closed\n" });
-            } else {
-                print("PS/2 mouse: not detected (keyboard-only shell)\n");
             }
         }
         "echo" => {
@@ -3094,7 +3201,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.21.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.22.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

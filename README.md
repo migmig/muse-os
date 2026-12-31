@@ -1,4 +1,4 @@
-# MuseOS 0.21.0 — Rust로 만든 진짜 커널
+# MuseOS 0.22.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -22,7 +22,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    시리얼 커널 로그
 3. **셸 + 창 관리자**: GOP 프레임버퍼에 그린 데스크톱에서 동작합니다.
    입력은 펌웨어 콘솔이 아니라 PS/2 인터럽트(키보드 IRQ1, 마우스
-   IRQ12)에서만 옵니다. 셸 창과 About 창을 타이틀 바 드래그로 옮기고,
+   IRQ12)와 USB HID(xHCI 폴링, 18번)에서 옵니다. 셸 창과 About 창을 타이틀 바 드래그로 옮기고,
    클릭으로 포커스/z-순서를 바꾸고, 빨강·노랑 점이나 작업 표시줄
    버튼으로 숨겼다 되돌릴 수 있습니다(초록 점은 셸 창 위치 초기화).
    렌더링은 배경 캐시 + 백버퍼 합성 + 더티 영역 blit이고, 커서는
@@ -380,10 +380,36 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 ![MuseOS pgcache 화면](boot-screenshot-pgcache.png)
 
+18. **USB HID (xHCI)**: PCI에서 xHCI 컨트롤러(클래스 0x0C0330)를
+   찾아 직접 구동합니다. 명령 링/이벤트 링, 디바이스 슬롯,
+   주소 할당, 엔드포인트 설정을 구현했고 인터럽트는 쓰지
+   않습니다 — `usbd` 커널 스레드가 10ms 간격으로 이벤트 링을
+   폴링합니다(netd와 같은 방식). 루트 허브 포트에 붙은 HID
+   부트 프로토콜 키보드/마우스를 열거해(디스크립터 파싱,
+   SET_CONFIGURATION/SET_PROTOCOL(boot)/SET_IDLE) 인터럽트
+   IN 리포트를 받습니다. 키보드는 수정자·Caps Lock(LED 출력
+   리포트 포함)·호스트 측 키 반복(500ms 후 50ms 간격)까지
+   디코딩해 PS/2와 같은 바이트 스트림으로 tty0 라인 규율에
+   넣으므로 Ctrl-C/Z 같은 ISIG 문자도 동일하게 동작합니다.
+   마우스는 PS/2와 같은 이벤트 링으로 들어가 창 드래그가
+   됩니다. 핫플러그도 됩니다: 연결하면 열거하고, 뽑으면
+   슬롯을 비활성화하고 프레임을 돌려줍니다. 펌웨어가 64비트
+   BAR를 direct map 위쪽(예: QEMU는 768GiB)에 둔 경우에도
+   레지스터 윈도우만 direct-map VA에 sparse하게 매핑해
+   씁니다. 셸 `usb`(별칭 `lsusb`) 명령이 컨트롤러/디바이스
+   목록과 리포트 카운터를 보여줍니다. 한계: 루트 포트만
+   (외부 허브 뒤 디바이스는 안 보임), HID 부트 프로토콜만
+   (스토리지·오디오·리포트 프로토콜 전용 HID 없음), 동시
+   HID 디바이스 최대 8개, 폴링이라 입력 지연이 최대 약
+   10ms + 리포트 간격만큼 있고, 방향키/F키는 PS/2 경로와
+   마찬가지로 매핑하지 않습니다.
+
+![MuseOS USB HID 화면](boot-screenshot-usb.png)
+
 ## 명령어
 
 `help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계+캐시 카운터)
-`cache`(페이지 캐시·폴트 카운터)
+`cache`(페이지 캐시·폴트 카운터) `usb`(xHCI 컨트롤러·USB HID 디바이스·리포트 카운터, 별칭 `lsusb`)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
 `ps`(태스크 목록: TGID·PGID·상태(stopped 포함)·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
@@ -672,7 +698,7 @@ CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
 wait4(WNOHANG/WUNTRACED/WCONTINUED, Linux 상태 인코딩:
 종료 코드<<8, 시그널 사망은 sig, 정지 (sig<<8)|0x7f, 재개
-0xffff), uname("MuseOS 0.21.0"),
+0xffff), uname("MuseOS 0.22.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -703,7 +729,7 @@ cfmakeraw 수준 플래그, VMIN/VTIME, tcflush/tcdrain/tcsendbreak가
 없을 때)나 TIOCSCTTY로 획득합니다.
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.21, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.22, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
@@ -782,9 +808,11 @@ make userland # 유저랜드 ELF(hello/filedemo/sh/tools + C/musl)만 빌드
 make c-userland # C + musl 데모만 빌드 (Linux x86_64 + gcc 필요)
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
-make run      # QEMU + UEFI 부팅 (virtio-blk + virtio-net, 기본 -smp 4)
+make run      # QEMU + UEFI 부팅 (virtio-blk + virtio-net + xHCI/USB HID, 기본 -smp 4)
 SMP=1 make run    # 단일 코어 부팅
 NET=none make run # NIC 없이 부팅
+USB=only make run # PS/2 컨트롤러 제거(i8042=off), USB 키보드/마우스만
+USB=none make run # xHCI 없이 PS/2만
 make clean    # 빌드 산출물 삭제
 make help     # 도움말
 ```
@@ -828,7 +856,9 @@ Linux는 kvm, Intel Mac은 hvf).
 
 실제 PC에서는 FAT32 USB에 `EFI/BOOT/BOOTX64.EFI`로 복사하면 부팅
 메뉴에서 선택해 실행할 수 있습니다 (Secure Boot는 꺼야 할 수 있음).
-PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 수 있습니다.
+PS/2가 없는 기계에서는 xHCI 루트 포트에 직접 붙은 USB
+키보드/마우스로 입력할 수 있습니다(허브 경유는 아직 안 됨).
+실하드웨어에서는 아직 검증하지 못했습니다(QEMU/TCG만).
 
 ## 소스 구조
 
@@ -866,6 +896,9 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   PATHS/SPAWN/PRIO/PGCACHE/DYNHELLO/DYNFOO/DYNBAR.ELF와 LIB/(ld-musl-x86_64.so.1,
   libc.so, libfoo.so), ALT/libbar.so로 들어갑니다.
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
+- `src/usb.rs` — xHCI 드라이버(폴링 명령/이벤트 링, 슬롯·
+  엔드포인트 설정, 핫플러그) + HID 부트 키보드/마우스
+  디코딩 (tty0/마우스 링으로 연결, `usbd` 스레드)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
@@ -937,7 +970,10 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
   예외가 있고, 커널이 직접 띄운 프로세스는 전부 콘솔을
   제어 터미널로 상속합니다(다중 세션 콘솔 모델 아님).
   마스터 닫힘 SIGHUP은 다음 타이머 틱 스윕에서 전달됩니다
-- 입력은 PS/2 키보드/마우스만 (USB HID 없음). 창은 셸+About
+- 입력은 PS/2 키보드/마우스와 USB HID(xHCI 루트 포트,
+  부트 프로토콜 키보드/마우스, 최대 8개)입니다. 외부 허브와
+  다른 USB 클래스(스토리지 등)는 없고, 입력은 10ms 폴링
+  스레드가 처리합니다. 창은 셸+About
   2개 고정, 크기 조절·최대화 없음. 휠은 `mouse` 명령의
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
@@ -979,5 +1015,5 @@ PS/2 키보드/마우스가 없는 최신 노트북에서는 입력이 안 될 �
 
 ## 다음 단계 로드맵
 
-USB HID (실하드웨어 입력) →
-실하드웨어 스토리지 (AHCI/NVMe 중 하나)
+실하드웨어 스토리지 (AHCI/NVMe 중 하나) →
+USB 허브/스토리지 또는 네트워크 드라이버 확장
