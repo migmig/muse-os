@@ -1035,7 +1035,15 @@ struct Stack([u8; 16384]);
 /// loads its own copy; the descriptor layout is identical, so
 /// selectors (and the syscall STAR setup) are the same everywhere.
 static mut DF_STACKS: [Stack; MAX_CPUS] = [const { Stack([0; 16384]) }; MAX_CPUS];
-static mut KERNEL_STACK: Stack = Stack([0; 16384]);
+/// Boot/shell kernel stack. 64 KiB since 0.24.0: synchronous USB
+/// enumeration (hub recursion, descriptor parsing) runs on it
+/// before the scheduler exists, and 16 KiB overflowed into
+/// adjacent statics.
+const KERNEL_STACK_SIZE: usize = 65536;
+#[repr(align(16))]
+#[allow(dead_code)]
+struct KernelStack([u8; KERNEL_STACK_SIZE]);
+static mut KERNEL_STACK: KernelStack = KernelStack([0; KERNEL_STACK_SIZE]);
 
 static mut GDTS: [[u64; 7]; MAX_CPUS] = [[0; 7]; MAX_CPUS];
 static mut TSSS: [[u8; 104]; MAX_CPUS] = [[0; 104]; MAX_CPUS];
@@ -1095,7 +1103,7 @@ fn init_gdt(cpu: usize) {
         // the boot stack on the BSP / the idle stack on APs; the
         // scheduler rewrites it on every switch on this CPU.
         let tss = ptr::addr_of_mut!(TSSS[cpu]);
-        let rsp0 = ptr::addr_of!(KERNEL_STACK) as u64 + 16384;
+        let rsp0 = ptr::addr_of!(KERNEL_STACK) as u64 + KERNEL_STACK_SIZE as u64;
         let ist1 = ptr::addr_of!(DF_STACKS[cpu]) as u64 + 16384;
         ptr::write_unaligned((*tss).as_mut_ptr().add(4) as *mut u64, rsp0);
         ptr::write_unaligned((*tss).as_mut_ptr().add(36) as *mut u64, ist1);
@@ -5689,6 +5697,13 @@ pub fn total_switches() -> u64 {
     TOTAL_SWITCHES.load(Ordering::Relaxed)
 }
 
+/// True once the scheduler is running (sleep_ms usable). Early
+/// bring-up code (USB enumeration before storage mount, 0.24.0)
+/// uses this to pick a busy-wait delay instead.
+pub fn sched_started() -> bool {
+    SCHED_STARTED.load(Ordering::Relaxed)
+}
+
 extern "C" {
     fn muse_context_switch(old_rsp: *mut u64, new_rsp: u64);
     fn muse_task_trampoline();
@@ -5830,7 +5845,7 @@ fn init_scheduler() {
             progress: 0,
             // Nominal: the shell runs on the boot stack and never
             // enters ring 3, so RSP0 is never actually loaded for it.
-            kstack_top: ptr::addr_of!(KERNEL_STACK) as u64 + 16384,
+            kstack_top: ptr::addr_of!(KERNEL_STACK) as u64 + KERNEL_STACK_SIZE as u64,
             cr3: 0,
             proc: None,
             tgid: 0,
@@ -5872,7 +5887,7 @@ fn init_scheduler() {
     percpu(0).current.store(0, Ordering::Relaxed);
     unsafe {
         *percpu(0).syscall_kstack.get() =
-            ptr::addr_of!(KERNEL_STACK) as u64 + 16384;
+            ptr::addr_of!(KERNEL_STACK) as u64 + KERNEL_STACK_SIZE as u64;
     }
     for cpu in 0..cpu_count() {
         match spawn_inner("idle", idle_entry, cpu as u64, None, cpu as i32, true) {
@@ -8506,6 +8521,30 @@ pub fn cache_invalidate_ino(ino: u64) {
         }
     }
     CACHE_LOCK.unlock(flags);
+    for f in dropped {
+        frame_ref_dec(f);
+    }
+}
+
+/// Drop the whole page cache (0.24.0: the mounted USB disk was
+/// removed and a different one is being mounted in its place;
+/// cached pages belong to the old volume). Dirty pages are
+/// discarded — their disk is gone. Callers must not hold
+/// DISK_LOCK (lock order is CACHE -> DISK, see cache_writeback).
+pub fn cache_invalidate_all() {
+    let flags = CACHE_LOCK.lock();
+    let mut dropped = alloc::vec::Vec::new();
+    unsafe {
+        if let Some(cache) = &mut *ptr::addr_of_mut!(CACHE) {
+            for entry in cache.drain(..) {
+                dropped.push(entry.frame);
+            }
+        }
+    }
+    CACHE_LOCK.unlock(flags);
+    if !dropped.is_empty() {
+        crate::klog!("[cache] invalidated {} pages (disk replaced)", dropped.len());
+    }
     for f in dropped {
         frame_ref_dec(f);
     }
@@ -14384,8 +14423,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.23.0",
-                "MuseOS 0.23.0 ahci+nvme usb-hid tty+pty signals musl+net+smp+pthread+dynlink",
+                "0.24.0",
+                "MuseOS 0.24.0 usb-hub+storage ahci+nvme tty+pty signals musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -15657,7 +15696,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.23",
+                "MUSEOS=0.24",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
@@ -16783,7 +16822,7 @@ pub fn init(info: BootInfo) -> ! {
             PHYS_OFFSET_ACTIVE.store(true, Ordering::Relaxed);
             let target = (kernel_init_high as *const () as u64).wrapping_add(trans.delta);
             let stack_top =
-                (ptr::addr_of!(KERNEL_STACK) as u64).wrapping_add(trans.delta) + 16384;
+                (ptr::addr_of!(KERNEL_STACK) as u64).wrapping_add(trans.delta) + KERNEL_STACK_SIZE as u64;
             // Switch to the high kernel stack and call the high
             // alias of kernel_init_high. The pushed return
             // address is never used (it does not return).
@@ -16853,11 +16892,15 @@ fn kernel_init_high() -> ! {
 
     ps2_mouse_init();
 
+    // USB first (0.24.0): synchronous xHCI bring-up + full
+    // enumeration (hubs included) so USB mass storage is a
+    // mount candidate in init_storage, on equal footing with
+    // virtio/AHCI/NVMe. usbd takes over hotplug afterwards.
+    crate::usb::init_usb();
+
     crate::storage::init_storage();
 
     crate::net::init_net();
-
-    crate::usb::init_usb();
 
     if have_apic {
         // Calibrate the APIC timer against the PIT while the

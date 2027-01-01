@@ -16,8 +16,10 @@
 #   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
 #   NET                     user(기본, slirp 네트워크) / none(NIC 없이 부팅)
 #   SMP                     게스트 CPU 수 (기본 4, SMP=1 단일 코어)
-#   USB                     on(기본, xHCI+USB 키보드/마우스) / only(PS/2 제거, USB만) / none
-#   DISK                    virtio(기본) / ahci / nvme / none (데이터 디스크 연결 방식, 0.23.0)
+#   USB                     on(기본, xHCI+USB 키보드/마우스) / only(PS/2 제거, USB만) /
+#                           hub(키보드/마우스를 허브 뒤에) / hub-only(허브+PS/2 제거) / none
+#   DISK                    virtio(기본) / ahci / nvme / usb(USB 스틱) / usb-hub(허브 뒤 스틱) /
+#                           none (데이터 디스크 연결 방식, 0.23.0/0.24.0)
 
 TARGET  := x86_64-unknown-uefi
 USER_TARGET := x86_64-unknown-none
@@ -47,14 +49,18 @@ NET     ?= user
 # Guest CPUs: the kernel enumerates them from the ACPI MADT and
 # boots APs via INIT-SIPI-SIPI. SMP=1 keeps the single-CPU path.
 SMP     ?= 4
-# USB HID (0.22.0): qemu-xhci + usb-kbd/usb-mouse. USB=only also
-# drops the PS/2 controller (i8042=off) to prove USB-only input;
-# USB=none boots without a controller (PS/2 only, as before).
+# USB (0.22.0 HID, 0.24.0 hub/storage): qemu-xhci + usb-kbd/
+# usb-mouse. USB=only also drops the PS/2 controller (i8042=off)
+# to prove USB-only input; USB=hub puts kbd/mouse behind a
+# usb-hub, USB=hub-only does both; USB=none boots without a
+# controller (PS/2 only, as before).
 USB     ?= on
-# Data disk attachment (0.23.0): virtio (legacy virtio-blk),
-# ahci (ich9-ahci + ide-hd), nvme (NVMe namespace), none.
-# The ESP boot image stays on the default drive either way;
-# the kernel picks the data volume over the ESP by scoring.
+# Data disk attachment (0.23.0/0.24.0): virtio (legacy
+# virtio-blk), ahci (ich9-ahci + ide-hd), nvme (NVMe namespace),
+# usb (usb-storage stick on a root port), usb-hub (stick behind
+# a usb-hub; needs USB != none), none. The ESP boot image stays
+# on the default drive either way; the kernel picks the data
+# volume over the ESP by scoring.
 DISK    ?= virtio
 PYTHON  ?= python3
 
@@ -163,8 +169,12 @@ run: $(IMG) $(DISK_IMG)
 		echo "  macOS: brew install qemu" >&2; \
 		echo "  Linux: sudo apt install qemu-system-x86 ovmf" >&2; \
 		exit 1; }
-	@case "$(DISK)" in virtio|ahci|nvme|none) ;; *) \
-		echo "오류: DISK=$(DISK) — virtio/ahci/nvme/none 중 하나여야 합니다." >&2; exit 1;; esac
+	@case "$(DISK)" in virtio|ahci|nvme|usb|usb-hub|none) ;; *) \
+		echo "오류: DISK=$(DISK) — virtio/ahci/nvme/usb/usb-hub/none 중 하나여야 합니다." >&2; exit 1;; esac
+	@case "$(USB)" in on|only|hub|hub-only|none) ;; *) \
+		echo "오류: USB=$(USB) — on/only/hub/hub-only/none 중 하나여야 합니다." >&2; exit 1;; esac
+	@if [ "$(USB)" = none ]; then case "$(DISK)" in usb|usb-hub) \
+		echo "오류: DISK=$(DISK)에는 USB 컨트롤러가 필요합니다 (USB=none과 함께 쓸 수 없음)." >&2; exit 1;; esac; fi
 	@set -e; \
 	code="$(OVMF_CODE)"; vars="$(OVMF_VARS)"; \
 	brew_prefix=""; \
@@ -225,9 +235,22 @@ run: $(IMG) $(DISK_IMG)
 		fi; \
 		drives="$$drives -drive if=pflash,format=raw,file=$(VARS)"; \
 	fi; \
-	echo "QEMU: accel=$$accel smp=$(SMP) disk=$(DISK) firmware=$$code"; \
+	usb_args=""; \
+	case "$(USB)" in \
+	none) ;; \
+	hub|hub-only) usb_args="-device qemu-xhci,id=xhci -device usb-hub,id=hub0,bus=xhci.0,port=1 -device usb-kbd,bus=xhci.0,port=1.1 -device usb-mouse,bus=xhci.0,port=1.2";; \
+	*) usb_args="-device qemu-xhci,id=xhci -device usb-kbd -device usb-mouse";; \
+	esac; \
+	case "$(DISK)" in \
+	usb) usb_args="$$usb_args -device usb-storage,drive=musedisk,bus=xhci.0,port=3";; \
+	usb-hub) case "$(USB)" in \
+		hub|hub-only) usb_args="$$usb_args -device usb-storage,drive=musedisk,bus=xhci.0,port=1.3";; \
+		*) usb_args="$$usb_args -device usb-hub,id=hub0,bus=xhci.0,port=1 -device usb-storage,drive=musedisk,bus=xhci.0,port=1.1";; \
+		esac;; \
+	esac; \
+	echo "QEMU: accel=$$accel smp=$(SMP) disk=$(DISK) usb=$(USB) firmware=$$code"; \
 	exec qemu-system-x86_64 \
-		-machine q35$(if $(filter only,$(USB)),,i8042=off) -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
+		-machine q35$(if $(filter only hub-only,$(USB)),,i8042=off) -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
 		$$drives \
 		-drive format=raw,file=$(IMG) \
 		$(if $(filter none,$(DISK)),,-drive if=none,format=raw,file=$(DISK_IMG),id=musedisk) \
@@ -235,7 +258,7 @@ run: $(IMG) $(DISK_IMG)
 		$(if $(filter ahci,$(DISK)),-device ahci,id=ahci0 -device ide-hd,drive=musedisk,bus=ahci0.0) \
 		$(if $(filter nvme,$(DISK)),-device nvme,drive=musedisk,serial=museos0) \
 		$(if $(filter none,$(NET)),-net none,-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on) \
-		$(if $(filter none,$(USB)),,-device qemu-xhci,id=xhci -device usb-kbd -device usb-mouse) \
+		$$usb_args \
 		$(QEMU_ARGS)
 
 clean:
@@ -261,8 +284,10 @@ help:
 	@echo "                NET=none make run  # NIC 없이 부팅"
 	@echo "                SMP=1 make run     # 단일 코어 부팅 (기본 SMP=4)"
 	@echo "                USB=only make run  # PS/2 없이 USB 키보드/마우스만"
+	@echo "                USB=hub make run   # 키보드/마우스를 USB 허브 뒤에 (hub-only=PS/2 제거 포함)"
 	@echo "                USB=none make run  # xHCI 없이 PS/2만"
 	@echo "                DISK=ahci make run # 데이터 디스크를 AHCI로 연결 (nvme/none도 가능)"
+	@echo "                DISK=usb make run  # 데이터 디스크를 USB 스틱으로 (usb-hub=허브 뒤 스틱)"
 	@echo "  make clean    빌드 산출물 삭제"
 	@echo ""
 	@echo "준비물:"

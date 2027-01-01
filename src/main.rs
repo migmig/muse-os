@@ -1,4 +1,4 @@
-//! MuseOS 0.23.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.24.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -738,7 +738,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.23.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.24.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -755,7 +755,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.23.0", COL_CYAN),
+        ("MuseOS 0.24.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1691,7 +1691,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.23.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.24.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -1781,8 +1781,8 @@ fn print_help() {
     print("  int3            trigger breakpoint exception (handler recovers)\n");
     print("  gfx             redraw the graphics desktop\n");
     print("  mouse           PS/2 mouse + window state\n");
-    print("  usb             xHCI controller + USB HID devices (alias: lsusb)\n");
-    print("  disks           block devices (virtio-blk/AHCI/NVMe) + mounted volume\n");
+    print("  usb             xHCI controller + USB device tree (alias: lsusb)\n");
+    print("  disks           block devices (virtio/AHCI/NVMe/USB) + mounted volume\n");
     print("  time            CMOS RTC clock (UTC)\n");
     print("  echo <text>     print text back\n");
     print("  clear           clear the screen\n");
@@ -2008,7 +2008,7 @@ fn print_disks() {
         );
     }
     if disks.is_empty() {
-        print("Disks: none found (virtio-blk/AHCI/NVMe)\n");
+        print("Disks: none found (virtio-blk/AHCI/NVMe/USB storage)\n");
         return;
     }
     for d in disks.iter() {
@@ -2029,7 +2029,7 @@ fn print_disks() {
 fn print_usb() {
     let u = usb::usb_info();
     // Serial mirror (like print_cache) so headless runs can
-    // assert USB counters without reading the framebuffer.
+    // assert USB counters and topology without the framebuffer.
     let mut devs = 0u64;
     for d in u.devices.iter() {
         if d.active {
@@ -2041,6 +2041,23 @@ fn print_usb() {
         u.present, u.running, devs, u.kbd_reports, u.mouse_reports,
         u.key_bytes, u.events, u.errors, u.connects, u.disconnects
     );
+    for d in u.devices.iter() {
+        if d.active {
+            klog!(
+                "[usb] dev slot={} kind={} depth={} root_port={} parent_port={} route={:#x} vid={:04x} pid={:04x} speed={} reports={} hub_ports={} capacity_mib={}",
+                d.slot,
+                match d.kind {
+                    usb::USB_KIND_KEYBOARD => "keyboard",
+                    usb::USB_KIND_MOUSE => "mouse",
+                    usb::USB_KIND_HUB => "hub",
+                    usb::USB_KIND_STORAGE => "storage",
+                    usb::USB_KIND_OTHER | _ => "other",
+                },
+                d.depth, d.port, d.parent_port, d.route, d.vid, d.pid,
+                d.speed, d.reports, d.hub_ports, d.capacity_mib
+            );
+        }
+    }
     if !u.present {
         print("USB: no xHCI controller found (PS/2 input only)\n");
         return;
@@ -2064,21 +2081,50 @@ fn print_usb() {
     } else {
         print(", not running (bring-up failed or pending)\n");
     }
-    let mut any = false;
-    for d in u.devices.iter() {
-        if !d.active {
-            continue;
+    // Tree display: sort by (root port, route) so children
+    // follow their hub, indented by depth.
+    let mut order: [usize; 16] = [0; 16];
+    let mut n = 0usize;
+    for (i, d) in u.devices.iter().enumerate() {
+        if d.active && n < order.len() {
+            order[n] = i;
+            n += 1;
         }
-        any = true;
-        print("  port ");
-        print_u32(d.port as u32);
+    }
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 {
+            let a = &u.devices[order[j - 1]];
+            let b = &u.devices[order[j]];
+            if (a.port, a.route) <= (b.port, b.route) {
+                break;
+            }
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    for &i in &order[..n] {
+        let d = &u.devices[i];
+        for _ in 0..d.depth {
+            print("  ");
+        }
+        print("  ");
+        if d.depth == 0 {
+            print("root port ");
+            print_u32(d.port as u32);
+        } else {
+            print("hub port ");
+            print_u32(d.parent_port as u32);
+        }
         print(" slot ");
         print_u32(d.slot as u32);
         print(": ");
         print(match d.kind {
             usb::USB_KIND_KEYBOARD => "keyboard",
             usb::USB_KIND_MOUSE => "mouse",
-            usb::USB_KIND_OTHER | _ => "device",
+            usb::USB_KIND_HUB => "hub",
+            usb::USB_KIND_STORAGE => "storage",
+            _ => "device",
         });
         print(" ");
         print_hex64(d.vid as u64);
@@ -2092,12 +2138,25 @@ fn print_usb() {
             4 => "super",
             _ => "unknown",
         });
-        print(" speed, reports ");
-        print_u64(d.reports);
+        print(" speed");
+        if d.kind == usb::USB_KIND_HUB {
+            print(", ");
+            print_u32(d.hub_ports as u32);
+            print(" downstream ports");
+        }
+        if d.kind == usb::USB_KIND_STORAGE {
+            print(", ");
+            print_u64(d.capacity_mib);
+            print(" MiB");
+        }
+        if d.kind == usb::USB_KIND_KEYBOARD || d.kind == usb::USB_KIND_MOUSE {
+            print(", reports ");
+            print_u64(d.reports);
+        }
         print("\n");
     }
-    if !any {
-        print("  no HID devices enumerated\n");
+    if n == 0 {
+        print("  no USB devices enumerated\n");
     }
     print("  kbd reports ");
     print_u64(u.kbd_reports);
@@ -2614,6 +2673,7 @@ fn cmd_ping(arg: &str) {
     print("ping: ");
     print_u64(ok);
     print("/4 replies\n");
+    klog!("[ping] {} {}/4 replies", net::ip_str(ip), ok);
 }
 
 fn cmd_nslookup(arg: &str) {
@@ -2691,7 +2751,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.23.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.24.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "mem" => print_mem(),
         "cache" => print_cache(),
@@ -3241,7 +3301,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.23.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.24.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);

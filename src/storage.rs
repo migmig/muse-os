@@ -1,6 +1,7 @@
 //! Storage stack: PCI enumeration, block drivers (legacy
-//! virtio-blk, AHCI/SATA, NVMe; all polling, read + write +
-//! flush) behind a common BlockDev interface, and a FAT12/16/32
+//! virtio-blk, AHCI/SATA, NVMe, USB BOT mass storage; all
+//! polling, read + write + flush) behind a common BlockDev
+//! interface, and a FAT12/16/32
 //! parser with write support (create/truncate/grow/delete/mkdir)
 //! mounted from a superfloppy, MBR or GPT partition.
 //!
@@ -429,6 +430,31 @@ enum BlockDev {
     Virtio(VirtioBlk),
     Ahci(AhciDisk),
     Nvme(NvmeDisk),
+    Usb(UsbDisk),
+}
+
+/// A USB mass-storage device (0.24.0). The BOT/SCSI engine lives
+/// in usb.rs behind the USB lock; this handle is just identity
+/// (table index + generation, so a removed/replugged stick is
+/// detected) plus cached model/capacity. I/O spin-pumps the xHCI
+/// event ring from the caller's context, like AHCI/NVMe polling.
+struct UsbDisk {
+    idx: usize,
+    generation: u32,
+    model: String,
+    capacity_sectors: u64,
+}
+
+impl UsbDisk {
+    fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), &'static str> {
+        crate::usb::usb_storage_read(self.idx, self.generation, lba, count, buf)
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+        crate::usb::usb_storage_write(self.idx, self.generation, lba, buf)
+    }
+    fn flush(&mut self) -> Result<(), &'static str> {
+        crate::usb::usb_storage_flush(self.idx, self.generation)
+    }
 }
 
 impl BlockDev {
@@ -437,6 +463,7 @@ impl BlockDev {
             BlockDev::Virtio(_) => "virtio-blk",
             BlockDev::Ahci(_) => "ahci",
             BlockDev::Nvme(_) => "nvme",
+            BlockDev::Usb(_) => "usb-storage",
         }
     }
     pub fn model(&self) -> &str {
@@ -444,6 +471,7 @@ impl BlockDev {
             BlockDev::Virtio(_) => "virtio-blk (legacy)",
             BlockDev::Ahci(d) => &d.model,
             BlockDev::Nvme(d) => &d.model,
+            BlockDev::Usb(d) => &d.model,
         }
     }
     pub fn capacity_sectors(&self) -> u64 {
@@ -451,6 +479,7 @@ impl BlockDev {
             BlockDev::Virtio(d) => d.capacity_sectors,
             BlockDev::Ahci(d) => d.capacity_sectors,
             BlockDev::Nvme(d) => d.capacity_sectors,
+            BlockDev::Usb(d) => d.capacity_sectors,
         }
     }
     fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), &'static str> {
@@ -458,6 +487,7 @@ impl BlockDev {
             BlockDev::Virtio(d) => d.read_sectors(lba, count, buf),
             BlockDev::Ahci(d) => d.read_sectors(lba, count, buf),
             BlockDev::Nvme(d) => d.read_sectors(lba, count, buf),
+            BlockDev::Usb(d) => d.read_sectors(lba, count, buf),
         }
     }
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
@@ -465,6 +495,7 @@ impl BlockDev {
             BlockDev::Virtio(d) => d.write_sectors(lba, buf),
             BlockDev::Ahci(d) => d.write_sectors(lba, buf),
             BlockDev::Nvme(d) => d.write_sectors(lba, buf),
+            BlockDev::Usb(d) => d.write_sectors(lba, buf),
         }
     }
     fn flush(&mut self) -> Result<(), &'static str> {
@@ -472,6 +503,7 @@ impl BlockDev {
             BlockDev::Virtio(d) => d.flush(),
             BlockDev::Ahci(d) => d.flush(),
             BlockDev::Nvme(d) => d.flush(),
+            BlockDev::Usb(d) => d.flush(),
         }
     }
 }
@@ -2282,7 +2314,8 @@ pub fn storage_info() -> Option<StorageInfo> {
 /// Probe every storage driver and mount one FAT volume.
 ///
 /// Disk selection rule (0.23.0, deterministic): candidates are
-/// probed in the order virtio-blk, NVMe, AHCI. On each disk,
+/// probed in the order virtio-blk, NVMe, AHCI, USB storage
+/// (0.24.0; USB enumeration already ran in init_usb). On each disk,
 /// every FAT volume found (superfloppy BPB at LBA 0, MBR
 /// partitions, GPT partitions) is scored by its root
 /// directory: +60 for SH.ELF, +40 for README.TXT, -40 for an
@@ -2303,8 +2336,18 @@ pub fn init_storage() {
     }
     candidates.extend(find_nvme_disks());
     candidates.extend(find_ahci_disks());
+    for cand in crate::usb::usb_storage_candidates() {
+        candidates.push(BlockDev::Usb(UsbDisk {
+            idx: cand.idx,
+            generation: cand.generation,
+            model: cand.model,
+            capacity_sectors: cand.capacity_sectors,
+        }));
+    }
     if candidates.is_empty() {
-        crate::klog!("[storage] no disk; ls/cat/exec unavailable (attach virtio-blk, AHCI or NVMe)");
+        crate::klog!(
+            "[storage] no disk; ls/cat/exec unavailable (attach virtio-blk, AHCI, NVMe or USB storage)"
+        );
         return;
     }
     let mut infos: Vec<DiskInfo> = Vec::new();
@@ -2375,6 +2418,97 @@ pub fn init_storage() {
             }
         }
     }
+}
+
+/// A USB storage device was enumerated after boot (hotplug,
+/// 0.24.0). Probe its FAT volume and mount it when nothing is
+/// mounted, or when the mounted volume is a different (removed)
+/// USB stick. A mounted virtio/AHCI/NVMe volume is never
+/// displaced. Called by usbd without the USB lock held.
+pub fn usb_disk_arrived(idx: usize, generation: u32) {
+    let cand = crate::usb::usb_storage_candidates()
+        .into_iter()
+        .find(|c| c.idx == idx && c.generation == generation);
+    let cand = match cand {
+        Some(c) => c,
+        None => return,
+    };
+    let mut blk = BlockDev::Usb(UsbDisk {
+        idx: cand.idx,
+        generation: cand.generation,
+        model: cand.model,
+        capacity_sectors: cand.capacity_sectors,
+    });
+
+    // Probe + decide under DISK_LOCK (I/O spin-pumps USB).
+    let flags = DISK_LOCK.lock();
+    let found = find_volume(&mut blk);
+    let (volume, mountable) = match &found {
+        Some((fat, score, desc)) => (
+            alloc::format!("{} at LBA {} ({})", fat.kind.name(), fat.part_lba, desc),
+            *score >= 0,
+        ),
+        None => (String::from("no FAT volume"), false),
+    };
+    let replacing = unsafe {
+        match &*ptr::addr_of!(STORAGE) {
+            None => true,
+            Some(s) => match &s.blk {
+                BlockDev::Usb(d) => d.idx != idx || d.generation != generation,
+                _ => false,
+            },
+        }
+    };
+    let had_mount = unsafe { (*ptr::addr_of!(STORAGE)).is_some() };
+    DISK_LOCK.unlock(flags);
+
+    if mountable && replacing && had_mount {
+        // Cached pages belong to the removed volume. Must not
+        // hold DISK_LOCK here (lock order CACHE -> DISK).
+        crate::kernel::cache_invalidate_all();
+    }
+
+    let model = String::from(blk.model());
+    let capacity_mib = blk.capacity_sectors() * 512 / (1024 * 1024);
+    let flags = DISK_LOCK.lock();
+    let mut mounted = false;
+    if mountable && replacing {
+        if let Some((fat, score, _)) = found {
+            crate::klog!(
+                "[fat] mounted {} on usb-storage '{}' at LBA {} (score {}, hotplug)",
+                fat.kind.name(),
+                model,
+                fat.part_lba,
+                score
+            );
+            unsafe {
+                *ptr::addr_of_mut!(STORAGE) = Some(Storage { blk, fat });
+                for info in (*ptr::addr_of_mut!(DISK_LIST)).iter_mut() {
+                    info.mounted = false;
+                }
+            }
+            mounted = true;
+        }
+    }
+    if !mounted {
+        crate::klog!(
+            "[storage] usb-storage '{}' {} MiB: {} (not mounted)",
+            model,
+            capacity_mib,
+            volume
+        );
+    }
+    let info = DiskInfo {
+        driver: "usb-storage",
+        model,
+        capacity_mib,
+        volume,
+        mounted,
+    };
+    unsafe {
+        (*ptr::addr_of_mut!(DISK_LIST)).push(info);
+    }
+    DISK_LOCK.unlock(flags);
 }
 
 /// Score a parsed volume by its root directory markers.

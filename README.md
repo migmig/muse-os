@@ -1,4 +1,4 @@
-# MuseOS 0.23.0 — Rust로 만든 진짜 커널
+# MuseOS 0.24.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -397,12 +397,12 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    BAR를 direct map 위쪽(예: QEMU는 768GiB)에 둔 경우에도
    레지스터 윈도우만 direct-map VA에 sparse하게 매핑해
    씁니다. 셸 `usb`(별칭 `lsusb`) 명령이 컨트롤러/디바이스
-   목록과 리포트 카운터를 보여줍니다. 한계: 루트 포트만
-   (외부 허브 뒤 디바이스는 안 보임), HID 부트 프로토콜만
-   (스토리지·오디오·리포트 프로토콜 전용 HID 없음), 동시
-   HID 디바이스 최대 8개, 폴링이라 입력 지연이 최대 약
-   10ms + 리포트 간격만큼 있고, 방향키/F키는 PS/2 경로와
-   마찬가지로 매핑하지 않습니다.
+   목록과 리포트 카운터를 보여줍니다. (0.24.0에서 외부 허브
+   뒤 디바이스와 USB 스토리지가 추가됐습니다 — 20번.)
+   한계: HID 부트 프로토콜만(오디오·리포트 프로토콜 전용
+   HID 없음), 폴링이라 입력 지연이 최대 약 10ms + 리포트
+   간격만큼 있고, 방향키/F키는 PS/2 경로와 마찬가지로
+   매핑하지 않습니다.
 
 ![MuseOS USB HID 화면](boot-screenshot-usb.png)
 
@@ -418,7 +418,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    PRP 전송(8KiB 초과는 PRP 리스트)으로 Read/Write/Flush를
    폴링 실행합니다. 둘 다 512바이트 논리 섹터만 지원하고,
    32KiB DMA 바운스 버퍼를 거칩니다. 마운트 대상 선택은
-   결정적입니다: virtio-blk → NVMe → AHCI 순으로 후보를 모으고,
+   결정적입니다: virtio-blk → NVMe → AHCI → USB 스토리지(0.24.0) 순으로 후보를 모으고,
    각 디스크의 FAT 볼륨(슈퍼플로피/MBR/GPT 파티션)을 루트
    디렉터리 마커로 점수 매겨(SH.ELF +60, README.TXT +40,
    EFI 디렉터리 -40) 가장 높은 볼륨을 마운트합니다. GPT의 EFI
@@ -428,7 +428,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    데이터 디스크가 이깁니다. 마커 없는 평범한 FAT 데이터
    디스크는 0점으로 마운트됩니다. 셸 `disks` 명령이 찾은
    디스크 전부(드라이버·모델·용량·볼륨·마운트 여부)를
-   보여줍니다. `make run DISK=ahci|nvme|virtio|none`으로 데이터
+   보여줍니다. `make run DISK=ahci|nvme|virtio|usb|usb-hub|none`으로 데이터
    디스크 연결 방식을 고를 수 있습니다(기본 virtio).
    한계: 전부 폴링(인터럽트 없음), AHCI는 NCQ 없이 슬롯 1개,
    NVMe는 IO 큐 1쌍·네임스페이스 1번만, TRIM/DSM 없음,
@@ -438,11 +438,50 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 ![MuseOS 스토리지 화면](boot-screenshot-storage.png)
 
+20. **USB 허브 + 대용량 스토리지**: 외부 USB 2.0 허브 뒤
+   디바이스를 열거합니다. 허브 클래스 디스크립터로 포트 수·
+   전원 지연·TT(트랜잭션 트랜슬레이터) 특성을 읽고, 포트별
+   전원 인가·리셋·상태 변화 폴링으로 자식을 찾으며, xHCI
+   route string과 슬롯 컨텍스트의 Hub/TT 필드를 설정합니다
+   (고속 허브 뒤 풀/로우 스피드 자식의 TT 정보 포함, 중첩
+   깊이 최대 5, 디바이스 동시 최대 16개). 허브 뒤 HID
+   키보드/마우스는 루트 포트와 동일하게 동작합니다.
+   대용량 스토리지는 BOT(Bulk-Only Transport) + SCSI
+   (GET_MAX_LUN, TEST UNIT READY/REQUEST SENSE, INQUIRY,
+   READ CAPACITY(10)/(16), READ/WRITE(10)/(16),
+   SYNCHRONIZE CACHE)로 구동하고, 스톨 시 엔드포인트 리셋 +
+   CLEAR_FEATURE, 단계 오류 시 BOT 리셋 복구를 합니다.
+   USB 열거는 부팅 때 스토리지 마운트 전에 동기적으로
+   끝나므로 USB 스틱이 기존 디스크 선택(마커 점수)에 후보로
+   들어가고, USB 디스크만으로 부팅해 읽고 쓸 수 있습니다.
+   디스크 IO는 호출자 컨텍스트에서 이벤트 링을 직접 펌프하는
+   동기 폴링이라 `usbd` 스레드와 요청 큐 없이 맞물립니다
+   (IO 중 도착한 HID 리포트도 그 펌프가 처리). 핫플러그:
+   마운트된 스틱을 뽑으면 이후 IO가 오류로 돌아오고(패닉
+   없음), 다시 꽂으면 페이지 캐시를 비우고 재마운트합니다.
+   다른 드라이버(virtio/AHCI/NVMe) 볼륨이 마운트돼 있으면
+   늦게 꽂은 스틱이 그걸 밀어내지 않습니다. 셸 `usb` 명령이
+   허브 트리(깊이 들여쓰기·포트·슬롯·종류·용량)를,
+   `disks`가 USB 디스크를 보여줍니다.
+   `make run USB=hub|hub-only`(키보드/마우스를 허브 뒤에,
+   hub-only는 PS/2 제거 포함), `DISK=usb`(루트 포트 스틱),
+   `DISK=usb-hub`(허브 뒤 스틱)으로 구성을 고릅니다.
+   한계: SuperSpeed 허브(USB 3.x 허브 클래스)는 미지원이고
+   허브 상태 변화는 인터럽트 엔드포인트가 아니라 폴링으로
+   봅니다. 복합 디바이스는 기능 하나만(허브 > 스토리지 >
+   HID 우선순위), 스토리지 LUN은 0번만, 512바이트 블록만
+   지원합니다. 허브 포트 16번 초과 자식은 route string
+   니블 한계로 무시합니다. QEMU의 허브/스틱은 풀 스피드로
+   붙어 고속 허브 뒤 TT 분할 트랜잭션 경로는 실기기에서
+   검증하지 못했습니다.
+
+![MuseOS USB 허브/스토리지 화면](boot-screenshot-usb-hub.png)
+
 ## 명령어
 
 `help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계+캐시 카운터)
-`cache`(페이지 캐시·폴트 카운터) `usb`(xHCI 컨트롤러·USB HID 디바이스·리포트 카운터, 별칭 `lsusb`)
-`disks`(블록 디바이스 목록: virtio-blk/AHCI/NVMe 드라이버·모델·용량·볼륨·마운트 여부)
+`cache`(페이지 캐시·폴트 카운터) `usb`(xHCI 컨트롤러·USB 디바이스 트리·리포트 카운터, 별칭 `lsusb`)
+`disks`(블록 디바이스 목록: virtio-blk/AHCI/NVMe/USB 드라이버·모델·용량·볼륨·마운트 여부)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
 `ps`(태스크 목록: TGID·PGID·상태(stopped 포함)·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
@@ -734,7 +773,7 @@ CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
 wait4(WNOHANG/WUNTRACED/WCONTINUED, Linux 상태 인코딩:
 종료 코드<<8, 시그널 사망은 sig, 정지 (sig<<8)|0x7f, 재개
-0xffff), uname("MuseOS 0.23.0"),
+0xffff), uname("MuseOS 0.24.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -765,7 +804,7 @@ cfmakeraw 수준 플래그, VMIN/VTIME, tcflush/tcdrain/tcsendbreak가
 없을 때)나 TIOCSCTTY로 획득합니다.
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.23, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.24, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
@@ -847,9 +886,11 @@ make disk     # 데이터 디스크(disk.img, FAT16)만 생성
 make run      # QEMU + UEFI 부팅 (데이터 디스크 virtio-blk + virtio-net + xHCI/USB HID, 기본 -smp 4)
 DISK=ahci make run # 데이터 디스크를 AHCI(SATA)로 연결
 DISK=nvme make run # 데이터 디스크를 NVMe로 연결 (DISK=none이면 데이터 디스크 없음)
+DISK=usb make run  # 데이터 디스크를 USB 스틱으로 (DISK=usb-hub이면 허브 뒤 스틱)
 SMP=1 make run    # 단일 코어 부팅
 NET=none make run # NIC 없이 부팅
 USB=only make run # PS/2 컨트롤러 제거(i8042=off), USB 키보드/마우스만
+USB=hub make run  # 키보드/마우스를 USB 허브 뒤에 (USB=hub-only는 PS/2 제거 포함)
 USB=none make run # xHCI 없이 PS/2만
 make clean    # 빌드 산출물 삭제
 make help     # 도움말
@@ -894,10 +935,10 @@ Linux는 kvm, Intel Mac은 hvf).
 
 실제 PC에서는 FAT32 USB에 `EFI/BOOT/BOOTX64.EFI`로 복사하면 부팅
 메뉴에서 선택해 실행할 수 있습니다 (Secure Boot는 꺼야 할 수 있음).
-PS/2가 없는 기계에서는 xHCI 루트 포트에 직접 붙은 USB
-키보드/마우스로 입력할 수 있습니다(허브 경유는 아직 안 됨).
-FAT 데이터 디스크는 virtio 없이 AHCI(SATA)나 NVMe 디스크의
-슈퍼플로피/MBR/GPT 파티션에서도 마운트됩니다(19번).
+PS/2가 없는 기계에서는 USB 키보드/마우스로 입력할 수
+있습니다(외부 허브 경유 포함, 20번).
+FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
+슈퍼플로피/MBR/GPT 파티션에서도 마운트됩니다(19·20번).
 실하드웨어에서는 아직 검증하지 못했습니다(QEMU/TCG만).
 
 ## 소스 구조
@@ -940,7 +981,9 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)나 NVMe 디스크의
   빌드는 `tools/build-musl.sh` (다운로드+체크섬+캐시)
 - `src/usb.rs` — xHCI 드라이버(폴링 명령/이벤트 링, 슬롯·
   엔드포인트 설정, 핫플러그) + HID 부트 키보드/마우스
-  디코딩 (tty0/마우스 링으로 연결, `usbd` 스레드)
+  디코딩 (tty0/마우스 링으로 연결, `usbd` 스레드) +
+  USB 2.0 허브 열거(route string·TT) + BOT/SCSI 대용량
+  스토리지 (BlockDev 연동)
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
@@ -994,8 +1037,8 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)나 NVMe 디스크의
   환경 변수가 없고(백그라운드 `&`·jobs/fg/bg/kill은 있음),
   `sh` 실행 중에는 커널 셸이 tty0 포그라운드를 양보합니다(마우스 창
   조작은 그 동안 멈춥니다)
-- 스토리지는 레거시 virtio-blk(폴링) + FAT12/16/32 읽기/쓰기만
-  (AHCI/NVMe/USB 스토리지, 현대 virtio 1.0 없음). 새로 만드는 이름은
+- 스토리지는 레거시 virtio-blk/AHCI/NVMe/USB BOT(전부 폴링) +
+  FAT12/16/32 읽기/쓰기입니다(현대 virtio 1.0 없음). 새로 만드는 이름은
   8.3만 되고 LFN 생성은 없습니다. 저널링이 없어 쓰기 도중 크래시가
   나면 볼륨이 깨질 수 있습니다. 디스크는 하나만 마운트하고,
   파일 크기 상한은 32MiB입니다.
@@ -1012,10 +1055,11 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)나 NVMe 디스크의
   예외가 있고, 커널이 직접 띄운 프로세스는 전부 콘솔을
   제어 터미널로 상속합니다(다중 세션 콘솔 모델 아님).
   마스터 닫힘 SIGHUP은 다음 타이머 틱 스윕에서 전달됩니다
-- 입력은 PS/2 키보드/마우스와 USB HID(xHCI 루트 포트,
-  부트 프로토콜 키보드/마우스, 최대 8개)입니다. 외부 허브와
-  다른 USB 클래스(스토리지 등)는 없고, 입력은 10ms 폴링
-  스레드가 처리합니다. 창은 셸+About
+- 입력은 PS/2 키보드/마우스와 USB HID(루트 포트·외부 허브
+  뒤, 부트 프로토콜 키보드/마우스)입니다. USB 클래스는
+  허브/HID/대용량 스토리지(BOT)만이고(SuperSpeed 허브·
+  오디오·네트워크 클래스 없음), 입력은 10ms 폴링 스레드가
+  처리합니다. 창은 셸+About
   2개 고정, 크기 조절·최대화 없음. 휠은 `mouse` 명령의
   wheel_total로만 집계되고 스크롤에는 연결되지 않았습니다
 - musl은 전체가 아니라 위 Linux 호환 레이어 범위 안에서만 돕니다:
@@ -1057,5 +1101,5 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)나 NVMe 디스크의
 
 ## 다음 단계 로드맵
 
-실하드웨어 스토리지 (AHCI/NVMe 중 하나) →
-USB 허브/스토리지 또는 네트워크 드라이버 확장
+IPv6 또는 네트워크 드라이버 확장 (virtio-net 현대 인터페이스·
+TCP 혼잡 제어) / 실하드웨어 부팅 검증
