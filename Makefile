@@ -17,6 +17,7 @@
 #   NET                     user(기본, slirp 네트워크) / none(NIC 없이 부팅)
 #   SMP                     게스트 CPU 수 (기본 4, SMP=1 단일 코어)
 #   USB                     on(기본, xHCI+USB 키보드/마우스) / only(PS/2 제거, USB만) / none
+#   DISK                    virtio(기본) / ahci / nvme / none (데이터 디스크 연결 방식, 0.23.0)
 
 TARGET  := x86_64-unknown-uefi
 USER_TARGET := x86_64-unknown-none
@@ -33,7 +34,7 @@ C_SRCS := userland/c/helloc.c userland/c/cfile.c userland/c/wc.c userland/c/netd
 EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
-DISK    := disk.img
+DISK_IMG := disk.img
 VARS    := .ovmf-vars.fd
 MEM     ?= 256M
 # QEMU user networking (slirp): guest 10.0.2.15/24 via DHCP,
@@ -50,6 +51,11 @@ SMP     ?= 4
 # drops the PS/2 controller (i8042=off) to prove USB-only input;
 # USB=none boots without a controller (PS/2 only, as before).
 USB     ?= on
+# Data disk attachment (0.23.0): virtio (legacy virtio-blk),
+# ahci (ich9-ahci + ide-hd), nvme (NVMe namespace), none.
+# The ESP boot image stays on the default drive either way;
+# the kernel picks the data volume over the ESP by scoring.
+DISK    ?= virtio
 PYTHON  ?= python3
 
 UNAME_S := $(shell uname -s)
@@ -107,9 +113,9 @@ $(EFI): src/main.rs src/kernel.rs src/elf.rs src/font.rs src/storage.rs src/net.
 $(IMG): $(EFI) tools/mkesp.py | check-python
 	$(PYTHON) tools/mkesp.py $(EFI) $(IMG)
 
-disk: $(DISK)
+disk: $(DISK_IMG)
 
-$(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkdisk.py | check-python
+$(DISK_IMG): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkdisk.py | check-python
 	@args=""; \
 	[ -f userland/c/helloc.elf ] && args="$$args --helloc userland/c/helloc.elf"; \
 	[ -f userland/c/cfile.elf ] && args="$$args --cfile userland/c/cfile.elf"; \
@@ -129,7 +135,7 @@ $(DISK): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkd
 	[ -f userland/c/libfoo.so ] && args="$$args --libfoo userland/c/libfoo.so"; \
 	[ -f userland/c/.musl/prefix/lib/libc.so ] && args="$$args --libc userland/c/.musl/prefix/lib/libc.so"; \
 	[ -f userland/c/.musl/prefix/lib/ld-musl-x86_64.so.1 ] && args="$$args --ldmusl userland/c/.musl/prefix/lib/ld-musl-x86_64.so.1"; \
-	$(PYTHON) tools/mkdisk.py $$args $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(DISK)
+	$(PYTHON) tools/mkdisk.py $$args $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(DISK_IMG)
 
 check-rust:
 	@command -v cargo >/dev/null 2>&1 || { \
@@ -151,12 +157,14 @@ check-python:
 		echo "  macOS: brew install python3   Linux: sudo apt install python3" >&2; \
 		exit 1; }
 
-run: $(IMG) $(DISK)
+run: $(IMG) $(DISK_IMG)
 	@command -v qemu-system-x86_64 >/dev/null 2>&1 || { \
 		echo "오류: qemu-system-x86_64를 찾을 수 없습니다." >&2; \
 		echo "  macOS: brew install qemu" >&2; \
 		echo "  Linux: sudo apt install qemu-system-x86 ovmf" >&2; \
 		exit 1; }
+	@case "$(DISK)" in virtio|ahci|nvme|none) ;; *) \
+		echo "오류: DISK=$(DISK) — virtio/ahci/nvme/none 중 하나여야 합니다." >&2; exit 1;; esac
 	@set -e; \
 	code="$(OVMF_CODE)"; vars="$(OVMF_VARS)"; \
 	brew_prefix=""; \
@@ -217,13 +225,15 @@ run: $(IMG) $(DISK)
 		fi; \
 		drives="$$drives -drive if=pflash,format=raw,file=$(VARS)"; \
 	fi; \
-	echo "QEMU: accel=$$accel smp=$(SMP) firmware=$$code"; \
+	echo "QEMU: accel=$$accel smp=$(SMP) disk=$(DISK) firmware=$$code"; \
 	exec qemu-system-x86_64 \
 		-machine q35$(if $(filter only,$(USB)),,i8042=off) -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
 		$$drives \
 		-drive format=raw,file=$(IMG) \
-		-drive if=none,format=raw,file=$(DISK),id=musedisk \
-		-device virtio-blk-pci,drive=musedisk,disable-modern=on \
+		$(if $(filter none,$(DISK)),,-drive if=none,format=raw,file=$(DISK_IMG),id=musedisk) \
+		$(if $(filter virtio,$(DISK)),-device virtio-blk-pci,drive=musedisk,disable-modern=on) \
+		$(if $(filter ahci,$(DISK)),-device ahci,id=ahci0 -device ide-hd,drive=musedisk,bus=ahci0.0) \
+		$(if $(filter nvme,$(DISK)),-device nvme,drive=musedisk,serial=museos0) \
 		$(if $(filter none,$(NET)),-net none,-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on) \
 		$(if $(filter none,$(USB)),,-device qemu-xhci,id=xhci -device usb-kbd -device usb-mouse) \
 		$(QEMU_ARGS)
@@ -234,7 +244,7 @@ clean:
 	(cd userland/filedemo && cargo clean) 2>/dev/null || rm -rf userland/filedemo/target
 	(cd userland/sh && cargo clean) 2>/dev/null || rm -rf userland/sh/target
 	(cd userland/tools && cargo clean) 2>/dev/null || rm -rf userland/tools/target
-	rm -f $(EFI) $(IMG) $(DISK) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) userland/c/libfoo.so userland/c/libbar.so
+	rm -f $(EFI) $(IMG) $(DISK_IMG) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) userland/c/libfoo.so userland/c/libbar.so
 
 clean-musl:
 	rm -rf userland/c/.musl
@@ -252,6 +262,7 @@ help:
 	@echo "                SMP=1 make run     # 단일 코어 부팅 (기본 SMP=4)"
 	@echo "                USB=only make run  # PS/2 없이 USB 키보드/마우스만"
 	@echo "                USB=none make run  # xHCI 없이 PS/2만"
+	@echo "                DISK=ahci make run # 데이터 디스크를 AHCI로 연결 (nvme/none도 가능)"
 	@echo "  make clean    빌드 산출물 삭제"
 	@echo ""
 	@echo "준비물:"
@@ -259,5 +270,5 @@ help:
 	@echo "  QEMU:  macOS 'brew install qemu' / Linux 'sudo apt install qemu-system-x86 ovmf'"
 	@echo "  Python 3 (ESP 이미지 생성, 표준 라이브러리만 사용)"
 	@echo ""
-	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, SMP, NET, USB, QEMU_ARGS"
+	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, SMP, NET, USB, DISK, QEMU_ARGS"
 	@echo "  예) make run QEMU_ARGS=\"-serial stdio\"   # 시리얼 커널 로그"

@@ -1,12 +1,14 @@
-//! Storage stack: PCI enumeration, a legacy virtio-blk driver
-//! (polling, no interrupts, read + write + flush), and a FAT12/16/32
-//! parser with write support (create/truncate/grow/delete/mkdir).
+//! Storage stack: PCI enumeration, block drivers (legacy
+//! virtio-blk, AHCI/SATA, NVMe; all polling, read + write +
+//! flush) behind a common BlockDev interface, and a FAT12/16/32
+//! parser with write support (create/truncate/grow/delete/mkdir)
+//! mounted from a superfloppy, MBR or GPT partition.
 //!
 //! DMA buffers are frames from the frame allocator: descriptors
-//! and QUEUE_PFN carry their physical addresses, while the CPU
-//! reaches them through the direct map (phys_to_virt, 0.18.0).
-//! The device itself is legacy I/O-BAR, so no MMIO mapping is
-//! needed.
+//! carry their physical addresses, while the CPU reaches them
+//! through the direct map (phys_to_virt, 0.18.0). virtio-blk is
+//! legacy I/O-BAR; AHCI/NVMe BARs go through map_mmio when the
+//! firmware placed them above the boot-time direct map.
 //!
 //! Everything on disk is treated as hostile: BPB fields, cluster
 //! chains and directory entries are validated before use, chain
@@ -413,6 +415,852 @@ fn find_virtio_blk() -> Option<VirtioBlk> {
 }
 
 // ---------------------------------------------------------------------------
+// Block device abstraction (0.23.0)
+//
+// The FAT layer and page cache talk to `BlockDev` only; which
+// driver sits underneath (legacy virtio-blk, AHCI, NVMe) is
+// decided once at probe time. All drivers are polling, use a
+// 32 KiB DMA bounce buffer, and speak 512-byte sectors. Disk
+// selection (several disks present) is documented at
+// `init_storage`.
+// ---------------------------------------------------------------------------
+
+enum BlockDev {
+    Virtio(VirtioBlk),
+    Ahci(AhciDisk),
+    Nvme(NvmeDisk),
+}
+
+impl BlockDev {
+    pub fn driver_name(&self) -> &'static str {
+        match self {
+            BlockDev::Virtio(_) => "virtio-blk",
+            BlockDev::Ahci(_) => "ahci",
+            BlockDev::Nvme(_) => "nvme",
+        }
+    }
+    pub fn model(&self) -> &str {
+        match self {
+            BlockDev::Virtio(_) => "virtio-blk (legacy)",
+            BlockDev::Ahci(d) => &d.model,
+            BlockDev::Nvme(d) => &d.model,
+        }
+    }
+    pub fn capacity_sectors(&self) -> u64 {
+        match self {
+            BlockDev::Virtio(d) => d.capacity_sectors,
+            BlockDev::Ahci(d) => d.capacity_sectors,
+            BlockDev::Nvme(d) => d.capacity_sectors,
+        }
+    }
+    fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), &'static str> {
+        match self {
+            BlockDev::Virtio(d) => d.read_sectors(lba, count, buf),
+            BlockDev::Ahci(d) => d.read_sectors(lba, count, buf),
+            BlockDev::Nvme(d) => d.read_sectors(lba, count, buf),
+        }
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+        match self {
+            BlockDev::Virtio(d) => d.write_sectors(lba, buf),
+            BlockDev::Ahci(d) => d.write_sectors(lba, buf),
+            BlockDev::Nvme(d) => d.write_sectors(lba, buf),
+        }
+    }
+    fn flush(&mut self) -> Result<(), &'static str> {
+        match self {
+            BlockDev::Virtio(d) => d.flush(),
+            BlockDev::Ahci(d) => d.flush(),
+            BlockDev::Nvme(d) => d.flush(),
+        }
+    }
+}
+
+/// Bounds check shared by the AHCI/NVMe chunk loops (the virtio
+/// driver has its own copy from before the abstraction).
+fn check_range(lba: u64, count: usize, capacity: u64) -> Result<(), &'static str> {
+    if count == 0 {
+        return Err("bad sector count");
+    }
+    if lba.checked_add(count as u64).map_or(true, |end| end > capacity) {
+        return Err("sector range past end of disk");
+    }
+    Ok(())
+}
+
+/// Trim an ATA/NVMe model string: printable ASCII, no trailing
+/// spaces or NULs.
+fn trim_model(raw: &[u8]) -> String {
+    let mut s = String::new();
+    for &b in raw {
+        if b == 0 {
+            break;
+        }
+        s.push(if (0x20..0x7F).contains(&b) { b as char } else { '?' });
+    }
+    while s.ends_with(' ') {
+        s.pop();
+    }
+    if s.is_empty() {
+        s.push_str("(unknown model)");
+    }
+    s
+}
+
+/// Visit every PCI function (buses 0..=7, multifunction aware).
+fn pci_scan(mut f: impl FnMut(u8, u8, u8, u32)) {
+    for bus in 0..=7u8 {
+        for dev in 0..32u8 {
+            let id0 = pci_read32(bus, dev, 0, 0);
+            if id0 == 0xFFFF_FFFF {
+                continue;
+            }
+            let header_type = (pci_read32(bus, dev, 0, 0x0C) >> 16) as u8;
+            let funcs = if header_type & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..funcs {
+                let id = pci_read32(bus, dev, func, 0);
+                if id == 0xFFFF_FFFF {
+                    continue;
+                }
+                let class = pci_read32(bus, dev, func, 0x08) >> 8;
+                f(bus, dev, func, class);
+            }
+        }
+    }
+}
+
+/// Memory BAR (32- or 64-bit) at config offset `off`, masked.
+fn pci_bar_mem(bus: u8, dev: u8, func: u8, off: u8) -> Option<u64> {
+    let lo = pci_read32(bus, dev, func, off);
+    if lo & 1 != 0 {
+        return None; // I/O BAR
+    }
+    let base = (lo & 0xFFFF_FFF0) as u64;
+    match (lo >> 1) & 3 {
+        0 => Some(base),
+        2 => {
+            let hi = pci_read32(bus, dev, func, off + 4) as u64;
+            Some(base | (hi << 32))
+        }
+        _ => None,
+    }
+}
+
+/// Enable memory space + bus mastering, disable INTx (polling).
+fn pci_enable_mmio_dma(bus: u8, dev: u8, func: u8) {
+    let cmd = pci_read32(bus, dev, func, 0x04);
+    pci_write32(bus, dev, func, 0x04, cmd | (1 << 1) | (1 << 2) | (1 << 10));
+}
+
+/// Volatile MMIO accessors over the direct map. The BAR range
+/// must have been passed to `map_mmio` first when it sits above
+/// the boot-time direct map.
+struct Mmio {
+    base: u64, // physical
+}
+
+impl Mmio {
+    fn r32(&self, off: u64) -> u32 {
+        unsafe { ptr::read_volatile(phys_to_virt(self.base + off) as *const u32) }
+    }
+    fn w32(&self, off: u64, v: u32) {
+        unsafe { ptr::write_volatile(phys_to_virt(self.base + off) as *mut u32, v) }
+    }
+    fn r64(&self, off: u64) -> u64 {
+        let lo = self.r32(off) as u64;
+        let hi = self.r32(off + 4) as u64;
+        lo | (hi << 32)
+    }
+    fn w64(&self, off: u64, v: u64) {
+        self.w32(off, v as u32);
+        self.w32(off + 4, (v >> 32) as u32);
+    }
+}
+
+/// Bounded spin wait; false on timeout. The bound is generous
+/// (TCG is slow) but finite, so a wedged device errors out
+/// instead of hanging the kernel.
+fn spin_until(mut cond: impl FnMut() -> bool) -> bool {
+    let mut spins = 0u64;
+    loop {
+        if cond() {
+            return true;
+        }
+        spins += 1;
+        if spins > 200_000_000 {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AHCI (SATA) — polling, one command slot, DMA EXT commands
+// ---------------------------------------------------------------------------
+
+struct AhciDisk {
+    abar: Mmio,
+    port: u32,
+    capacity_sectors: u64,
+    model: String,
+    cmd_list: u64,  // 1 KiB, physical
+    _fis: u64,      // 256 B received FIS area, physical (kept allocated)
+    cmd_table: u64, // command table frame, physical
+    data_frames: u64, // DMA bounce buffer, 32 KiB
+}
+
+impl AhciDisk {
+    fn preg(&self, off: u64) -> u64 {
+        0x100 + self.port as u64 * 0x80 + off
+    }
+    fn pr32(&self, off: u64) -> u32 {
+        self.abar.r32(self.preg(off))
+    }
+    fn pw32(&self, off: u64, v: u32) {
+        self.abar.w32(self.preg(off), v)
+    }
+
+    /// Issue one ATA command through slot 0 and poll for
+    /// completion. `data_bytes` move through the bounce buffer
+    /// (0 = no data, e.g. FLUSH). Errors surface as Err, never
+    /// a hang: PxCI must clear and PxTFD must show no ERR.
+    fn command(
+        &mut self,
+        ata_cmd: u8,
+        lba: u64,
+        count: u16,
+        write: bool,
+        data_bytes: usize,
+    ) -> Result<(), &'static str> {
+        // Wait for the port to be idle (BSY/DRQ clear).
+        if !spin_until(|| self.pr32(0x20) & 0x88 == 0) {
+            return Err("ahci port busy timeout");
+        }
+        self.pw32(0x10, 0xFFFF_FFFF); // clear PxIS
+        unsafe {
+            // Command header (slot 0): CFL=5 dwords, W bit for
+            // host-to-device data, one PRDT entry.
+            let hdr = phys_to_virt(self.cmd_list) as *mut u8;
+            ptr::write_bytes(hdr, 0, 32);
+            let dw0: u32 = 5
+                | if write { 1 << 6 } else { 0 }
+                | if data_bytes > 0 { 1 << 16 } else { 0 };
+            ptr::write_unaligned(hdr as *mut u32, dw0);
+            ptr::write_unaligned(hdr.add(8) as *mut u64, self.cmd_table);
+            // Command table: H2D register FIS + PRDT at 0x80.
+            let tbl = phys_to_virt(self.cmd_table) as *mut u8;
+            ptr::write_bytes(tbl, 0, 0x80 + 16);
+            *tbl = 0x27; // FIS type: register host-to-device
+            *tbl.add(1) = 0x80; // C bit: this is a command
+            *tbl.add(2) = ata_cmd;
+            *tbl.add(3) = 0; // features (low)
+            *tbl.add(4) = lba as u8;
+            *tbl.add(5) = (lba >> 8) as u8;
+            *tbl.add(6) = (lba >> 16) as u8;
+            *tbl.add(7) = 0x40; // device: LBA mode
+            *tbl.add(8) = (lba >> 24) as u8;
+            *tbl.add(9) = (lba >> 32) as u8;
+            *tbl.add(10) = (lba >> 40) as u8;
+            *tbl.add(11) = 0; // features (high)
+            *tbl.add(12) = count as u8;
+            *tbl.add(13) = (count >> 8) as u8;
+            if data_bytes > 0 {
+                let prdt = tbl.add(0x80);
+                ptr::write_unaligned(prdt as *mut u64, self.data_frames);
+                ptr::write_unaligned(
+                    prdt.add(12) as *mut u32,
+                    (data_bytes as u32 - 1) & 0x3F_FFFF,
+                );
+            }
+            fence(Ordering::SeqCst);
+        }
+        self.pw32(0x38, 1); // PxCI: issue slot 0
+        if !spin_until(|| self.pr32(0x38) & 1 == 0) {
+            return Err("ahci command timeout");
+        }
+        fence(Ordering::SeqCst);
+        let is = self.pr32(0x10);
+        let tfd = self.pr32(0x20);
+        self.pw32(0x10, is); // clear what we saw
+        if is & (1 << 30) != 0 || tfd & 1 != 0 {
+            crate::klog!(
+                "[ahci] cmd {:#04x} lba {} failed: PxIS={:#x} PxTFD={:#x}",
+                ata_cmd, lba, is, tfd
+            );
+            return Err("ahci I/O error");
+        }
+        Ok(())
+    }
+
+    fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), &'static str> {
+        if buf.len() < count * 512 {
+            return Err("bad read size");
+        }
+        check_range(lba, count, self.capacity_sectors)?;
+        let mut done = 0usize;
+        while done < count {
+            let chunk = (count - done).min(MAX_SECTORS_PER_REQ);
+            self.command(0x25, lba + done as u64, chunk as u16, false, chunk * 512)?; // READ DMA EXT
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    phys_to_virt(self.data_frames) as *const u8,
+                    buf.as_mut_ptr().add(done * 512),
+                    chunk * 512,
+                );
+            }
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+        if buf.is_empty() || buf.len() % 512 != 0 {
+            return Err("bad write size");
+        }
+        let count = buf.len() / 512;
+        check_range(lba, count, self.capacity_sectors)?;
+        let mut done = 0usize;
+        while done < count {
+            let chunk = (count - done).min(MAX_SECTORS_PER_REQ);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(done * 512),
+                    phys_to_virt(self.data_frames) as *mut u8,
+                    chunk * 512,
+                );
+            }
+            self.command(0x35, lba + done as u64, chunk as u16, true, chunk * 512)?; // WRITE DMA EXT
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        self.command(0xEA, 0, 0, false, 0) // FLUSH CACHE EXT
+    }
+}
+
+/// Stop a port's command engine (ST/FRE clear, CR/FR drained).
+fn ahci_port_stop(abar: &Mmio, port: u32) -> bool {
+    let base = 0x100 + port as u64 * 0x80;
+    let mut cmd = abar.r32(base + 0x18);
+    cmd &= !1; // ST
+    abar.w32(base + 0x18, cmd);
+    if !spin_until(|| abar.r32(base + 0x18) & (1 << 15) == 0) {
+        return false; // CR still running
+    }
+    cmd = abar.r32(base + 0x18);
+    cmd &= !(1 << 4); // FRE
+    abar.w32(base + 0x18, cmd);
+    spin_until(|| abar.r32(base + 0x18) & (1 << 14) == 0) // FR
+}
+
+/// Probe one AHCI controller; returns every SATA disk found on
+/// its implemented ports (ATAPI and empty ports skipped).
+fn ahci_probe(bus: u8, dev: u8, func: u8) -> Vec<BlockDev> {
+    let mut out = Vec::new();
+    let abar_phys = match pci_bar_mem(bus, dev, func, 0x24) {
+        Some(b) if b != 0 => b,
+        _ => {
+            crate::klog!("[ahci] {:02x}:{:02x}.{} no ABAR", bus, dev, func);
+            return out;
+        }
+    };
+    pci_enable_mmio_dma(bus, dev, func);
+    if !crate::kernel::map_mmio(abar_phys, 0x2000) {
+        crate::klog!("[ahci] cannot map ABAR {:#x}", abar_phys);
+        return out;
+    }
+    let abar = Mmio { base: abar_phys };
+    // BIOS/OS handoff when the controller supports it.
+    let cap2 = abar.r32(0x24);
+    if cap2 & 1 != 0 {
+        let bohc = abar.r32(0x28);
+        abar.w32(0x28, bohc | (1 << 1)); // OOS: OS wants ownership
+        let _ = spin_until(|| abar.r32(0x28) & 1 == 0); // BOS clear
+    }
+    // Enable AHCI mode, reset the HBA, re-enable. Interrupts
+    // stay off (GHC.IE = 0): this driver polls.
+    abar.w32(0x04, abar.r32(0x04) | (1 << 31));
+    abar.w32(0x04, abar.r32(0x04) | 1); // HR
+    if !spin_until(|| abar.r32(0x04) & 1 == 0) {
+        crate::klog!("[ahci] HBA reset timeout");
+        return out;
+    }
+    abar.w32(0x04, 1 << 31); // AE, IE off
+    abar.w32(0x08, 0xFFFF_FFFF); // clear global IS
+    let cap = abar.r32(0x00);
+    let pi = abar.r32(0x0C);
+    crate::klog!(
+        "[ahci] controller {:02x}:{:02x}.{} abar={:#x} cap={:#x} ports_impl={:#x}",
+        bus, dev, func, abar_phys, cap, pi
+    );
+    for port in 0..32u32 {
+        if pi & (1 << port) == 0 {
+            continue;
+        }
+        let base = 0x100 + port as u64 * 0x80;
+        let ssts = abar.r32(base + 0x28);
+        if ssts & 0xF != 3 {
+            continue; // no device / no PHY communication
+        }
+        if !ahci_port_stop(&abar, port) {
+            crate::klog!("[ahci] port {} stop timeout", port);
+            continue;
+        }
+        let cmd_list = match alloc_frames(1) {
+            Some(f) => f,
+            None => continue,
+        };
+        let fis = match alloc_frames(1) {
+            Some(f) => f,
+            None => continue,
+        };
+        let cmd_table = match alloc_frames(1) {
+            Some(f) => f,
+            None => continue,
+        };
+        let data_frames = match alloc_frames(MAX_SECTORS_PER_REQ * 512 / 4096) {
+            Some(f) => f,
+            None => continue,
+        };
+        unsafe {
+            ptr::write_bytes(phys_to_virt(cmd_list) as *mut u8, 0, 4096);
+            ptr::write_bytes(phys_to_virt(fis) as *mut u8, 0, 4096);
+            ptr::write_bytes(phys_to_virt(cmd_table) as *mut u8, 0, 4096);
+        }
+        abar.w32(base + 0x30, 0xFFFF_FFFF); // PxSERR clear
+        abar.w32(base + 0x10, 0xFFFF_FFFF); // PxIS clear
+        abar.w64(base + 0x00, cmd_list); // PxCLB
+        abar.w64(base + 0x08, fis); // PxFB
+        // Spin up + power on + FIS receive, then start engine.
+        let mut cmd = abar.r32(base + 0x18);
+        cmd |= (1 << 1) | (1 << 2) | (1 << 4); // SUD | POD | FRE
+        abar.w32(base + 0x18, cmd);
+        cmd |= 1; // ST
+        abar.w32(base + 0x18, cmd);
+        if !spin_until(|| abar.r32(base + 0x20) & 0x88 == 0) {
+            crate::klog!("[ahci] port {} not ready (PxTFD={:#x})", port, abar.r32(base + 0x20));
+            continue;
+        }
+        let sig = abar.r32(base + 0x24);
+        if sig != 0x0000_0101 {
+            crate::klog!("[ahci] port {} signature {:#010x} not a SATA disk, skipped", port, sig);
+            continue;
+        }
+        let mut disk = AhciDisk {
+            abar: Mmio { base: abar_phys },
+            port,
+            capacity_sectors: 0,
+            model: String::new(),
+            cmd_list,
+            _fis: fis,
+            cmd_table,
+            data_frames,
+        };
+        // IDENTIFY DEVICE: model (words 27..47, byte-swapped),
+        // LBA48 capacity (words 100..104), logical sector size
+        // (word 106 bit 12 + words 117..119 when valid).
+        if disk.command(0xEC, 0, 0, false, 512).is_err() {
+            crate::klog!("[ahci] port {} IDENTIFY failed", port);
+            continue;
+        }
+        let mut id = [0u8; 512];
+        unsafe {
+            ptr::copy_nonoverlapping(phys_to_virt(data_frames) as *const u8, id.as_mut_ptr(), 512);
+        }
+        let word = |i: usize| rd16(&id, i * 2) as u64;
+        let mut model_raw = [0u8; 40];
+        for i in 0..20 {
+            let w = word(27 + i) as u16;
+            model_raw[i * 2] = (w >> 8) as u8;
+            model_raw[i * 2 + 1] = w as u8;
+        }
+        disk.model = trim_model(&model_raw);
+        disk.capacity_sectors =
+            word(100) | (word(101) << 16) | (word(102) << 32) | (word(103) << 48);
+        if disk.capacity_sectors == 0 {
+            // Fall back to the 28-bit capacity (words 60..62).
+            disk.capacity_sectors = word(60) | (word(61) << 16);
+        }
+        let w106 = word(106);
+        if w106 & 0xC000 == 0x4000 && w106 & (1 << 12) != 0 {
+            let logical = (word(117) | (word(118) << 16)) as u32 * 2;
+            if logical != 512 {
+                crate::klog!(
+                    "[ahci] port {} logical sector {} bytes, only 512 supported, skipped",
+                    port, logical
+                );
+                continue;
+            }
+        }
+        if disk.capacity_sectors == 0 {
+            crate::klog!("[ahci] port {} reports zero capacity", port);
+            continue;
+        }
+        crate::klog!(
+            "[ahci] port {} disk '{}' {} sectors ({} MiB)",
+            port,
+            disk.model,
+            disk.capacity_sectors,
+            disk.capacity_sectors * 512 / (1024 * 1024)
+        );
+        out.push(BlockDev::Ahci(disk));
+    }
+    out
+}
+
+fn find_ahci_disks() -> Vec<BlockDev> {
+    let mut out = Vec::new();
+    pci_scan(|bus, dev, func, class| {
+        if class == 0x010601 {
+            out.extend(ahci_probe(bus, dev, func));
+        }
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// NVMe — polling, one IO queue pair, PRP data transfer
+// ---------------------------------------------------------------------------
+
+const NVME_QUEUE_ENTRIES: u32 = 64;
+
+struct NvmeQueue {
+    sq: u64, // submission queue frame (physical)
+    cq: u64, // completion queue frame (physical)
+    sq_tail: u32,
+    cq_head: u32,
+    cq_phase: u32,
+    qid: u32,
+}
+
+struct NvmeDisk {
+    bar: Mmio,
+    doorbell_stride: u64, // bytes between doorbell registers
+    admin: NvmeQueue,
+    io: NvmeQueue,
+    nsid: u32,
+    capacity_sectors: u64,
+    model: String,
+    cid: u16,
+    data_frames: u64, // DMA bounce buffer, 32 KiB
+    prp_list: u64,    // PRP list frame for >8 KiB transfers
+}
+
+impl NvmeDisk {
+    fn doorbell(&self, qid: u32, is_cq: bool) -> u64 {
+        0x1000 + (2 * qid as u64 + is_cq as u64) * self.doorbell_stride
+    }
+
+    /// Submit one 64-byte command on `queue` (admin or IO) and
+    /// poll its completion. Returns the completion DW0.
+    /// `cmd` is filled by the caller except CID, which is
+    /// stamped here. Non-zero status is an error, never a hang.
+    fn submit(&mut self, io_queue: bool, cmd: &mut [u8; 64]) -> Result<u32, &'static str> {
+        self.cid = self.cid.wrapping_add(1);
+        let cid = self.cid;
+        cmd[2..4].copy_from_slice(&cid.to_le_bytes());
+        let (sq, cq, tail, qid) = {
+            let q = if io_queue { &mut self.io } else { &mut self.admin };
+            let slot = q.sq_tail;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    cmd.as_ptr(),
+                    (phys_to_virt(q.sq) as *mut u8).add(slot as usize * 64),
+                    64,
+                );
+            }
+            q.sq_tail = (q.sq_tail + 1) % NVME_QUEUE_ENTRIES;
+            (q.sq, q.cq, q.sq_tail, q.qid)
+        };
+        let _ = sq;
+        fence(Ordering::SeqCst);
+        self.bar.w32(self.doorbell(qid, false), tail);
+        // Poll the completion entry's phase bit.
+        let mut result = 0u32;
+        let mut status = 0u32;
+        let mut done_cid = 0xFFFFu16;
+        let completed = spin_until(|| {
+            let q = if io_queue { &self.io } else { &self.admin };
+            let entry = phys_to_virt(cq) as *const u8;
+            let dw3 = unsafe {
+                ptr::read_volatile(entry.add(q.cq_head as usize * 16 + 12) as *const u32)
+            };
+            if (dw3 >> 16) & 1 != q.cq_phase {
+                return false;
+            }
+            result = unsafe {
+                ptr::read_volatile(entry.add(q.cq_head as usize * 16) as *const u32)
+            };
+            done_cid = dw3 as u16;
+            status = dw3 >> 17;
+            true
+        });
+        if !completed {
+            return Err("nvme command timeout");
+        }
+        fence(Ordering::SeqCst);
+        {
+            let q = if io_queue { &mut self.io } else { &mut self.admin };
+            q.cq_head += 1;
+            if q.cq_head == NVME_QUEUE_ENTRIES {
+                q.cq_head = 0;
+                q.cq_phase ^= 1;
+            }
+            let head = q.cq_head;
+            self.bar.w32(self.doorbell(qid, true), head);
+        }
+        if done_cid != cid {
+            crate::klog!("[nvme] completion cid {} != submitted {}", done_cid, cid);
+            return Err("nvme completion mismatch");
+        }
+        if status != 0 {
+            crate::klog!(
+                "[nvme] opcode {:#04x} failed status={:#x} (sct={} sc={})",
+                cmd[0],
+                status,
+                (status >> 8) & 7,
+                status & 0xFF
+            );
+            return Err("nvme I/O error");
+        }
+        Ok(result)
+    }
+
+    fn admin_cmd(&mut self, opcode: u8, nsid: u32, prp1: u64, dw10: u32, dw11: u32) -> Result<u32, &'static str> {
+        let mut cmd = [0u8; 64];
+        cmd[0] = opcode;
+        cmd[4..8].copy_from_slice(&nsid.to_le_bytes());
+        cmd[24..32].copy_from_slice(&prp1.to_le_bytes());
+        cmd[40..44].copy_from_slice(&dw10.to_le_bytes());
+        cmd[44..48].copy_from_slice(&dw11.to_le_bytes());
+        self.submit(false, &mut cmd)
+    }
+
+    /// One IO read/write/flush chunk through the bounce buffer.
+    /// PRP1 is the first page; PRP2 is the second page or a PRP
+    /// list covering the rest (bounce buffer is contiguous
+    /// frames, so list entries are just consecutive pages).
+    fn io_cmd(&mut self, opcode: u8, lba: u64, count: usize) -> Result<(), &'static str> {
+        let mut cmd = [0u8; 64];
+        cmd[0] = opcode;
+        cmd[4..8].copy_from_slice(&self.nsid.to_le_bytes());
+        if count > 0 {
+            let bytes = count * 512;
+            let pages = bytes.div_ceil(4096);
+            cmd[24..32].copy_from_slice(&self.data_frames.to_le_bytes()); // PRP1
+            let prp2 = if pages == 1 {
+                0
+            } else if pages == 2 {
+                self.data_frames + 4096
+            } else {
+                unsafe {
+                    let list = phys_to_virt(self.prp_list) as *mut u64;
+                    for i in 0..pages - 1 {
+                        ptr::write_unaligned(
+                            list.add(i),
+                            self.data_frames + (i as u64 + 1) * 4096,
+                        );
+                    }
+                }
+                self.prp_list
+            };
+            cmd[32..40].copy_from_slice(&prp2.to_le_bytes()); // PRP2
+            cmd[40..48].copy_from_slice(&lba.to_le_bytes()); // SLBA
+            cmd[48..52].copy_from_slice(&((count as u32 - 1) & 0xFFFF).to_le_bytes()); // NLB
+        }
+        self.submit(true, &mut cmd)?;
+        Ok(())
+    }
+
+    fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), &'static str> {
+        if buf.len() < count * 512 {
+            return Err("bad read size");
+        }
+        check_range(lba, count, self.capacity_sectors)?;
+        let mut done = 0usize;
+        while done < count {
+            let chunk = (count - done).min(MAX_SECTORS_PER_REQ);
+            self.io_cmd(0x02, lba + done as u64, chunk)?; // Read
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    phys_to_virt(self.data_frames) as *const u8,
+                    buf.as_mut_ptr().add(done * 512),
+                    chunk * 512,
+                );
+            }
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+        if buf.is_empty() || buf.len() % 512 != 0 {
+            return Err("bad write size");
+        }
+        let count = buf.len() / 512;
+        check_range(lba, count, self.capacity_sectors)?;
+        let mut done = 0usize;
+        while done < count {
+            let chunk = (count - done).min(MAX_SECTORS_PER_REQ);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(done * 512),
+                    phys_to_virt(self.data_frames) as *mut u8,
+                    chunk * 512,
+                );
+            }
+            self.io_cmd(0x01, lba + done as u64, chunk)?; // Write
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        self.io_cmd(0x00, 0, 0) // Flush
+    }
+}
+
+/// Probe one NVMe controller; returns namespace 1 as a disk
+/// when it exists and uses 512-byte logical blocks.
+fn nvme_probe(bus: u8, dev: u8, func: u8) -> Option<BlockDev> {
+    let bar_phys = match pci_bar_mem(bus, dev, func, 0x10) {
+        Some(b) if b != 0 => b,
+        _ => {
+            crate::klog!("[nvme] {:02x}:{:02x}.{} no BAR0", bus, dev, func);
+            return None;
+        }
+    };
+    pci_enable_mmio_dma(bus, dev, func);
+    if !crate::kernel::map_mmio(bar_phys, 0x4000) {
+        crate::klog!("[nvme] cannot map BAR {:#x}", bar_phys);
+        return None;
+    }
+    let bar = Mmio { base: bar_phys };
+    let cap = bar.r64(0x00);
+    let mqes = (cap & 0xFFFF) as u32 + 1;
+    let dstrd = ((cap >> 32) & 0xF) as u64;
+    if mqes < NVME_QUEUE_ENTRIES {
+        crate::klog!("[nvme] MQES {} too small", mqes);
+        return None;
+    }
+    crate::klog!(
+        "[nvme] controller {:02x}:{:02x}.{} bar={:#x} cap={:#x} mqes={} dstrd={}",
+        bus, dev, func, bar_phys, cap, mqes, dstrd
+    );
+    // Disable, wait for RDY=0, set up admin queues, enable.
+    bar.w32(0x14, 0); // CC.EN=0
+    if !spin_until(|| bar.r32(0x1C) & 1 == 0) {
+        crate::klog!("[nvme] disable timeout");
+        return None;
+    }
+    let admin_sq = alloc_frames(1)?;
+    let admin_cq = alloc_frames(1)?;
+    let io_sq = alloc_frames(1)?;
+    let io_cq = alloc_frames(1)?;
+    let data_frames = alloc_frames(MAX_SECTORS_PER_REQ * 512 / 4096)?;
+    let prp_list = alloc_frames(1)?;
+    for f in [admin_sq, admin_cq, io_sq, io_cq, prp_list] {
+        unsafe { ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, 4096) };
+    }
+    let qsize0 = NVME_QUEUE_ENTRIES - 1;
+    bar.w32(0x24, qsize0 | (qsize0 << 16)); // AQA: ACQS | ASQS
+    bar.w64(0x28, admin_sq); // ASQ
+    bar.w64(0x30, admin_cq); // ACQ
+    // CC: EN=1, CSS=0 (NVM), MPS=0 (4 KiB), IOSQES=6 (64 B),
+    // IOCQES=4 (16 B).
+    bar.w32(0x14, 1 | (6 << 16) | (4 << 20));
+    if !spin_until(|| bar.r32(0x1C) & 1 == 1) {
+        crate::klog!("[nvme] enable timeout (CSTS={:#x})", bar.r32(0x1C));
+        return None;
+    }
+    let mut disk = NvmeDisk {
+        bar: Mmio { base: bar_phys },
+        doorbell_stride: 4u64 << dstrd,
+        admin: NvmeQueue { sq: admin_sq, cq: admin_cq, sq_tail: 0, cq_head: 0, cq_phase: 1, qid: 0 },
+        io: NvmeQueue { sq: io_sq, cq: io_cq, sq_tail: 0, cq_head: 0, cq_phase: 1, qid: 1 },
+        nsid: 1,
+        capacity_sectors: 0,
+        model: String::new(),
+        cid: 0,
+        data_frames,
+        prp_list,
+    };
+    // Identify Controller (CNS=1): model number at bytes 24..64.
+    // The identify buffer reuses the bounce buffer's first page.
+    if let Err(e) = disk.admin_cmd(0x06, 0, data_frames, 1, 0) {
+        crate::klog!("[nvme] identify controller failed: {}", e);
+        return None;
+    }
+    let mut id = [0u8; 512];
+    unsafe {
+        ptr::copy_nonoverlapping(phys_to_virt(data_frames) as *const u8, id.as_mut_ptr(), 512);
+    }
+    disk.model = trim_model(&id[24..64]);
+    // One IO queue pair: Set Features (Number of Queues = 1/1),
+    // then Create IO CQ, then Create IO SQ.
+    if let Err(e) = disk.admin_cmd(0x09, 0, 0, 7, 0) {
+        crate::klog!("[nvme] set number of queues failed: {}", e);
+        return None;
+    }
+    // Create IO CQ: QID=1, QSIZE, PC=1, IEN=0 (polling).
+    if let Err(e) = disk.admin_cmd(0x05, 0, io_cq, 1 | (qsize0 << 16), 1) {
+        crate::klog!("[nvme] create IO CQ failed: {}", e);
+        return None;
+    }
+    // Create IO SQ: QID=1, QSIZE, PC=1, CQID=1.
+    if let Err(e) = disk.admin_cmd(0x01, 0, io_sq, 1 | (qsize0 << 16), 1 | (1 << 16)) {
+        crate::klog!("[nvme] create IO SQ failed: {}", e);
+        return None;
+    }
+    // Identify Namespace 1 (CNS=0): NSZE at 0, FLBAS at 26,
+    // LBAF entries at 128 (MS u16, LBADS u8, RP u8).
+    if let Err(e) = disk.admin_cmd(0x06, 1, data_frames, 0, 0) {
+        crate::klog!("[nvme] identify namespace 1 failed: {}", e);
+        return None;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(phys_to_virt(data_frames) as *const u8, id.as_mut_ptr(), 512);
+    }
+    let nsze = u64::from_le_bytes(id[0..8].try_into().unwrap());
+    let flbas = id[26] & 0xF;
+    let lbaf_off = 128 + flbas as usize * 4;
+    let lbads = id[lbaf_off + 2];
+    if nsze == 0 {
+        crate::klog!("[nvme] namespace 1 has zero size");
+        return None;
+    }
+    if lbads != 9 {
+        crate::klog!(
+            "[nvme] namespace logical block 2^{} bytes, only 512 supported, skipped",
+            lbads
+        );
+        return None;
+    }
+    disk.capacity_sectors = nsze;
+    crate::klog!(
+        "[nvme] ns1 '{}' {} sectors ({} MiB)",
+        disk.model,
+        disk.capacity_sectors,
+        disk.capacity_sectors * 512 / (1024 * 1024)
+    );
+    Some(BlockDev::Nvme(disk))
+}
+
+fn find_nvme_disks() -> Vec<BlockDev> {
+    let mut out = Vec::new();
+    pci_scan(|bus, dev, func, class| {
+        if class == 0x010802 {
+            if let Some(d) = nvme_probe(bus, dev, func) {
+                out.push(d);
+            }
+        }
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
 // FAT12/16/32 parser + writer
 // ---------------------------------------------------------------------------
 
@@ -631,7 +1479,7 @@ impl Fat {
     }
 
     /// Next cluster in the chain, reading the FAT from disk.
-    fn next_cluster(&self, blk: &mut VirtioBlk, cluster: u32) -> FsResult<u32> {
+    fn next_cluster(&self, blk: &mut BlockDev, cluster: u32) -> FsResult<u32> {
         let mut sector = [0u8; 512];
         match self.kind {
             FatKind::Fat12 => {
@@ -662,7 +1510,7 @@ impl Fat {
     /// Read a whole cluster chain into memory (bounded by `max`).
     fn read_chain(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         first: u32,
         max: usize,
     ) -> FsResult<Vec<u8>> {
@@ -702,7 +1550,7 @@ impl Fat {
     /// Raw directory bytes for root (cluster 0) or a subdirectory.
     fn read_dir_raw(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         first_cluster: u32,
     ) -> FsResult<Vec<u8>> {
         const MAX_DIR_BYTES: usize = 1024 * 1024;
@@ -722,7 +1570,7 @@ impl Fat {
 
     fn list_dir(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         first_cluster: u32,
     ) -> FsResult<Vec<DirEntry>> {
         let raw = self.read_dir_raw(blk, first_cluster)?;
@@ -830,7 +1678,7 @@ impl Fat {
     /// SYMLINK_MAGIC + the target path (no NUL). A file with the
     /// attributes but no magic is corrupt, not a plain file:
     /// silently treating it as data would hide the damage.
-    fn read_link_target(&self, blk: &mut VirtioBlk, entry: &DirEntry) -> FsResult<String> {
+    fn read_link_target(&self, blk: &mut BlockDev, entry: &DirEntry) -> FsResult<String> {
         if entry.size as usize <= SYMLINK_MAGIC.len() || entry.size > 1024 {
             return Err(FsError::Corrupt("symlink file has bad size"));
         }
@@ -852,20 +1700,20 @@ impl Fat {
     /// Resolve `path` following symlinks in every component,
     /// including the final one. Root is a synthetic dir entry
     /// with first_cluster 0.
-    fn resolve(&self, blk: &mut VirtioBlk, path: &str) -> FsResult<DirEntry> {
+    fn resolve(&self, blk: &mut BlockDev, path: &str) -> FsResult<DirEntry> {
         self.resolve_mode(blk, path, true)
     }
 
     /// Resolve `path` following symlinks in parent components
     /// only; the final component is returned as-is (lstat,
     /// readlink, unlink, rename semantics).
-    fn resolve_nofollow(&self, blk: &mut VirtioBlk, path: &str) -> FsResult<DirEntry> {
+    fn resolve_nofollow(&self, blk: &mut BlockDev, path: &str) -> FsResult<DirEntry> {
         self.resolve_mode(blk, path, false)
     }
 
     fn resolve_mode(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         path: &str,
         follow_final: bool,
     ) -> FsResult<DirEntry> {
@@ -878,7 +1726,7 @@ impl Fat {
     /// through a symlinked directory land in the real place.
     fn resolve_mode_path(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         path: &str,
         follow_final: bool,
     ) -> FsResult<(DirEntry, String)> {
@@ -986,7 +1834,7 @@ impl Fat {
         self.sec_per_clus as usize * 512
     }
 
-    fn load_fat(&self, blk: &mut VirtioBlk) -> FsResult<Vec<u8>> {
+    fn load_fat(&self, blk: &mut BlockDev) -> FsResult<Vec<u8>> {
         if self.fat_size > 16384 {
             return Err(FsError::Corrupt("FAT too large to load"));
         }
@@ -996,7 +1844,7 @@ impl Fat {
         Ok(bytes)
     }
 
-    fn store_fat(&self, blk: &mut VirtioBlk, bytes: &[u8]) -> FsResult<()> {
+    fn store_fat(&self, blk: &mut BlockDev, bytes: &[u8]) -> FsResult<()> {
         for copy in 0..self.nfats {
             blk.write_sectors(self.fat_start + copy * self.fat_size, bytes)
                 .map_err(io_err)?;
@@ -1096,7 +1944,7 @@ impl Fat {
     }
 
     /// Allocate one free cluster: mark EOC in `fat`, zero its data.
-    fn alloc_cluster(&self, blk: &mut VirtioBlk, fat: &mut [u8]) -> FsResult<u32> {
+    fn alloc_cluster(&self, blk: &mut BlockDev, fat: &mut [u8]) -> FsResult<u32> {
         for cluster in 2..self.clusters + 2 {
             if self.fat_get(fat, cluster) == 0 {
                 self.fat_set(fat, cluster, self.eoc_value());
@@ -1129,7 +1977,7 @@ impl Fat {
     /// Write raw directory bytes back (root region or subdir chain).
     fn write_dir_raw(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         dir_cluster: u32,
         raw: &[u8],
     ) -> FsResult<()> {
@@ -1204,7 +2052,7 @@ impl Fat {
     /// under us if another fd wrote the same file).
     fn refresh_entry(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         dir_cluster: u32,
         entry_off: usize,
     ) -> FsResult<(u32, u32, bool)> {
@@ -1230,7 +2078,7 @@ impl Fat {
     /// Patch first-cluster + size (+ write timestamp) in place.
     fn update_entry(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         dir_cluster: u32,
         entry_off: usize,
         first_cluster: u32,
@@ -1257,7 +2105,7 @@ impl Fat {
     /// fixed-size and reports NoSpace. Returns entry offset.
     fn create_entry(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         parent: &DirEntry,
         name11: &[u8; 11],
         attr: u8,
@@ -1313,7 +2161,7 @@ impl Fat {
 
     /// Mark an entry (and its LFN run) deleted in its directory.
     /// Does not free the cluster chain; callers decide.
-    fn delete_entry(&self, blk: &mut VirtioBlk, entry: &DirEntry) -> FsResult<()> {
+    fn delete_entry(&self, blk: &mut BlockDev, entry: &DirEntry) -> FsResult<()> {
         let mut raw = self.read_dir_raw(blk, entry.dir_cluster)?;
         let start = entry.lfn_off.min(entry.entry_off);
         let mut off = start;
@@ -1338,7 +2186,7 @@ impl Fat {
 
     fn resolve_parent<'a>(
         &self,
-        blk: &mut VirtioBlk,
+        blk: &mut BlockDev,
         path: &'a str,
     ) -> FsResult<(DirEntry, &'a str)> {
         let (parent_path, name) = Self::split_parent(path)?;
@@ -1378,99 +2226,290 @@ fn format_83(entry: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 struct Storage {
-    blk: VirtioBlk,
+    blk: BlockDev,
     fat: Fat,
 }
 
 static mut STORAGE: Option<Storage> = None;
 
+/// One probed disk, for the shell `disks` command. Kept even
+/// when the disk was not chosen for mounting.
+#[derive(Clone)]
+pub struct DiskInfo {
+    pub driver: &'static str,
+    pub model: String,
+    pub capacity_mib: u64,
+    /// Volume description ("FAT16 at LBA 2048 (GPT)") or why
+    /// nothing mountable was found.
+    pub volume: String,
+    pub mounted: bool,
+}
+
+static mut DISK_LIST: Vec<DiskInfo> = Vec::new();
+
+pub fn disk_list() -> Vec<DiskInfo> {
+    let flags = DISK_LOCK.lock();
+    let out = unsafe { (*ptr::addr_of!(DISK_LIST)).clone() };
+    DISK_LOCK.unlock(flags);
+    out
+}
+
 pub struct StorageInfo {
+    pub driver: &'static str,
+    pub model: String,
     pub capacity_mib: u64,
     pub fat_name: &'static str,
     pub clusters: u32,
+    pub part_lba: u64,
 }
 
 pub fn storage_info() -> Option<StorageInfo> {
     let flags = DISK_LOCK.lock();
     let out = unsafe {
         (*ptr::addr_of!(STORAGE)).as_ref().map(|s| StorageInfo {
-            capacity_mib: s.blk.capacity_sectors * 512 / (1024 * 1024),
+            driver: s.blk.driver_name(),
+            model: String::from(s.blk.model()),
+            capacity_mib: s.blk.capacity_sectors() * 512 / (1024 * 1024),
             fat_name: s.fat.kind.name(),
             clusters: s.fat.clusters,
+            part_lba: s.fat.part_lba,
         })
     };
     DISK_LOCK.unlock(flags);
     out
 }
 
-/// Probe PCI for virtio-blk and mount the FAT volume. Called once
-/// from kernel init (interrupts still off; the driver polls).
+/// Probe every storage driver and mount one FAT volume.
+///
+/// Disk selection rule (0.23.0, deterministic): candidates are
+/// probed in the order virtio-blk, NVMe, AHCI. On each disk,
+/// every FAT volume found (superfloppy BPB at LBA 0, MBR
+/// partitions, GPT partitions) is scored by its root
+/// directory: +60 for SH.ELF, +40 for README.TXT, -40 for an
+/// EFI directory, and GPT EFI System Partitions are never
+/// mounted. The highest-scoring volume overall wins, ties go
+/// to the earlier-probed disk; a volume scoring below zero
+/// (an ESP lookalike with nothing else) is not mounted at
+/// all. This keeps the UEFI boot ESP — which is itself a FAT
+/// volume, often on the same AHCI controller as the data
+/// disk — from shadowing the MuseOS data disk, while a plain
+/// FAT data disk with no markers still mounts (score 0).
+/// Losing disks stay initialized but unused; `disks` lists
+/// everything that was found.
 pub fn init_storage() {
-    let mut blk = match find_virtio_blk() {
-        Some(b) => b,
-        None => {
-            crate::klog!("[storage] no disk; ls/cat/exec unavailable (attach virtio-blk)");
-            return;
+    let mut candidates: Vec<BlockDev> = Vec::new();
+    if let Some(blk) = find_virtio_blk() {
+        candidates.push(BlockDev::Virtio(blk));
+    }
+    candidates.extend(find_nvme_disks());
+    candidates.extend(find_ahci_disks());
+    if candidates.is_empty() {
+        crate::klog!("[storage] no disk; ls/cat/exec unavailable (attach virtio-blk, AHCI or NVMe)");
+        return;
+    }
+    let mut infos: Vec<DiskInfo> = Vec::new();
+    let mut best: Option<(i32, usize, Fat)> = None;
+    for (i, blk) in candidates.iter_mut().enumerate() {
+        let found = find_volume(blk);
+        let volume = match &found {
+            Some((fat, score, desc)) => {
+                crate::klog!(
+                    "[storage] {} '{}' {} MiB: {} {} at LBA {} score {}",
+                    blk.driver_name(),
+                    blk.model(),
+                    blk.capacity_sectors() * 512 / (1024 * 1024),
+                    desc,
+                    fat.kind.name(),
+                    fat.part_lba,
+                    score
+                );
+                alloc::format!("{} at LBA {} ({})", fat.kind.name(), fat.part_lba, desc)
+            }
+            None => {
+                crate::klog!(
+                    "[storage] {} '{}' {} MiB: no mountable FAT volume",
+                    blk.driver_name(),
+                    blk.model(),
+                    blk.capacity_sectors() * 512 / (1024 * 1024)
+                );
+                String::from("no FAT volume")
+            }
+        };
+        infos.push(DiskInfo {
+            driver: blk.driver_name(),
+            model: String::from(blk.model()),
+            capacity_mib: blk.capacity_sectors() * 512 / (1024 * 1024),
+            volume,
+            mounted: false,
+        });
+        if let Some((fat, score, _)) = found {
+            if score >= 0 && best.as_ref().map_or(true, |(bs, _, _)| score > *bs) {
+                best = Some((score, i, fat));
+            }
         }
-    };
-    match mount(&mut blk) {
-        Ok(fat) => {
+    }
+    match best {
+        Some((score, i, fat)) => {
+            infos[i].mounted = true;
             crate::klog!(
-                "[fat] mounted {} at LBA {}: {} clusters, {} sectors/cluster, data LBA {}",
+                "[fat] mounted {} on {} '{}' at LBA {} (score {}): {} clusters, {} sectors/cluster, data LBA {}",
                 fat.kind.name(),
+                candidates[i].driver_name(),
+                candidates[i].model(),
                 fat.part_lba,
+                score,
                 fat.clusters,
                 fat.sec_per_clus,
                 fat.data_start
             );
+            let blk = candidates.swap_remove(i);
             unsafe {
                 *ptr::addr_of_mut!(STORAGE) = Some(Storage { blk, fat });
+                *ptr::addr_of_mut!(DISK_LIST) = infos;
             }
         }
-        Err(why) => {
-            crate::klog!("[fat] mount failed: {}", why);
-            // Keep the device around? No: without a filesystem the
-            // shell commands cannot do anything useful.
+        None => {
+            crate::klog!("[fat] no mountable FAT volume on any disk");
+            unsafe {
+                *ptr::addr_of_mut!(DISK_LIST) = infos;
+            }
         }
     }
 }
 
-fn mount(blk: &mut VirtioBlk) -> Result<Fat, &'static str> {
+/// Score a parsed volume by its root directory markers.
+fn volume_score(blk: &mut BlockDev, fat: &Fat) -> i32 {
+    let entries = match fat.list_dir(blk, 0) {
+        Ok(e) => e,
+        Err(_) => return -50,
+    };
+    let mut score = 0i32;
+    for e in &entries {
+        if e.name.eq_ignore_ascii_case("SH.ELF") {
+            score += 60;
+        } else if e.name.eq_ignore_ascii_case("README.TXT") {
+            score += 40;
+        } else if e.is_dir && e.name.eq_ignore_ascii_case("EFI") {
+            score -= 40;
+        }
+    }
+    score
+}
+
+/// GPT EFI System Partition type GUID, on-disk byte order.
+const ESP_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// Best FAT volume on one disk: (fat, score, how found).
+/// Tries GPT partitions (when a GPT header is present),
+/// a superfloppy BPB at LBA 0, and MBR partitions; every
+/// candidate's BPB is fully validated before scoring, and
+/// all on-disk lengths/offsets are bounded against the
+/// device capacity (hostile-disk rule).
+fn find_volume(blk: &mut BlockDev) -> Option<(Fat, i32, &'static str)> {
+    let capacity = blk.capacity_sectors();
+    let mut candidates: Vec<(u64, &'static str)> = Vec::new();
     let mut sector = [0u8; 512];
-    blk.read_sectors(0, 1, &mut sector)?;
-    // Superfloppy first (BPB at LBA 0, what mkdisk.py writes).
-    if let Ok(fat) = Fat::parse_bpb(&sector, 0) {
-        return Ok(fat);
+    if blk.read_sectors(0, 1, &mut sector).is_err() {
+        return None;
     }
-    // Otherwise look for an MBR partition table.
-    if sector[510] != 0x55 || sector[511] != 0xAA {
-        return Err("no FAT BPB and no MBR signature");
+    // GPT? Header at LBA 1.
+    let mut gpt = false;
+    if capacity > 2 {
+        let mut hdr = [0u8; 512];
+        if blk.read_sectors(1, 1, &mut hdr).is_ok() && &hdr[0..8] == b"EFI PART" {
+            gpt = true;
+            let entry_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+            let num_entries = rd32(&hdr, 80);
+            let entry_size = rd32(&hdr, 84);
+            if (128..=512).contains(&entry_size)
+                && num_entries > 0
+                && num_entries <= 256
+                && entry_lba >= 2
+                && entry_lba < capacity
+            {
+                let total_bytes = num_entries as u64 * entry_size as u64;
+                let sectors = total_bytes.div_ceil(512) as usize;
+                if entry_lba + sectors as u64 <= capacity && sectors <= 64 {
+                    let mut raw = alloc::vec![0u8; sectors * 512];
+                    if blk.read_sectors(entry_lba, sectors, &mut raw).is_ok() {
+                        for i in 0..num_entries as usize {
+                            let off = i * entry_size as usize;
+                            let entry = &raw[off..off + 128];
+                            if entry[0..16].iter().all(|&b| b == 0) {
+                                continue; // unused
+                            }
+                            if entry[0..16] == ESP_GUID {
+                                crate::klog!("[fat] GPT partition {} is the ESP, skipped", i);
+                                continue;
+                            }
+                            let first = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+                            let last = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+                            if first == 0 || last < first || last >= capacity {
+                                continue;
+                            }
+                            candidates.push((first, "GPT partition"));
+                        }
+                    }
+                }
+            } else {
+                crate::klog!("[fat] GPT header present but entry table out of bounds");
+            }
+        }
     }
-    for i in 0..4 {
-        let off = 446 + i * 16;
-        let ptype = sector[off + 4];
-        let lba = rd32(&sector, off + 8) as u64;
-        let count = rd32(&sector, off + 12) as u64;
-        if ptype == 0 || lba == 0 || count == 0 {
-            continue;
+    if !gpt {
+        // Superfloppy (BPB at LBA 0, what mkdisk.py writes).
+        candidates.push((0, "superfloppy"));
+        // MBR partition table.
+        if sector[510] == 0x55 && sector[511] == 0xAA {
+            for i in 0..4 {
+                let off = 446 + i * 16;
+                let ptype = sector[off + 4];
+                let lba = rd32(&sector, off + 8) as u64;
+                let count = rd32(&sector, off + 12) as u64;
+                if ptype == 0 || ptype == 0xEE || lba == 0 || count == 0 {
+                    continue;
+                }
+                if lba.checked_add(count).map_or(true, |end| end > capacity) {
+                    continue;
+                }
+                candidates.push((lba, "MBR partition"));
+            }
         }
-        if lba + count > blk.capacity_sectors {
-            continue;
-        }
+    }
+    let mut best: Option<(Fat, i32, &'static str)> = None;
+    for (lba, desc) in candidates {
         let mut bs = [0u8; 512];
         if blk.read_sectors(lba, 1, &mut bs).is_err() {
             continue;
         }
-        if let Ok(fat) = Fat::parse_bpb(&bs, lba) {
-            crate::klog!("[fat] partition {} type {:#04x} at LBA {}", i, ptype, lba);
-            return Ok(fat);
+        let fat = match Fat::parse_bpb(&bs, lba) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        // The volume must fit on the device.
+        if fat.data_start >= capacity {
+            continue;
+        }
+        let score = volume_score(blk, &fat);
+        crate::klog!(
+            "[fat] candidate {} {} at LBA {} score {}",
+            desc,
+            fat.kind.name(),
+            lba,
+            score
+        );
+        if best.as_ref().map_or(true, |(_, bs, _)| score > *bs) {
+            best = Some((fat, score, desc));
         }
     }
-    Err("no FAT partition found")
+    best
 }
 
 fn with_storage<T>(
-    f: impl FnOnce(&mut VirtioBlk, &Fat) -> FsResult<T>,
+    f: impl FnOnce(&mut BlockDev, &Fat) -> FsResult<T>,
 ) -> FsResult<T> {
     let flags = DISK_LOCK.lock();
     let result = unsafe {

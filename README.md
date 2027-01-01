@@ -1,4 +1,4 @@
-# MuseOS 0.22.0 — Rust로 만든 진짜 커널
+# MuseOS 0.23.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -45,10 +45,10 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    커널 메모리·프레임버퍼·MMIO는 supervisor 전용으로 매핑돼 있어
    링 3에서 읽으려 하면 페이지 폴트로 그 태스크만 종료됩니다.
    컨텍스트 스위치 때 CR3, TSS.RSP0, syscall 커널 스택이 함께 교체됩니다.
-6. **스토리지 (virtio-blk + FAT)**: PCI를 열거해 레거시 virtio-blk
-   디바이스를 찾고, 폴링 방식 split virtqueue로 섹터를 읽고 써서
-   (flush 포함) FAT12/16/32(LFN·서브디렉터리·MBR 파티션 지원)를
-   마운트합니다. 셸에서 `ls`/`cat`/`exec`/`rm`/`mkdir`/`sync`을 쓸 수
+6. **스토리지 (virtio-blk/AHCI/NVMe + FAT)**: PCI를 열거해 레거시
+   virtio-blk, AHCI(SATA), NVMe 디스크를 모두 찾고(전부 폴링,
+   flush 포함, 19번) 그중 하나에 FAT12/16/32(LFN·서브디렉터리·
+   슈퍼플로피/MBR/GPT 파티션 지원)를 마운트합니다. 셸에서 `ls`/`cat`/`exec`/`rm`/`mkdir`/`sync`을 쓸 수
    있고, 링 3 프로그램은 파일 시스템 콜로 직접 파일을 만들고
    쓰고 지웁니다. 쓴 내용은 디스크 이미지에 남아 재부팅 후에도
    보입니다.
@@ -406,10 +406,43 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 ![MuseOS USB HID 화면](boot-screenshot-usb.png)
 
+19. **실하드웨어 스토리지 (AHCI/NVMe)**: FAT 계층과 페이지 캐시는
+   공통 `BlockDev` 인터페이스만 보고, 그 아래 드라이버는 부팅 때
+   한 번 정해집니다. AHCI 드라이버는 PCI 클래스 0x010601
+   컨트롤러의 ABAR를 매핑해 HBA 리셋, 포트별 명령 리스트/FIS
+   설정, IDENTIFY(모델·LBA48 용량), READ/WRITE DMA EXT와
+   FLUSH CACHE EXT를 슬롯 0 하나로 폴링 실행합니다(ATAPI 포트는
+   시그니처로 걸러냅니다). NVMe 드라이버는 클래스 0x010802
+   컨트롤러를 리셋·활성화하고 admin 큐로 Identify
+   Controller/Namespace, Number of Queues, IO 큐 쌍 생성을 한 뒤
+   PRP 전송(8KiB 초과는 PRP 리스트)으로 Read/Write/Flush를
+   폴링 실행합니다. 둘 다 512바이트 논리 섹터만 지원하고,
+   32KiB DMA 바운스 버퍼를 거칩니다. 마운트 대상 선택은
+   결정적입니다: virtio-blk → NVMe → AHCI 순으로 후보를 모으고,
+   각 디스크의 FAT 볼륨(슈퍼플로피/MBR/GPT 파티션)을 루트
+   디렉터리 마커로 점수 매겨(SH.ELF +60, README.TXT +40,
+   EFI 디렉터리 -40) 가장 높은 볼륨을 마운트합니다. GPT의 EFI
+   System Partition은 아예 마운트하지 않고, 음수 점수 볼륨
+   (ESP 닮은 것)도 마운트하지 않습니다 — 부팅 ESP 자체가 FAT
+   볼륨이라 같은 AHCI 컨트롤러에 데이터 디스크와 함께 있어도
+   데이터 디스크가 이깁니다. 마커 없는 평범한 FAT 데이터
+   디스크는 0점으로 마운트됩니다. 셸 `disks` 명령이 찾은
+   디스크 전부(드라이버·모델·용량·볼륨·마운트 여부)를
+   보여줍니다. `make run DISK=ahci|nvme|virtio|none`으로 데이터
+   디스크 연결 방식을 고를 수 있습니다(기본 virtio).
+   한계: 전부 폴링(인터럽트 없음), AHCI는 NCQ 없이 슬롯 1개,
+   NVMe는 IO 큐 1쌍·네임스페이스 1번만, TRIM/DSM 없음,
+   512바이트 섹터만(4K 네이티브 디스크는 건너뜀), 마운트되는
+   볼륨은 하나뿐이고 나머지 디스크는 목록에만 나옵니다.
+   실하드웨어에서는 아직 검증하지 못했습니다(QEMU/TCG만).
+
+![MuseOS 스토리지 화면](boot-screenshot-storage.png)
+
 ## 명령어
 
 `help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계+캐시 카운터)
 `cache`(페이지 캐시·폴트 카운터) `usb`(xHCI 컨트롤러·USB HID 디바이스·리포트 카운터, 별칭 `lsusb`)
+`disks`(블록 디바이스 목록: virtio-blk/AHCI/NVMe 드라이버·모델·용량·볼륨·마운트 여부)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
 `ps`(태스크 목록: TGID·PGID·상태(stopped 포함)·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
@@ -469,8 +502,11 @@ SMP 확인법: 부팅 로그에 `[smp] cpu1 online ...`부터
 찍습니다. 단일 코어로는 `SMP=1 make run`입니다.
 
 스토리지 확인법: `make run`이 데이터 디스크(`disk.img`, FAT16)를
-virtio-blk로 붙여 부팅합니다. 배너에 디스크 용량과 마운트된 FAT이
-찍히고, `ls`로 HELLO.ELF/FILEDEMO.ELF/README.TXT/long-name.txt(LFN)/BIN을,
+virtio-blk로 붙여 부팅합니다. `DISK=ahci make run`이면 AHCI(SATA),
+`DISK=nvme make run`이면 NVMe로 같은 디스크를 붙입니다. 배너에
+드라이버·모델·용량과 마운트된 FAT이 찍히고, `disks`로 찾은
+디스크 전부(부팅 ESP 포함)와 마운트된 볼륨을 확인할 수 있습니다.
+`ls`로 HELLO.ELF/FILEDEMO.ELF/README.TXT/long-name.txt(LFN)/BIN을,
 `cat README.TXT`로 파일 내용을, `exec HELLO.ELF`나
 `exec BIN/HELLO.ELF`로 디스크에서 읽은 ELF 실행을 확인할 수
 있습니다. 없는 파일이나 텍스트 파일 exec는 오류로 거부됩니다.
@@ -698,7 +734,7 @@ CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
 wait4(WNOHANG/WUNTRACED/WCONTINUED, Linux 상태 인코딩:
 종료 코드<<8, 시그널 사망은 sig, 정지 (sig<<8)|0x7f, 재개
-0xffff), uname("MuseOS 0.22.0"),
+0xffff), uname("MuseOS 0.23.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -729,7 +765,7 @@ cfmakeraw 수준 플래그, VMIN/VTIME, tcflush/tcdrain/tcsendbreak가
 없을 때)나 TIOCSCTTY로 획득합니다.
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.22, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.23, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
@@ -808,7 +844,9 @@ make userland # 유저랜드 ELF(hello/filedemo/sh/tools + C/musl)만 빌드
 make c-userland # C + musl 데모만 빌드 (Linux x86_64 + gcc 필요)
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
-make run      # QEMU + UEFI 부팅 (virtio-blk + virtio-net + xHCI/USB HID, 기본 -smp 4)
+make run      # QEMU + UEFI 부팅 (데이터 디스크 virtio-blk + virtio-net + xHCI/USB HID, 기본 -smp 4)
+DISK=ahci make run # 데이터 디스크를 AHCI(SATA)로 연결
+DISK=nvme make run # 데이터 디스크를 NVMe로 연결 (DISK=none이면 데이터 디스크 없음)
 SMP=1 make run    # 단일 코어 부팅
 NET=none make run # NIC 없이 부팅
 USB=only make run # PS/2 컨트롤러 제거(i8042=off), USB 키보드/마우스만
@@ -858,6 +896,8 @@ Linux는 kvm, Intel Mac은 hvf).
 메뉴에서 선택해 실행할 수 있습니다 (Secure Boot는 꺼야 할 수 있음).
 PS/2가 없는 기계에서는 xHCI 루트 포트에 직접 붙은 USB
 키보드/마우스로 입력할 수 있습니다(허브 경유는 아직 안 됨).
+FAT 데이터 디스크는 virtio 없이 AHCI(SATA)나 NVMe 디스크의
+슈퍼플로피/MBR/GPT 파티션에서도 마운트됩니다(19번).
 실하드웨어에서는 아직 검증하지 못했습니다(QEMU/TCG만).
 
 ## 소스 구조
@@ -871,9 +911,11 @@ PS/2가 없는 기계에서는 xHCI 루트 포트에 직접 붙은 USB
   SMP 스케줄러, 유저 모드(CPU별 syscall 진입 스텁, 프로세스별
   페이지 테이블, ELF 매핑, brk/mmap, 내장 링 3 프로그램)
 - `src/elf.rs` — ELF64 파서/검증 (매핑은 kernel.rs)
-- `src/storage.rs` — PCI 열거, 레거시 virtio-blk 드라이버(폴링,
-  읽기/쓰기/flush), FAT12/16/32 파서+라이터 (LFN 읽기, 서브디렉터리,
-  MBR 파티션, 클러스터 할당/해제, 파일 생성·성장·삭제, mkdir)
+- `src/storage.rs` — PCI 열거, BlockDev 추상화 아래 레거시
+  virtio-blk·AHCI·NVMe 드라이버(전부 폴링, 읽기/쓰기/flush),
+  디스크 선택(볼륨 스코어링), FAT12/16/32 파서+라이터 (LFN 읽기,
+  서브디렉터리, 슈퍼플로피/MBR/GPT 파티션, 클러스터 할당/해제,
+  파일 생성·성장·삭제, mkdir)
 - `src/net.rs` — 레거시 virtio-net 드라이버(폴링 RX/TX virtqueue),
   Ethernet/ARP/IPv4/ICMP, DHCP, UDP/DNS, TCP 클라이언트/서버,
   소켓 테이블과 체크섬/드롭 카운터
