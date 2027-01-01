@@ -106,7 +106,7 @@ static XHCI_BAR: AtomicU64 = AtomicU64::new(0);
 /// (hubs recursively). Called during kernel bring-up, before
 /// init_storage, so USB disks are mount candidates.
 fn probe_xhci() -> Option<u64> {
-    for bus in 0..=7u8 {
+    for bus in 0..=255u8 {
         for dev in 0..32u8 {
             let id0 = pci_read32(bus, dev, 0, 0);
             if id0 == 0xFFFF_FFFF {
@@ -369,8 +369,13 @@ fn usb_delay_ms(state: &UsbState, ms: u64) {
         return;
     }
     let deadline = ticks() + ms.div_ceil(10);
+    // TSC bound as well (0.25.0): if PIT IRQ0 never delivers on
+    // real hardware (legacy-free board, PIC masked by firmware
+    // state), ticks() stalls and a bare hlt loop would hang
+    // boot forever inside xHCI bring-up.
+    let tsc_deadline = crate::kernel::deadline_ms(ms.max(10) * 4);
     sti();
-    while ticks() < deadline {
+    while ticks() < deadline && !crate::kernel::deadline_passed(tsc_deadline) {
         hlt();
     }
     cli();
@@ -914,22 +919,31 @@ fn xhci_init(bar: u64, st: &mut UsbState) -> bool {
     if st.max_ports as usize > MAX_PORTS {
         st.max_ports = MAX_PORTS as u8;
     }
+    // The initial map_mmio covered 64 KiB; doorbell/runtime/port
+    // registers can sit beyond it on real controllers (0.25.0).
+    let need = (st.db + (st.max_slots as u64 + 1) * 4)
+        .max(st.rt + 0x20 + 0x20)
+        .max(st.op + OP_PORTS + st.max_ports as u64 * 0x10);
+    if need > 0x1_0000 && !map_mmio(bar, need) {
+        crate::klog!("[usb] cannot map xHCI registers up to {:#x}", need);
+        return false;
+    }
 
     claim_ownership(st, hcc1);
 
     // Stop, then reset. Bounded waits: a wedged controller must
     // not hang the thread forever (it just disables USB).
     st.set_reg(st.op + OP_USBCMD, 0);
-    if !wait_reg(st, st.op + OP_USBSTS, USBSTS_HCH, USBSTS_HCH, 100) {
+    if !wait_reg(st, st.op + OP_USBSTS, USBSTS_HCH, USBSTS_HCH, 200) {
         crate::klog!("[usb] xHCI did not halt");
         return false;
     }
     st.set_reg(st.op + OP_USBCMD, USBCMD_HCRST);
-    if !wait_reg(st, st.op + OP_USBCMD, USBCMD_HCRST, 0, 100) {
+    if !wait_reg(st, st.op + OP_USBCMD, USBCMD_HCRST, 0, 200) {
         crate::klog!("[usb] xHCI reset did not complete");
         return false;
     }
-    if !wait_reg(st, st.op + OP_USBSTS, USBSTS_CNR, 0, 100) {
+    if !wait_reg(st, st.op + OP_USBSTS, USBSTS_CNR, 0, 200) {
         crate::klog!("[usb] xHCI stuck in Controller Not Ready");
         return false;
     }

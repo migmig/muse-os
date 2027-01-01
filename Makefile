@@ -5,6 +5,7 @@
 #   make userland 유저랜드 ELF만 빌드
 #   make img      muse-os.img (FAT16 ESP) 생성
 #   make disk     disk.img (FAT16 데이터 디스크, HELLO/FILEDEMO/SH/도구 ELF 포함) 생성
+#   make usb-img  muse-os-usb.img (GPT: ESP+데이터, 실기기 USB 스틱용, 0.25.0)
 #   make run      QEMU + UEFI 펌웨어(OVMF/edk2)로 부팅 (데이터 디스크 포함)
 #   make clean    빌드 산출물 삭제 (musl 캐시는 clean-musl)
 #   make help     도움말
@@ -37,6 +38,8 @@ EFI_SRC := target/$(TARGET)/release/muse-os.efi
 EFI     := BOOTX64.EFI
 IMG     := muse-os.img
 DISK_IMG := disk.img
+USB_IMG := muse-os-usb.img
+comma := ,
 VARS    := .ovmf-vars.fd
 MEM     ?= 256M
 # QEMU user networking (slirp): guest 10.0.2.15/24 via DHCP,
@@ -70,7 +73,7 @@ UNAME_M := $(shell uname -m)
 # rustup으로 설치한 cargo가 PATH에 없을 수 있다 (특히 macOS 새 셸)
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: all build img disk run clean clean-musl help check-rust check-python userland c-userland
+.PHONY: all build img disk usb-img run clean clean-musl help check-rust check-python userland c-userland
 
 all: img disk
 
@@ -120,6 +123,14 @@ $(IMG): $(EFI) tools/mkesp.py | check-python
 	$(PYTHON) tools/mkesp.py $(EFI) $(IMG)
 
 disk: $(DISK_IMG)
+
+# 실기기 USB 스틱 이미지 (0.25.0): GPT에 ESP 파티션(muse-os.img)과
+# 데이터 파티션(disk.img)을 함께 넣는다. 쓰는 법은
+# docs/REAL-HARDWARE.md 참고 (스틱 전체가 덮어써진다).
+usb-img: $(USB_IMG)
+
+$(USB_IMG): $(IMG) $(DISK_IMG) tools/mkusb.py | check-python
+	$(PYTHON) tools/mkusb.py $(IMG) $(DISK_IMG) $(USB_IMG)
 
 $(DISK_IMG): $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) tools/mkdisk.py | check-python
 	@args=""; \
@@ -250,7 +261,7 @@ run: $(IMG) $(DISK_IMG)
 	esac; \
 	echo "QEMU: accel=$$accel smp=$(SMP) disk=$(DISK) usb=$(USB) firmware=$$code"; \
 	exec qemu-system-x86_64 \
-		-machine q35$(if $(filter only hub-only,$(USB)),,i8042=off) -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
+		-machine q35$(if $(filter only hub-only,$(USB)),$(comma)i8042=off) -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
 		$$drives \
 		-drive format=raw,file=$(IMG) \
 		$(if $(filter none,$(DISK)),,-drive if=none,format=raw,file=$(DISK_IMG),id=musedisk) \
@@ -267,7 +278,7 @@ clean:
 	(cd userland/filedemo && cargo clean) 2>/dev/null || rm -rf userland/filedemo/target
 	(cd userland/sh && cargo clean) 2>/dev/null || rm -rf userland/sh/target
 	(cd userland/tools && cargo clean) 2>/dev/null || rm -rf userland/tools/target
-	rm -f $(EFI) $(IMG) $(DISK_IMG) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) userland/c/libfoo.so userland/c/libbar.so
+	rm -f $(EFI) $(IMG) $(DISK_IMG) $(USB_IMG) $(VARS) $(HELLO_ELF) $(FILEDEMO_ELF) $(SH_ELF) $(TOOLS_ELF) $(C_ELFS) userland/c/libfoo.so userland/c/libbar.so
 
 clean-musl:
 	rm -rf userland/c/.musl
@@ -280,6 +291,7 @@ help:
 	@echo "  make c-userland C + musl 데모만 빌드 (Linux x86_64 + gcc, musl 다운로드)" 
 	@echo "  make img      muse-os.img (FAT16 ESP) 생성"
 	@echo "  make disk     disk.img (FAT16 데이터 디스크) 생성"
+	@echo "  make usb-img  muse-os-usb.img (GPT ESP+데이터, 실기기 USB 스틱용; docs/REAL-HARDWARE.md)"
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 + virtio-net user 네트워크)"
 	@echo "                NET=none make run  # NIC 없이 부팅"
 	@echo "                SMP=1 make run     # 단일 코어 부팅 (기본 SMP=4)"

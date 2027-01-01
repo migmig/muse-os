@@ -1,4 +1,4 @@
-//! MuseOS 0.24.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.25.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -87,7 +87,7 @@ struct BootServices {
         *mut usize, *mut u8, *mut usize, *mut usize, *mut u32,
     ) -> EfiStatus,
     allocate_pool: *const c_void,
-    free_pool: *const c_void,
+    free_pool: extern "efiapi" fn(*mut c_void) -> EfiStatus,
     create_event: *const c_void,
     set_timer: *const c_void,
     wait_for_event: *const c_void,
@@ -738,7 +738,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.24.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.25.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -755,7 +755,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.24.0", COL_CYAN),
+        ("MuseOS 0.25.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1251,6 +1251,89 @@ fn redraw_terminal(s: &Screen) {
 // GOP initialisation
 // ---------------------------------------------------------------------------
 
+/// Validate the GOP's current mode and build a Screen from it.
+/// None for blt-only, bogus masks, an undersized framebuffer, or
+/// geometry too small for the desktop.
+unsafe fn screen_from_current_mode(gop: *mut GraphicsOutput) -> Option<Screen> {
+    let mode = (*gop).mode;
+    if mode.is_null() || (*mode).info.is_null() {
+        return None;
+    }
+    let info = *(*mode).info;
+    if info.pixel_format > 2 || (*mode).frame_buffer_base == 0 {
+        return None;
+    }
+    if info.pixel_format == 2 {
+        let [rm, gm, bm, _] = info.pixel_information;
+        if (rm | gm | bm) == 0 || (rm & gm) != 0 || (rm & bm) != 0 || (gm & bm) != 0 {
+            return None;
+        }
+    }
+    let (w, h) = (info.horizontal_resolution, info.vertical_resolution);
+    if w < 320 || h < 240 {
+        return None;
+    }
+    let stride = if info.pixels_per_scan_line >= w {
+        info.pixels_per_scan_line
+    } else {
+        w
+    };
+    let fb_size = (*mode).frame_buffer_size;
+    let required_fb = (stride as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4));
+    match required_fb {
+        Some(need) if fb_size >= need => {}
+        _ => return None,
+    }
+    // 0.25.0: scale follows the panel — 4K laptop panels get 4,
+    // small/old panels get 1 so the terminal still fits.
+    let scale = if w >= 3200 {
+        4
+    } else if w >= 1600 {
+        3
+    } else if w >= 1100 {
+        2
+    } else {
+        1
+    };
+    let win_x = w / 12;
+    let win_y = h / 12;
+    let win_w = w.checked_sub(2 * win_x)?;
+    let win_h = h
+        .checked_sub(win_y)?
+        .checked_sub(16 * scale)?
+        .checked_sub(h / 16)?; // leave room for taskbar
+    let title_h = 18 * scale;
+    let term_w = win_w.checked_sub(28 * scale)?;
+    let term_h = win_h.checked_sub(title_h)?.checked_sub(20 * scale)?;
+    if term_w < 6 * scale || term_h < 9 * scale {
+        return None;
+    }
+    let cols = core::cmp::min(term_w / (6 * scale), MAX_COLS as u32);
+    let rows = core::cmp::min(term_h / (9 * scale), MAX_ROWS as u32);
+    Some(Screen {
+        fb: (*mode).frame_buffer_base as *mut u32,
+        width: w,
+        height: h,
+        stride,
+        pixel_format: info.pixel_format,
+        masks: info.pixel_information,
+        scale,
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        term_w,
+        term_h,
+        cols,
+        rows,
+        fb_size,
+        mode_number: (*mode).mode,
+        max_mode: (*mode).max_mode,
+    })
+}
+
 fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
     unsafe {
         let bs = (*st).boot_services;
@@ -1270,10 +1353,18 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
         let max_mode = (*mode).max_mode;
         let current = (*mode).mode;
 
-        // Pick the largest mode that fits in 1920x1080 (preferring area),
-        // skipping blt-only modes we cannot draw into directly.
-        let mut best: Option<(u32, u32, u32)> = None; // (mode, w, h)
-        for m in 0..max_mode {
+        // Candidate modes with a linear framebuffer. Preference
+        // (0.25.0): largest mode that fits 1920x1080 first; if
+        // the panel only offers bigger modes (2560x1440 / 4K
+        // laptops), the smallest of those — previously such
+        // machines kept whatever mode firmware left, even a
+        // blt-only or unusable one, and lost the display.
+        // MaxMode is the highest mode index on some firmware and
+        // the mode count on others; querying one past the end
+        // just fails and is skipped.
+        let mut cand: [(u32, u32, u32); 64] = [(0, 0, 0); 64]; // (mode, w, h)
+        let mut ncand = 0usize;
+        for m in 0..=max_mode.min(255) {
             let mut size: usize = 0;
             let mut info: *mut GopModeInfo = ptr::null_mut();
             let st_q = ((*gop).query_mode)(gop, m, &mut size, &mut info);
@@ -1281,104 +1372,48 @@ fn init_graphics(st: *mut SystemTable) -> Option<Screen> {
                 continue;
             }
             let inf = *info;
-            if inf.pixel_format == 3 {
-                continue; // PixelBltOnly: no linear framebuffer
+            let _ = ((*bs).free_pool)(info as *mut c_void);
+            if inf.pixel_format > 2 {
+                continue; // PixelBltOnly / unknown: no linear fb
             }
             let (w, h) = (inf.horizontal_resolution, inf.vertical_resolution);
-            if w == 0 || h == 0 || w > 1920 || h > 1080 {
+            if w < 320 || h < 240 {
                 continue;
             }
-            let better = match best {
-                None => true,
-                Some((_, bw, bh)) => (w as u64 * h as u64) > (bw as u64 * bh as u64),
-            };
-            if better {
-                best = Some((m, w, h));
+            if ncand < cand.len() {
+                cand[ncand] = (m, w, h);
+                ncand += 1;
             }
         }
-
-        if let Some((m, _, _)) = best {
-            if m != current {
-                // If SetMode fails we simply keep the firmware's mode.
-                let _ = ((*gop).set_mode)(gop, m);
+        // Sort by preference key: fits-1080p group first (area
+        // descending), then larger modes (area ascending).
+        let key = |w: u32, h: u32| -> (u8, i64) {
+            let area = w as i64 * h as i64;
+            if w <= 1920 && h <= 1080 {
+                (0, -area)
+            } else {
+                (1, area)
             }
-        }
-
-        // Re-read the (possibly new) current mode.
-        let mode = (*gop).mode;
-        if mode.is_null() || (*mode).info.is_null() {
-            return None;
-        }
-        let info = *(*mode).info;
-        if info.pixel_format > 2 || (*mode).frame_buffer_base == 0 {
-            return None;
-        }
-        // For PixelBitMask, ensure masks are non-empty, non-overlapping RGB.
-        if info.pixel_format == 2 {
-            let [rm, gm, bm, _] = info.pixel_information;
-            if (rm | gm | bm) == 0
-                || (rm & gm) != 0
-                || (rm & bm) != 0
-                || (gm & bm) != 0
-            {
-                return None;
-            }
-        }
-        let (w, h) = (info.horizontal_resolution, info.vertical_resolution);
-        if w < 320 || h < 240 {
-            return None;
-        }
-        let stride = if info.pixels_per_scan_line >= w {
-            info.pixels_per_scan_line
-        } else {
-            w
         };
-        let fb_size = (*mode).frame_buffer_size;
-        let required_fb = (stride as usize)
-            .checked_mul(h as usize)
-            .and_then(|px| px.checked_mul(4));
-        match required_fb {
-            Some(need) if fb_size >= need => {}
-            _ => return None,
+        for i in 0..ncand {
+            for j in i + 1..ncand {
+                if key(cand[j].1, cand[j].2) < key(cand[i].1, cand[i].2) {
+                    cand.swap(i, j);
+                }
+            }
         }
-
-        let scale = if w >= 1600 { 3 } else { 2 };
-        let win_x = w / 12;
-        let win_y = h / 12;
-        let win_w = w.checked_sub(2 * win_x)?;
-        let win_h = h
-            .checked_sub(win_y)?
-            .checked_sub(16 * scale)?
-            .checked_sub(h / 16)?; // leave room for taskbar
-        let title_h = 18 * scale;
-        let term_w = win_w.checked_sub(28 * scale)?;
-        let term_h = win_h.checked_sub(title_h)?.checked_sub(20 * scale)?;
-        if term_w < 6 * scale || term_h < 9 * scale {
-            return None;
+        // Try candidates in order; a SetMode failure or an
+        // invalid resulting mode falls through to the next, and
+        // finally to whatever mode firmware left us in.
+        for &(m, _, _) in &cand[..ncand] {
+            if m != current && ((*gop).set_mode)(gop, m) != EFI_SUCCESS {
+                continue;
+            }
+            if let Some(scr) = screen_from_current_mode(gop) {
+                return Some(scr);
+            }
         }
-        let cols = core::cmp::min(term_w / (6 * scale), MAX_COLS as u32);
-        let rows = core::cmp::min(term_h / (9 * scale), MAX_ROWS as u32);
-
-        Some(Screen {
-            fb: (*mode).frame_buffer_base as *mut u32,
-            width: w,
-            height: h,
-            stride,
-            pixel_format: info.pixel_format,
-            masks: info.pixel_information,
-            scale,
-            win_x,
-            win_y,
-            win_w,
-            win_h,
-            term_w,
-            term_h,
-            cols,
-            rows,
-            fb_size,
-            mode_number: (*mode).mode,
-            max_mode,
-        })
+        screen_from_current_mode(gop)
     }
 }
 
@@ -1681,7 +1716,76 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
         let _ = text;
         line(&s, y, text2, COL_YELLOW);
         y += 14 * scale;
-        line(&s, y, "System halted. See serial log for register dump.", COL_WHITE);
+        line(&s, y, "System halted. Boot log tail (also: dmesg / serial):", COL_WHITE);
+        // Last boot-log lines (0.25.0): on real hardware this
+        // screen may be the only diagnostic available.
+        let mut log = [0u8; 4096];
+        let n = kernel::boot_log_snapshot(&mut log);
+        let text = &log[..n];
+        // Collect line starts, draw the last ones that fit.
+        let max_lines = ((s.height.saturating_sub(y + 14 * scale)) / (11 * scale)).max(1) as usize;
+        let mut starts = [0usize; 64];
+        let mut nstarts = 1usize; // starts[0] = 0
+        for i in 0..n {
+            if text[i] == b'\n' && i + 1 < n {
+                if nstarts < starts.len() {
+                    starts[nstarts] = i + 1;
+                    nstarts += 1;
+                } else {
+                    starts.copy_within(1.., 0);
+                    starts[starts.len() - 1] = i + 1;
+                }
+            }
+        }
+        let show = nstarts.min(max_lines);
+        for k in 0..show {
+            let st = starts[nstarts - show + k];
+            let mut en = st;
+            while en < n && text[en] != b'\n' && en - st < 110 {
+                en += 1;
+            }
+            let mut line_buf = [0u8; 110];
+            let mut m = 0usize;
+            for &b in &text[st..en] {
+                if (0x20..0x7F).contains(&b) {
+                    line_buf[m] = b;
+                    m += 1;
+                }
+            }
+            y += 11 * scale;
+            if let Ok(t) = core::str::from_utf8(&line_buf[..m]) {
+                line(&s, y, t, COL_CYAN);
+            }
+        }
+    }
+}
+
+/// Shell `dmesg`: print the boot log ring (0.25.0). On real
+/// hardware without a serial port this is how the user reads
+/// what the drivers found — and what to photograph for a bug
+/// report (see docs/REAL-HARDWARE.md).
+fn print_dmesg() {
+    let mut log = [0u8; 16384];
+    let n = kernel::boot_log_snapshot(&mut log);
+    let mut start = 0usize;
+    while start < n {
+        let mut en = start;
+        while en < n && log[en] != b'\n' {
+            en += 1;
+        }
+        let mut buf = [0u8; 200];
+        let mut m = 0usize;
+        for &b in &log[start..en.min(start + 199)] {
+            if (0x20..0x7F).contains(&b) {
+                buf[m] = b;
+                m += 1;
+            }
+        }
+        if let Ok(t) = core::str::from_utf8(&buf[..m]) {
+            print(t);
+            print("\n");
+        }
+        start = en + 1;
     }
 }
 
@@ -1691,7 +1795,7 @@ pub(crate) fn fatal_screen(vector: u64, name: &str, error: u64, rip: u64, cr2: u
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.24.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.25.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -1775,6 +1879,7 @@ fn print_help() {
     print("  version         print version\n");
     print("  info            graphics / kernel information\n");
     print("  mem             memory map + frame allocator stats\n");
+    print("  dmesg           boot log (drivers found, warnings)\n");
     print("  cache           page cache + demand paging counters\n");
     print("  heap            heap stats + alloc demo (Vec/Box/String)\n");
     print("  uptime          ticks + uptime (APIC timer, PIT fallback)\n");
@@ -1850,6 +1955,12 @@ fn print_info() {
         }
         None => print("Display : none (GOP unavailable), serial console\n"),
     }
+    print("Serial  : ");
+    print(if kernel::serial_present() {
+        "COM1 present (boot log mirrored; also 'dmesg')\n"
+    } else {
+        "no COM1 UART (boot log in memory only; try 'dmesg')\n"
+    });
     print("Kernel  : Rust no_std, zero external crates, ExitBootServices done\n");
     print("CPU     : own GDT+TSS(IST1) per CPU, IDT exceptions, ");
     print_u64(kernel::online_cpus() as u64);
@@ -2751,8 +2862,9 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.24.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.25.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
+        "dmesg" => print_dmesg(),
         "mem" => print_mem(),
         "cache" => print_cache(),
         "usb" | "lsusb" => print_usb(),
@@ -3173,12 +3285,21 @@ fn run_command(line: &str) {
 // Loader phase: GOP + RSDP + memory map, then ExitBootServices
 // ---------------------------------------------------------------------------
 
-static mut MEMMAP_BUF: [u8; 65536] = [0; 65536];
+/// 256 KiB (0.25.0): real firmware maps with hundreds of
+/// descriptors overflowed the old 64 KiB buffer, and
+/// GetMemoryMap then fails with BUFFER_TOO_SMALL at boot.
+static mut MEMMAP_BUF: [u8; 262144] = [0; 262144];
 
 fn find_rsdp(st: *mut SystemTable) -> u64 {
     unsafe {
-        let n = (*st).number_of_table_entries;
+        // Bound the walk (0.25.0): a corrupt/absurd entry count
+        // must not run off into unmapped memory before we even
+        // exit boot services.
+        let n = (*st).number_of_table_entries.min(1024);
         let tables = (*st).configuration_table;
+        if tables.is_null() {
+            return 0;
+        }
         let mut fallback = 0u64;
         for i in 0..n {
             let t = &*tables.add(i);
@@ -3219,7 +3340,7 @@ fn exit_boot_services(
     }
     const MAX_EBS_RETRIES: usize = 8;
     for _ in 0..MAX_EBS_RETRIES {
-        let mut size: usize = 65536;
+        let mut size: usize = 262144;
         let mut map_key: usize = 0;
         let mut desc_size: usize = 0;
         let mut desc_version: u32 = 0;
@@ -3301,7 +3422,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.24.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.25.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
@@ -3321,11 +3442,22 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
         None => klog!("[loader] WARNING: GOP unavailable, serial-only shell"),
     }
 
+    // Early screen progress (0.25.0): on real hardware there is
+    // usually no serial port, so paint each loader stage; if
+    // boot hangs, the last line on screen says where.
+    if let Some(scr) = gfx() {
+        scr.fill_rect(0, 0, scr.width, scr.height, 0x0A0F1E);
+        scr.draw_text(24, 24, "MuseOS 0.25.0 loader", COL_CYAN, scr.scale);
+        scr.draw_text(24, 24 + 14 * scr.scale, "GOP ok, locating ACPI RSDP...", COL_WHITE, scr.scale);
+    }
     let rsdp = find_rsdp(st);
     unsafe {
         *ptr::addr_of_mut!(SAVED_RSDP) = rsdp;
     }
     klog!("[loader] ACPI RSDP at {:#x}", rsdp);
+    if let Some(scr) = gfx() {
+        scr.draw_text(24, 24 + 28 * scr.scale, "Exiting boot services, starting kernel...", COL_WHITE, scr.scale);
+    }
     klog!("[loader] calling ExitBootServices...");
 
     let (mut info, dropped_regions) = exit_boot_services(image_handle, st);

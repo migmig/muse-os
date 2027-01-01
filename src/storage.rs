@@ -232,16 +232,15 @@ impl VirtioBlk {
         }
         self.set_reg16(0x10, 0); // QUEUE_NOTIFY, queue 0
 
-        // Poll the used ring (bounded: a wedged device errors out).
-        let mut spins = 0u64;
+        // Poll the used ring (wall-clock bounded, 0.25.0).
+        let deadline = crate::kernel::deadline_ms(5_000);
         loop {
             let used_idx = unsafe { ptr::read_volatile(phys_to_virt(self.used + 2) as *const u16) };
             if used_idx != self.used_idx {
                 self.used_idx = used_idx;
                 break;
             }
-            spins += 1;
-            if spins > 200_000_000 {
+            if crate::kernel::deadline_passed(deadline) {
                 return Err("virtio-blk timeout");
             }
             core::hint::spin_loop();
@@ -366,7 +365,7 @@ fn virtio_blk_init(bus: u8, dev: u8, func: u8) -> Result<VirtioBlk, &'static str
 /// Scan PCI for a legacy virtio-blk device.
 fn find_virtio_blk() -> Option<VirtioBlk> {
     let mut modern_seen = false;
-    for bus in 0..=7u8 {
+    for bus in 0..=255u8 {
         for dev in 0..32u8 {
             let id0 = pci_read32(bus, dev, 0, 0);
             if id0 == 0xFFFF_FFFF {
@@ -539,9 +538,11 @@ fn trim_model(raw: &[u8]) -> String {
     s
 }
 
-/// Visit every PCI function (buses 0..=7, multifunction aware).
+/// Visit every PCI function (all 256 buses, multifunction
+/// aware; 0.25.0 — real machines assign bridge bus numbers
+/// well above 7, and CF8 config access reaches them all).
 fn pci_scan(mut f: impl FnMut(u8, u8, u8, u32)) {
-    for bus in 0..=7u8 {
+    for bus in 0..=255u8 {
         for dev in 0..32u8 {
             let id0 = pci_read32(bus, dev, 0, 0);
             if id0 == 0xFFFF_FFFF {
@@ -609,18 +610,25 @@ impl Mmio {
     }
 }
 
-/// Bounded spin wait; false on timeout. The bound is generous
-/// (TCG is slow) but finite, so a wedged device errors out
-/// instead of hanging the kernel.
-fn spin_until(mut cond: impl FnMut() -> bool) -> bool {
-    let mut spins = 0u64;
+/// Bounded spin wait; false on timeout. Wall-clock based
+/// (0.25.0, TSC deadline): a spin count that is generous under
+/// TCG can be under a second on a fast real CPU — too short
+/// for link training or a spinning disk — while the same count
+/// under TCG stalls boot. Default budget is 5 s, which covers
+/// AHCI COMRESET/link-up and NVMe enable on real hardware and
+/// still errors out instead of hanging on a wedged device.
+fn spin_until(cond: impl FnMut() -> bool) -> bool {
+    spin_until_ms(5_000, cond)
+}
+
+fn spin_until_ms(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = crate::kernel::deadline_ms(ms);
     loop {
         if cond() {
             return true;
         }
-        spins += 1;
-        if spins > 200_000_000 {
-            return false;
+        if crate::kernel::deadline_passed(deadline) {
+            return cond();
         }
         core::hint::spin_loop();
     }
@@ -708,6 +716,8 @@ impl AhciDisk {
         }
         self.pw32(0x38, 1); // PxCI: issue slot 0
         if !spin_until(|| self.pr32(0x38) & 1 == 0) {
+            crate::klog!("[ahci] cmd {:#04x} lba {} timeout, recovering port", ata_cmd, lba);
+            self.recover();
             return Err("ahci command timeout");
         }
         fence(Ordering::SeqCst);
@@ -716,12 +726,40 @@ impl AhciDisk {
         self.pw32(0x10, is); // clear what we saw
         if is & (1 << 30) != 0 || tfd & 1 != 0 {
             crate::klog!(
-                "[ahci] cmd {:#04x} lba {} failed: PxIS={:#x} PxTFD={:#x}",
+                "[ahci] cmd {:#04x} lba {} failed: PxIS={:#x} PxTFD={:#x}, recovering port",
                 ata_cmd, lba, is, tfd
             );
+            self.recover();
             return Err("ahci I/O error");
         }
         Ok(())
+    }
+
+    /// Port recovery after a timeout/error (0.25.0): stop the
+    /// engine, COMRESET the link (PxSCTL.DET=1 for ~1 ms),
+    /// clear errors, restart. Without this a single wedged
+    /// command leaves PxCI/PxTFD stuck and every later I/O
+    /// fails the same way on real hardware. Best-effort: the
+    /// caller already returns the original error either way.
+    fn recover(&mut self) {
+        if !ahci_port_stop(&self.abar, self.port) {
+            return;
+        }
+        self.pw32(0x2C, 1); // PxSCTL: DET=1 (COMRESET)
+        let deadline = crate::kernel::deadline_ms(2);
+        while !crate::kernel::deadline_passed(deadline) {
+            core::hint::spin_loop();
+        }
+        self.pw32(0x2C, 0); // DET=0: link re-init
+        let _ = spin_until_ms(2_000, || self.pr32(0x28) & 0xF == 3); // PxSSTS DET=3
+        self.pw32(0x30, 0xFFFF_FFFF); // PxSERR clear
+        self.pw32(0x10, 0xFFFF_FFFF); // PxIS clear
+        let mut cmd = self.pr32(0x18);
+        cmd |= (1 << 1) | (1 << 2) | (1 << 4); // SUD | POD | FRE
+        self.pw32(0x18, cmd);
+        cmd |= 1; // ST
+        self.pw32(0x18, cmd);
+        let _ = spin_until_ms(2_000, || self.pr32(0x20) & 0x88 == 0);
     }
 
     fn read_sectors(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), &'static str> {
@@ -832,9 +870,28 @@ fn ahci_probe(bus: u8, dev: u8, func: u8) -> Vec<BlockDev> {
             continue;
         }
         let base = 0x100 + port as u64 * 0x80;
-        let ssts = abar.r32(base + 0x28);
+        let mut ssts = abar.r32(base + 0x28);
         if ssts & 0xF != 3 {
-            continue; // no device / no PHY communication
+            // 0.25.0: a drive that spun down or a link the
+            // firmware left in a partial/slumber state may need
+            // a COMRESET before DET reports communication.
+            // Only when something is detected (DET=1) — an
+            // empty port (DET=0) stays skipped, no 2 s stalls
+            // per empty port at boot.
+            if ssts & 0xF == 1 {
+                abar.w32(base + 0x2C, 1);
+                let deadline = crate::kernel::deadline_ms(2);
+                while !crate::kernel::deadline_passed(deadline) {
+                    core::hint::spin_loop();
+                }
+                abar.w32(base + 0x2C, 0);
+                let _ = spin_until_ms(2_000, || abar.r32(base + 0x28) & 0xF == 3);
+                abar.w32(base + 0x30, 0xFFFF_FFFF);
+                ssts = abar.r32(base + 0x28);
+            }
+            if ssts & 0xF != 3 {
+                continue; // no device / no PHY communication
+            }
         }
         if !ahci_port_stop(&abar, port) {
             crate::klog!("[ahci] port {} stop timeout", port);
@@ -956,7 +1013,7 @@ fn find_ahci_disks() -> Vec<BlockDev> {
 // NVMe — polling, one IO queue pair, PRP data transfer
 // ---------------------------------------------------------------------------
 
-const NVME_QUEUE_ENTRIES: u32 = 64;
+const NVME_QUEUE_ENTRIES: u32 = 64; // cap; smaller MQES adapts (0.25.0)
 
 struct NvmeQueue {
     sq: u64, // submission queue frame (physical)
@@ -965,6 +1022,7 @@ struct NvmeQueue {
     cq_head: u32,
     cq_phase: u32,
     qid: u32,
+    entries: u32, // min(MQES, NVME_QUEUE_ENTRIES)
 }
 
 struct NvmeDisk {
@@ -1003,7 +1061,7 @@ impl NvmeDisk {
                     64,
                 );
             }
-            q.sq_tail = (q.sq_tail + 1) % NVME_QUEUE_ENTRIES;
+            q.sq_tail = (q.sq_tail + 1) % q.entries;
             (q.sq, q.cq, q.sq_tail, q.qid)
         };
         let _ = sq;
@@ -1036,7 +1094,7 @@ impl NvmeDisk {
         {
             let q = if io_queue { &mut self.io } else { &mut self.admin };
             q.cq_head += 1;
-            if q.cq_head == NVME_QUEUE_ENTRIES {
+            if q.cq_head == q.entries {
                 q.cq_head = 0;
                 q.cq_phase ^= 1;
             }
@@ -1173,8 +1231,27 @@ fn nvme_probe(bus: u8, dev: u8, func: u8) -> Option<BlockDev> {
     let cap = bar.r64(0x00);
     let mqes = (cap & 0xFFFF) as u32 + 1;
     let dstrd = ((cap >> 32) & 0xF) as u64;
-    if mqes < NVME_QUEUE_ENTRIES {
+    // CAP.TO (bits 31:24): controller timeout in 500 ms units
+    // for RDY transitions; CAP.MPSMIN (bits 51:48): minimum
+    // memory page size is 2^(12+MPSMIN). We program MPS=0
+    // (4 KiB PRPs), so a controller demanding more is skipped
+    // honestly instead of misbehaving (0.25.0).
+    let cap_to_ms = (((cap >> 24) & 0xFF) as u64 + 1) * 500;
+    let mpsmin = ((cap >> 48) & 0xF) as u32;
+    if mpsmin > 0 {
+        crate::klog!("[nvme] MPSMIN {} (page >4 KiB) unsupported, skipped", mpsmin);
+        return None;
+    }
+    let entries = mqes.min(NVME_QUEUE_ENTRIES);
+    if entries < 2 {
         crate::klog!("[nvme] MQES {} too small", mqes);
+        return None;
+    }
+    // Doorbells for admin+IO queues must be inside the mapping
+    // even with a large DSTRD stride (0.25.0).
+    let db_end = 0x1000 + 4 * (4u64 << dstrd);
+    if db_end > 0x4000 && !crate::kernel::map_mmio(bar_phys, db_end) {
+        crate::klog!("[nvme] cannot map doorbells at {:#x}", bar_phys);
         return None;
     }
     crate::klog!(
@@ -1183,7 +1260,7 @@ fn nvme_probe(bus: u8, dev: u8, func: u8) -> Option<BlockDev> {
     );
     // Disable, wait for RDY=0, set up admin queues, enable.
     bar.w32(0x14, 0); // CC.EN=0
-    if !spin_until(|| bar.r32(0x1C) & 1 == 0) {
+    if !spin_until_ms(cap_to_ms, || bar.r32(0x1C) & 1 == 0) {
         crate::klog!("[nvme] disable timeout");
         return None;
     }
@@ -1196,22 +1273,22 @@ fn nvme_probe(bus: u8, dev: u8, func: u8) -> Option<BlockDev> {
     for f in [admin_sq, admin_cq, io_sq, io_cq, prp_list] {
         unsafe { ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, 4096) };
     }
-    let qsize0 = NVME_QUEUE_ENTRIES - 1;
+    let qsize0 = entries - 1;
     bar.w32(0x24, qsize0 | (qsize0 << 16)); // AQA: ACQS | ASQS
     bar.w64(0x28, admin_sq); // ASQ
     bar.w64(0x30, admin_cq); // ACQ
     // CC: EN=1, CSS=0 (NVM), MPS=0 (4 KiB), IOSQES=6 (64 B),
     // IOCQES=4 (16 B).
     bar.w32(0x14, 1 | (6 << 16) | (4 << 20));
-    if !spin_until(|| bar.r32(0x1C) & 1 == 1) {
+    if !spin_until_ms(cap_to_ms, || bar.r32(0x1C) & 1 == 1) {
         crate::klog!("[nvme] enable timeout (CSTS={:#x})", bar.r32(0x1C));
         return None;
     }
     let mut disk = NvmeDisk {
         bar: Mmio { base: bar_phys },
         doorbell_stride: 4u64 << dstrd,
-        admin: NvmeQueue { sq: admin_sq, cq: admin_cq, sq_tail: 0, cq_head: 0, cq_phase: 1, qid: 0 },
-        io: NvmeQueue { sq: io_sq, cq: io_cq, sq_tail: 0, cq_head: 0, cq_phase: 1, qid: 1 },
+        admin: NvmeQueue { sq: admin_sq, cq: admin_cq, sq_tail: 0, cq_head: 0, cq_phase: 1, qid: 0, entries },
+        io: NvmeQueue { sq: io_sq, cq: io_cq, sq_tail: 0, cq_head: 0, cq_phase: 1, qid: 1, entries },
         nsid: 1,
         capacity_sectors: 0,
         model: String::new(),

@@ -475,7 +475,7 @@ fn virtio_net_init(bus: u8, dev: u8, func: u8) -> Result<VirtioNet, &'static str
 
 fn find_virtio_net() -> Option<VirtioNet> {
     let mut modern_seen = false;
-    for bus in 0..=7u8 {
+    for bus in 0..=255u8 {
         for dev in 0..32u8 {
             let id0 = pci_read32(bus, dev, 0, 0);
             if id0 == 0xFFFF_FFFF {

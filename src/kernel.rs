@@ -400,8 +400,30 @@ pub fn cpu_id() -> usize {
 
 const COM1: u16 = 0x3F8;
 
+/// True when a real UART answered the scratch-register probe.
+/// Most real PCs/laptops have no COM1: reads float to 0xFF (the
+/// THR-empty bit reads set, writes vanish) or to 0x00, in which
+/// case the per-byte THR wait would burn its full spin bound for
+/// every log byte and boot would crawl. When absent, serial
+/// writes are no-ops and the boot log ring below is the record.
+static SERIAL_PRESENT: AtomicBool = AtomicBool::new(false);
+
+pub fn serial_present() -> bool {
+    SERIAL_PRESENT.load(Ordering::Relaxed)
+}
+
 pub fn serial_init() {
     unsafe {
+        // Scratch-register probe (16550 COM1+7 is read/write).
+        outb(COM1 + 7, 0xA5);
+        let a = inb(COM1 + 7);
+        outb(COM1 + 7, 0x5A);
+        let b = inb(COM1 + 7);
+        if a != 0xA5 || b != 0x5A {
+            SERIAL_PRESENT.store(false, Ordering::Relaxed);
+            return;
+        }
+        SERIAL_PRESENT.store(true, Ordering::Relaxed);
         outb(COM1 + 1, 0x00); // disable serial interrupts
         outb(COM1 + 3, 0x80); // DLAB on
         outb(COM1, 0x01); // divisor 1 => 115200 baud
@@ -412,7 +434,37 @@ pub fn serial_init() {
     }
 }
 
+// Boot log ring (0.25.0): every byte that goes to the serial
+// console is also kept in a 32 KiB ring so a real-hardware boot
+// without a serial port can still be inspected — the shell
+// `dmesg` command prints it and the panic screen shows its tail.
+const BOOT_LOG_SIZE: usize = 32 * 1024;
+static mut BOOT_LOG: [u8; BOOT_LOG_SIZE] = [0; BOOT_LOG_SIZE];
+static BOOT_LOG_HEAD: AtomicUsize = AtomicUsize::new(0);
+
+fn boot_log_push(b: u8) {
+    let head = BOOT_LOG_HEAD.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        (*ptr::addr_of_mut!(BOOT_LOG))[head % BOOT_LOG_SIZE] = b;
+    }
+}
+
+/// Copy the most recent boot-log bytes into `out`, oldest first.
+pub fn boot_log_snapshot(out: &mut [u8]) -> usize {
+    let head = BOOT_LOG_HEAD.load(Ordering::Relaxed);
+    let n = head.min(BOOT_LOG_SIZE).min(out.len());
+    let start = head - n;
+    for i in 0..n {
+        out[i] = unsafe { (*ptr::addr_of!(BOOT_LOG))[(start + i) % BOOT_LOG_SIZE] };
+    }
+    n
+}
+
 pub fn serial_write_byte(b: u8) {
+    boot_log_push(b);
+    if !SERIAL_PRESENT.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe {
         // Wait for transmit holding register empty (bounded, never hang).
         let mut spins = 0u32;
@@ -494,7 +546,10 @@ pub struct MemRegion {
     pub pages: u64,
 }
 
-pub const MAX_REGIONS: usize = 160;
+/// Real firmware memory maps can carry several hundred
+/// descriptors (reserved/MMIO/runtime fragments); 160 dropped
+/// conventional regions on such machines (0.25.0: 512).
+pub const MAX_REGIONS: usize = 512;
 
 pub struct BootInfo {
     pub regions: [MemRegion; MAX_REGIONS],
@@ -1551,7 +1606,11 @@ fn madt() -> Option<&'static MadtInfo> {
 /// mapped range is rejected.
 fn acpi_read(addr: u64, len: usize) -> Option<&'static [u8]> {
     let end = addr.checked_add(len as u64)?;
-    if addr == 0 || end > 4 * GIB {
+    // Tables usually sit below 4 GiB, but some firmware places
+    // ACPI reclaim memory above it; the direct map covers all
+    // RAM, so accept anything inside it (0.25.0).
+    let limit = (4 * GIB).max(DIRECT_MAP_END.load(Ordering::Relaxed));
+    if addr == 0 || end > limit {
         return None;
     }
     Some(unsafe { core::slice::from_raw_parts(phys_to_virt(addr) as *const u8, len) })
@@ -1709,12 +1768,19 @@ fn acpi_parse_madt(rsdp_addr: u64) -> bool {
                 // Local APIC Address Override (64-bit).
                 info.lapic_base = rd_u64le(e, 4);
             }
-            9 => {
-                // Processor Local x2APIC: we drive xAPIC MMIO only.
-                // Count it so the log is honest; QEMU q35 lists
-                // type-0 entries unless x2APIC is forced.
+            9 if len >= 16 => {
+                // Processor Local x2APIC (0.25.0): firmware on
+                // some machines lists only type-9 entries. IDs
+                // below 256 are reachable through xAPIC MMIO
+                // after switching the LAPIC out of x2APIC mode
+                // (lapic_enable), so record them like type 0.
+                let apic_id = rd_u32le(e, 4);
+                let flags = rd_u32le(e, 8);
+                let enabled = (flags & 1 != 0 || flags & 2 != 0) && apic_id < 256;
+                if info.cpu_total < MAX_CPUS {
+                    info.cpus[info.cpu_total] = MadtCpu { apic_id, enabled };
+                }
                 info.cpu_total += 1;
-                crate::klog!("[acpi] x2APIC CPU entry ignored (xAPIC MMIO only)");
             }
             _ => {}
         }
@@ -1805,8 +1871,15 @@ fn lapic_eoi() {
 fn lapic_enable() {
     let base = LAPIC_BASE.load(Ordering::Relaxed);
     let msr = rdmsr(0x1B); // IA32_APIC_BASE
+    if msr & (1 << 10) != 0 {
+        // Firmware left the LAPIC in x2APIC mode (0.25.0). The
+        // SDM transition back to xAPIC goes through the disabled
+        // state: clear EN+EXTD together, then re-enable at the
+        // MMIO base. Clearing EXTD alone faults.
+        wrmsr(0x1B, msr & !((1 << 11) | (1 << 10)));
+    }
     // Keep the BSP bit, set base + global enable (bit 11). x2APIC
-    // mode (bit 10) is left off: we use MMIO.
+    // mode (bit 10) stays off: we use MMIO.
     wrmsr(0x1B, (msr & (1 << 8)) | (base & !0xFFF) | (1 << 11));
     lapic_write(0xF0, 0x100 | VEC_APIC_SPURIOUS as u32); // SVR: enable + spurious vec
     lapic_write(0x80, 0); // TPR: accept all priorities
@@ -1844,10 +1917,12 @@ fn lapic_timer_calibrate() {
     let start = ticks();
     let tsc_start = rdtsc();
     sti();
-    let mut spins = 0u64;
+    // Bound by TSC (~500 ms at the 1 GHz guess, less on fast
+    // parts) so a PIT that never delivers IRQ0 on real
+    // hardware cannot stall boot for billions of spins.
+    let calib_deadline = deadline_ms(500);
     while ticks() < start + 10 {
-        spins += 1;
-        if spins > 2_000_000_000 {
+        if deadline_passed(calib_deadline) {
             break; // PIT not delivering; fall through with estimate
         }
         core::hint::spin_loop();
@@ -2213,6 +2288,24 @@ fn delay_cycles(cycles: u64) {
     while rdtsc().wrapping_sub(start) < cycles {
         core::hint::spin_loop();
     }
+}
+
+/// Wall-clock deadline helpers (0.25.0). Driver timeouts used
+/// to be spin counts: on a fast real CPU 200M spins can pass in
+/// well under a second (too short for a spinning disk or a
+/// link-training port), while under TCG the same count takes
+/// far longer. TSC is calibrated against the PIT at boot
+/// (TSC_PER_TICK per 10 ms; the pre-calibration default is a
+/// 1 GHz guess, only used for early-boot waits where being
+/// generous matters more than being exact).
+pub fn deadline_ms(ms: u64) -> u64 {
+    let per_tick = TSC_PER_TICK.load(Ordering::Relaxed).max(1);
+    rdtsc().wrapping_add(per_tick.saturating_mul(ms.div_ceil(10)))
+}
+
+pub fn deadline_passed(deadline: u64) -> bool {
+    // Signed difference handles TSC wraparound for any sane span.
+    (rdtsc().wrapping_sub(deadline) as i64) >= 0
 }
 
 /// Start every AP in the MADT list. Called on the BSP after the
@@ -3431,6 +3524,20 @@ unsafe fn build_page_tables(info: &BootInfo, image: &ImageLayout, nx: u64) -> Op
     //    page 0 (unmapped) and the image range (section
     //    permissions, forced NX: no writable/executable alias).
     map_2m_range(pml4, PHYS_OFFSET, 0, direct_end, data)?;
+    // Framebuffer must not be cacheable WB (0.25.0): on real
+    // hardware the GOP aperture is device memory; WB mappings
+    // can lose or reorder pixel writes where MTRRs do not cover
+    // it. Split the fb range to 4 KiB PCD pages in both views.
+    // (map_2m_range leaves present entries alone, so overwrite
+    // explicitly with set_4k.)
+    if fb_end > 0 {
+        let mut phys = info.fb_base & !(FRAME_SIZE - 1);
+        while phys < fb_end {
+            set_4k(pml4, PHYS_OFFSET + phys, Some((phys, data | PTE_PCD)))?;
+            set_4k(pml4, phys, Some((phys, data | PTE_PCD)))?;
+            phys += FRAME_SIZE;
+        }
+    }
     set_4k(pml4, PHYS_OFFSET, None)?;
     {
         let mut phys = image.base;
@@ -14423,8 +14530,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.24.0",
-                "MuseOS 0.24.0 usb-hub+storage ahci+nvme tty+pty signals musl+net+smp+pthread+dynlink",
+                "0.25.0",
+                "MuseOS 0.25.0 realhw-hardening usb-hub+storage ahci+nvme tty+pty signals musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -15696,7 +15803,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.24",
+                "MUSEOS=0.25",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
@@ -16931,10 +17038,9 @@ fn kernel_init_high() -> ! {
         let start = ticks();
         let tsc_start = rdtsc();
         sti();
-        let mut spins = 0u64;
+        let calib_deadline = deadline_ms(500);
         while ticks() < start + 5 {
-            spins += 1;
-            if spins > 2_000_000_000 {
+            if deadline_passed(calib_deadline) {
                 break;
             }
             core::hint::spin_loop();

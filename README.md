@@ -1,4 +1,4 @@
-# MuseOS 0.24.0 — Rust로 만든 진짜 커널
+# MuseOS 0.25.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -9,7 +9,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 ## 부팅 흐름
 
 1. **로더 단계 (UEFI)**: COM1 시리얼 초기화 → GOP(그래픽 출력 프로토콜)
-   탐색·모드 설정(최대 1920×1080) → ACPI RSDP 위치 확인 →
+   탐색·모드 설정(1920×1080 이하 최대, 없으면 가장 작은 상위 모드) → ACPI RSDP 위치 확인 →
    GetMemoryMap + ExitBootServices (맵 키 재시도 루프 포함)
 2. **커널 단계**: CPU별 자체 GDT+TSS(더블 폴트용 IST 스택), 공유 IDT
    (예외 + IRQ), ACPI MADT 파싱(RSDP→XSDT/RSDT→MADT)으로 CPU·Local
@@ -477,11 +477,46 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 ![MuseOS USB 허브/스토리지 화면](boot-screenshot-usb-hub.png)
 
+21. **실하드웨어 부팅 하드닝**: 실기기(PC/Intel Mac)에서 깨질
+    만한 가정을 코드 감사로 제거했습니다. GOP는 1920×1080
+    이하 모드가 없는 패널(2560×1440/4K 노트북)에서도 가장
+    작은 상위 모드를 골라 스케일을 맞추고, 모드 설정이
+    실패하면 다음 후보로 넘어갑니다. 메모리 맵 버퍼는
+    256KiB, 저장 영역 상한은 512개로 늘렸고(실 펌웨어의
+    수백 개 디스크립터 대응), RSDP 탐색은 경계 검사를
+    합니다. COM1이 없는 기계에서는 시리얼 쓰기가 no-op가
+    되고(스크래치 레지스터 프로브), 부트 로그는 32KiB
+    링버퍼에 남아 셸 `dmesg`와 패닉 화면 꼬리로 볼 수
+    있습니다. 로더 단계 진행은 화면에도 찍힙니다. PCI
+    스캔은 전 버스(0..255)를 보고, 드라이버 타임아웃은
+    스핀 횟수가 아니라 TSC 벽시계 기준입니다(빠른 실 CPU에서
+    링크 트레이닝/스핀 디스크를 너무 일찍 포기하지 않음).
+    AHCI는 명령 오류/타임아웃 시 COMRESET으로 포트를
+    복구하고, NVMe는 MQES에 맞춰 큐 크기를 줄이고
+    CAP.TO/MPSMIN/도어벨 매핑을 존중하며, xHCI는
+    도어벨/런타임 레지스터가 64KiB 밖에 있어도 매핑하고
+    PIT 틱이 안 와도 부팅이 멈추지 않습니다. x2APIC만
+    나열된 MADT와 x2APIC 모드로 남은 LAPIC도 처리하고,
+    프레임버퍼는 캐시 불가(PCD)로 매핑합니다.
+    `make usb-img`가 GPT 이미지(ESP 파티션 + 데이터
+    파티션)를 만들어 USB 스틱 하나로 부팅+마운트가
+    됩니다. 절차와 펌웨어 설정(Secure Boot 끄기 등),
+    실패 시 보고할 정보는
+    [docs/REAL-HARDWARE.md](docs/REAL-HARDWARE.md)에 있습니다.
+    한계: **실하드웨어에서는 아직 검증하지 못했습니다**
+    (QEMU 실기기 흉내 매트릭스만). BOOTX64.EFI는 서명이
+    없어 Secure Boot를 꺼야 하고, 네트워크는 virtio-net
+    전용이라 실기기에서는 없으며, Apple Silicon Mac은
+    아키텍처가 달라 부팅할 수 없습니다.
+
+![MuseOS 실하드웨어 하드닝 화면](boot-screenshot-realhw.png)
+
 ## 명령어
 
 `help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계+캐시 카운터)
 `cache`(페이지 캐시·폴트 카운터) `usb`(xHCI 컨트롤러·USB 디바이스 트리·리포트 카운터, 별칭 `lsusb`)
 `disks`(블록 디바이스 목록: virtio-blk/AHCI/NVMe/USB 드라이버·모델·용량·볼륨·마운트 여부)
+`dmesg`(부트 로그 링버퍼: 드라이버 탐색 결과·경고, 시리얼 없는 실기기용)
 `heap`(힙 통계 + alloc 데모) `uptime`(APIC 타이머 틱, 폴백 시 PIT) `int3`(브레이크포인트
 예외 핸들러 복구 테스트) `gfx` `mouse`(마우스·창 상태) `time`(CMOS RTC) `echo` `clear`
 `ps`(태스크 목록: TGID·PGID·상태(stopped 포함)·실행 CPU·NI·POL·틱·전환 횟수·진행 카운터)
@@ -773,7 +808,7 @@ CLONE_VM|CLONE_VFORK = posix_spawn 자식(fork-copy + 준비된
 다른 스레드 종료 후 교체)/exit(스레드만)/exit_group(전체),
 wait4(WNOHANG/WUNTRACED/WCONTINUED, Linux 상태 인코딩:
 종료 코드<<8, 시그널 사망은 sig, 정지 (sig<<8)|0x7f, 재개
-0xffff), uname("MuseOS 0.24.0"),
+0xffff), uname("MuseOS 0.25.0"),
 select, socket/connect/accept/accept4/sendto/recvfrom/sendmsg/
 recvmsg/shutdown/bind/listen/getsockname/getpeername/
 setsockopt/getsockopt(최소 옵션),
@@ -804,7 +839,7 @@ cfmakeraw 수준 플래그, VMIN/VTIME, tcflush/tcdrain/tcsendbreak가
 없을 때)나 TIOCSCTTY로 획득합니다.
 모르는 번호는 -ENOSYS를 반환하고 시리얼에 로그를 남깁니다.
 환경 변수는 execve envp가 키별로 우선하고, 없는 키만
-HOME=/, PATH=/, MUSEOS=0.24, LD_LIBRARY_PATH=/lib 기본값으로
+HOME=/, PATH=/, MUSEOS=0.25, LD_LIBRARY_PATH=/lib 기본값으로
 채워집니다(envp가 NULL이면 기본값만; 상한 초과는 E2BIG).
 mremap은 ENOMEM, ftruncate·membarrier(QUERY만
 "지원 없음" 응답)·socketpair는 미지원입니다.
@@ -883,6 +918,7 @@ make userland # 유저랜드 ELF(hello/filedemo/sh/tools + C/musl)만 빌드
 make c-userland # C + musl 데모만 빌드 (Linux x86_64 + gcc 필요)
 make img      # ESP 이미지만 생성
 make disk     # 데이터 디스크(disk.img, FAT16)만 생성
+make usb-img  # muse-os-usb.img (GPT ESP+데이터, 실기기 USB 스틱용)
 make run      # QEMU + UEFI 부팅 (데이터 디스크 virtio-blk + virtio-net + xHCI/USB HID, 기본 -smp 4)
 DISK=ahci make run # 데이터 디스크를 AHCI(SATA)로 연결
 DISK=nvme make run # 데이터 디스크를 NVMe로 연결 (DISK=none이면 데이터 디스크 없음)
@@ -933,13 +969,15 @@ Linux는 kvm, Intel Mac은 hvf).
 > 작성했지만, 실제 Mac에서의 테스트는 아직 못 했습니다. Linux에서는
 > 빌드부터 QEMU 부팅까지 검증했습니다.
 
-실제 PC에서는 FAT32 USB에 `EFI/BOOT/BOOTX64.EFI`로 복사하면 부팅
-메뉴에서 선택해 실행할 수 있습니다 (Secure Boot는 꺼야 할 수 있음).
+실제 PC/Intel Mac에서는 `make usb-img`로 만든 GPT 이미지를
+USB 스틱에 써서 부팅 메뉴에서 선택합니다(Secure Boot는 꺼야
+합니다 — 서명 없는 바이너리). 절차·설정·실패 시 보고할
+정보는 [docs/REAL-HARDWARE.md](docs/REAL-HARDWARE.md) 참고.
 PS/2가 없는 기계에서는 USB 키보드/마우스로 입력할 수
 있습니다(외부 허브 경유 포함, 20번).
 FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
 슈퍼플로피/MBR/GPT 파티션에서도 마운트됩니다(19·20번).
-실하드웨어에서는 아직 검증하지 못했습니다(QEMU/TCG만).
+실하드웨어에서는 아직 검증하지 못했습니다(QEMU/TCG만, 21번).
 
 ## 소스 구조
 
@@ -987,6 +1025,8 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
 - `src/font.rs` — 직접 그린 5×7 비트맵 폰트
 - `Makefile` — macOS/Linux 공용 빌드·실행 (GNU make 3.81 호환)
 - `tools/mkesp.py` — mtools 없이 FAT16 ESP 이미지를 만드는 Python 스크립트
+- `tools/mkusb.py` — GPT USB 스틱 이미지(ESP+데이터 파티션) 생성 (0.25.0)
+- `docs/REAL-HARDWARE.md` — 실기기 부팅 체크리스트 (0.25.0)
 - `tools/mkdisk.py` — 데이터 디스크(disk.img: HELLO/FILEDEMO/SH/
   SEQ/COUNT/CAT/ECHO/UPPER/HELLOC/CFILE/WC/NETDEMO/THREADS/
   PATHS/SPAWN/PRIO/PGCACHE/DYNHELLO/DYNFOO/DYNBAR.ELF, LIB/(ld-musl/libc/libfoo),
@@ -997,8 +1037,8 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
 
 - 커널은 고위 주소 매핑이지만 KASLR은 없고(고정 오프셋),
   direct map은 계산된 상한(최소 저위 4GiB + 프레임버퍼 끝,
-  물리 주소 폭으로 캡)까지만 덮으며 ACPI 테이블은 4GiB
-  미만만 읽습니다. 태스크 스택 가드 페이지 없음 (스택 하단
+  물리 주소 폭으로 캡)까지만 덮으며 ACPI 테이블은 direct
+  map 안쪽까지 읽습니다. 태스크 스택 가드 페이지 없음 (스택 하단
   카나리로 감지만). 재배치 불가 시 identity 폴백 경로는
   이번 마일스톤에서 강제 검증하지 못했습니다
 - 스케줄러는 전역 런큐 하나라 부하 분산이 없고(태스크는
