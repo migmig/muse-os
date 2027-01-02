@@ -16,6 +16,7 @@
 #   MEM                     게스트 메모리 (기본 256M)
 #   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
 #   NET                     user(기본, slirp 네트워크) / none(NIC 없이 부팅)
+#   NIC                     virtio(기본) / e1000e / none (NIC 종류, 0.26.0)
 #   SMP                     게스트 CPU 수 (기본 4, SMP=1 단일 코어)
 #   USB                     on(기본, xHCI+USB 키보드/마우스) / only(PS/2 제거, USB만) /
 #                           hub(키보드/마우스를 허브 뒤에) / hub-only(허브+PS/2 제거) / none
@@ -49,6 +50,10 @@ MEM     ?= 256M
 # (then the built-in -netdev below must be replaced; simpler:
 #  NET=none make run QEMU_ARGS="-netdev user,id=net0,hostfwd=tcp::18080-:8080 -device virtio-net-pci,netdev=net0,disable-modern=on")
 NET     ?= user
+# NIC model (0.26.0): virtio (legacy virtio-net-pci, default),
+# e1000e (Intel 82574L, the real-hardware driver path), none.
+# NET=none still boots without any NIC and wins over NIC.
+NIC     ?= virtio
 # Guest CPUs: the kernel enumerates them from the ACPI MADT and
 # boots APs via INIT-SIPI-SIPI. SMP=1 keeps the single-CPU path.
 SMP     ?= 4
@@ -184,6 +189,8 @@ run: $(IMG) $(DISK_IMG)
 		echo "오류: DISK=$(DISK) — virtio/ahci/nvme/usb/usb-hub/none 중 하나여야 합니다." >&2; exit 1;; esac
 	@case "$(USB)" in on|only|hub|hub-only|none) ;; *) \
 		echo "오류: USB=$(USB) — on/only/hub/hub-only/none 중 하나여야 합니다." >&2; exit 1;; esac
+	@case "$(NIC)" in virtio|e1000e|none) ;; *) \
+		echo "오류: NIC=$(NIC) — virtio/e1000e/none 중 하나여야 합니다." >&2; exit 1;; esac
 	@if [ "$(USB)" = none ]; then case "$(DISK)" in usb|usb-hub) \
 		echo "오류: DISK=$(DISK)에는 USB 컨트롤러가 필요합니다 (USB=none과 함께 쓸 수 없음)." >&2; exit 1;; esac; fi
 	@set -e; \
@@ -259,7 +266,7 @@ run: $(IMG) $(DISK_IMG)
 		*) usb_args="$$usb_args -device usb-hub,id=hub0,bus=xhci.0,port=1 -device usb-storage,drive=musedisk,bus=xhci.0,port=1.1";; \
 		esac;; \
 	esac; \
-	echo "QEMU: accel=$$accel smp=$(SMP) disk=$(DISK) usb=$(USB) firmware=$$code"; \
+	echo "QEMU: accel=$$accel smp=$(SMP) disk=$(DISK) usb=$(USB) nic=$(NIC) firmware=$$code"; \
 	exec qemu-system-x86_64 \
 		-machine q35$(if $(filter only hub-only,$(USB)),$(comma)i8042=off) -m $(MEM) -smp $(SMP) -accel $$accel $$cpu \
 		$$drives \
@@ -268,7 +275,7 @@ run: $(IMG) $(DISK_IMG)
 		$(if $(filter virtio,$(DISK)),-device virtio-blk-pci,drive=musedisk,disable-modern=on) \
 		$(if $(filter ahci,$(DISK)),-device ahci,id=ahci0 -device ide-hd,drive=musedisk,bus=ahci0.0) \
 		$(if $(filter nvme,$(DISK)),-device nvme,drive=musedisk,serial=museos0) \
-		$(if $(filter none,$(NET)),-net none,-netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on) \
+		$(if $(filter none,$(NET) $(NIC)),-net none,-netdev user,id=net0 $(if $(filter e1000e,$(NIC)),-device e1000e,netdev=net0,-device virtio-net-pci,netdev=net0,disable-modern=on)) \
 		$$usb_args \
 		$(QEMU_ARGS)
 
@@ -294,6 +301,7 @@ help:
 	@echo "  make usb-img  muse-os-usb.img (GPT ESP+데이터, 실기기 USB 스틱용; docs/REAL-HARDWARE.md)"
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 + virtio-net user 네트워크)"
 	@echo "                NET=none make run  # NIC 없이 부팅"
+	@echo "                NIC=e1000e make run # Intel e1000e NIC로 부팅 (실기기 드라이버 경로)"
 	@echo "                SMP=1 make run     # 단일 코어 부팅 (기본 SMP=4)"
 	@echo "                USB=only make run  # PS/2 없이 USB 키보드/마우스만"
 	@echo "                USB=hub make run   # 키보드/마우스를 USB 허브 뒤에 (hub-only=PS/2 제거 포함)"
@@ -307,5 +315,5 @@ help:
 	@echo "  QEMU:  macOS 'brew install qemu' / Linux 'sudo apt install qemu-system-x86 ovmf'"
 	@echo "  Python 3 (ESP 이미지 생성, 표준 라이브러리만 사용)"
 	@echo ""
-	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, SMP, NET, USB, DISK, QEMU_ARGS"
+	@echo "환경변수: OVMF_CODE, OVMF_VARS, ACCEL(kvm/hvf/tcg), MEM, SMP, NET, NIC, USB, DISK, QEMU_ARGS"
 	@echo "  예) make run QEMU_ARGS=\"-serial stdio\"   # 시리얼 커널 로그"

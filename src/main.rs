@@ -1,4 +1,4 @@
-//! MuseOS 0.25.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.26.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -738,7 +738,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.25.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.26.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -755,7 +755,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.25.0", COL_CYAN),
+        ("MuseOS 0.26.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1795,7 +1795,7 @@ fn print_dmesg() {
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.25.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.26.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -1836,7 +1836,9 @@ fn banner() {
         }
         let n = net::info();
         if n.present {
-            print("Network: virtio-net ");
+            print("Network: ");
+            print(n.driver);
+            print(" ");
             print(&net::ip_str(n.ip));
             print(if n.configured {
                 if n.dhcp_bound { " (DHCP)" } else { " (static fallback)" }
@@ -1845,7 +1847,7 @@ fn banner() {
             });
             print(". Try 'net', 'ping 10.0.2.2', 'httpget example.com'.\n");
         } else {
-            print("Network: none (no virtio-net device).\n");
+            print("Network: none (no virtio-net/e1000e NIC).\n");
         }
     }
     if let Some(s) = gfx() {
@@ -2671,13 +2673,16 @@ fn cmd_net() {
     let n = net::info();
     let mut out = alloc::string::String::new();
     if !n.present {
-        print("net: no virtio-net device (network disabled)\n");
+        print("net: no supported NIC (virtio-net/e1000e; network disabled)\n");
         return;
     }
     let _ = writeln!(
         out,
-        "virtio-net mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5]
+        "{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {} {}Mb/s",
+        n.driver,
+        n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4], n.mac[5],
+        if n.link_up { "up" } else { "down" },
+        n.link_mbps
     );
     if n.configured {
         let _ = writeln!(
@@ -2862,7 +2867,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.25.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.26.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "dmesg" => print_dmesg(),
         "mem" => print_mem(),
@@ -3422,7 +3427,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.25.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.26.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
@@ -3447,7 +3452,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
     // boot hangs, the last line on screen says where.
     if let Some(scr) = gfx() {
         scr.fill_rect(0, 0, scr.width, scr.height, 0x0A0F1E);
-        scr.draw_text(24, 24, "MuseOS 0.25.0 loader", COL_CYAN, scr.scale);
+        scr.draw_text(24, 24, "MuseOS 0.26.0 loader", COL_CYAN, scr.scale);
         scr.draw_text(24, 24 + 14 * scr.scale, "GOP ok, locating ACPI RSDP...", COL_WHITE, scr.scale);
     }
     let rsdp = find_rsdp(st);

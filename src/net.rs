@@ -1,6 +1,7 @@
-//! Network stack: legacy virtio-net driver (polling, split
-//! virtqueues) + Ethernet / ARP / IPv4 / ICMP / UDP / DHCP / DNS /
-//! TCP, written from scratch with no external crates.
+//! Network stack: NIC drivers (legacy virtio-net and Intel
+//! e1000/e1000e, both polling, behind one enum dispatch) +
+//! Ethernet / ARP / IPv4 / ICMP / UDP / DHCP / DNS / TCP, written
+//! from scratch with no external crates.
 //!
 //! Design notes (honest scope):
 //! - One interface, IPv4 only, no fragmentation/reassembly (frames
@@ -20,11 +21,16 @@
 //! - Everything arriving from the wire is treated as hostile:
 //!   lengths, checksums and header fields are validated before use
 //!   and bad packets are counted and dropped, never panicked on.
-//! - Without a virtio-net device the stack stays disabled and the
-//!   rest of the system is unaffected.
+//! - Without a supported NIC the stack stays disabled and the
+//!   rest of the system is unaffected. When both virtio-net and
+//!   an e1000-family NIC are present, virtio-net wins (it is the
+//!   QEMU default and the longer-tested path); the e1000 driver
+//!   is the fallback for real hardware without virtio, and is
+//!   also tried when virtio-net init fails.
 
 use crate::kernel::{
-    alloc_frames, inb, inw, outb, outw, phys_to_virt, sleep_ms, ticks, SpinLock,
+    alloc_frames, deadline_ms, deadline_passed, inb, inw, map_mmio, outb, outw, phys_to_virt,
+    sleep_ms, ticks, SpinLock,
 };
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -358,6 +364,27 @@ impl VirtioNet {
         self.rx.put_desc(id as usize, addr, RX_BUF_LEN as u32, VRING_DESC_F_WRITE, 0);
         self.rx.submit(id);
     }
+
+    /// Pop one received Ethernet frame. `None` = nothing pending;
+    /// `Some(empty)` = a malformed/short frame was consumed and
+    /// should be counted as dropped by the caller.
+    fn poll_rx(&mut self) -> Option<Vec<u8>> {
+        let (id, len) = self.rx.poll_used()?;
+        let len = len as usize;
+        let mut frame = Vec::new();
+        if len > NET_HDR_LEN && len <= RX_BUF_LEN && (id as usize) < RX_BUFS {
+            let start =
+                phys_to_virt(self.rx_bufs) as usize + id as usize * RX_BUF_LEN + NET_HDR_LEN;
+            let payload = len - NET_HDR_LEN;
+            frame =
+                unsafe { core::slice::from_raw_parts(start as *const u8, payload).to_vec() };
+        }
+        if (id as usize) < RX_BUFS {
+            self.post_rx(id);
+            self.notify(0);
+        }
+        Some(frame)
+    }
 }
 
 fn setup_queue(dev: &VirtioNet, index: u16) -> Result<VirtQueue, &'static str> {
@@ -473,7 +500,495 @@ fn virtio_net_init(bus: u8, dev: u8, func: u8) -> Result<VirtioNet, &'static str
     Ok(nic)
 }
 
-fn find_virtio_net() -> Option<VirtioNet> {
+// ---------------------------------------------------------------------------
+// Intel e1000 / e1000e (82540/82545/82571/82572/82573/82574/82575/
+// 82576/82577/82578/82579/I217/I218/I219 family) — MMIO BAR,
+// legacy RX/TX descriptor rings, polling. This is the NIC real
+// PCs actually ship with; QEMU's `e1000e` model is an 82574L and
+// its `e1000` model an 82540EM, both covered below.
+//
+// Honest scope: one RX/TX queue pair, no checksum/TSO offloads,
+// no MSI/INTx (interrupts masked, netd polls), PHY handling is
+// limited to CTRL.SLU/ASDE auto-negotiation — no per-chipset PHY
+// workarounds (I217/I218/I219 in particular have errata a full
+// driver handles via the PHY; here they may or may not link on
+// real hardware, which is unverified — see README).
+// ---------------------------------------------------------------------------
+
+const INTEL_VENDOR: u16 = 0x8086;
+
+/// PCI device IDs this driver claims (vendor 8086, class 0200).
+/// QEMU models first, then common desktop/laptop parts. Server
+/// multi-port parts (82571/82575/82576/82580/I350...) share the
+/// same register model and are listed where the ID is well known;
+/// only queue 0 of the first function is used.
+const E1000_DEVICE_IDS: &[u16] = &[
+    0x10D3, // 82574L (QEMU e1000e)
+    0x100E, // 82540EM (QEMU e1000)
+    0x100F, // 82545EM
+    0x1019, // 82547EI
+    0x1076, // 82541GI
+    0x107C, // 82541PI
+    0x109A, // 82573L
+    0x1096, // 82571EB
+    0x10B9, // 82572EI
+    0x10A7, // 82575EB
+    0x10C9, // 82576
+    0x1510, // I350
+    0x10EA, // 82577LM
+    0x10EB, // 82577LC
+    0x10EF, // 82578DM
+    0x10F0, // 82578DC
+    0x1502, // 82579LM
+    0x1503, // 82579V
+    0x153A, // I217-LM
+    0x153B, // I217-V
+    0x1559, // I218-V
+    0x155A, // I218-LM
+    0x15A0, // I218-LM (2)
+    0x15A1, // I218-V (2)
+    0x15A2, // I218-LM (3)
+    0x15A3, // I218-V (3)
+    0x15B7, // I219-LM
+    0x15B8, // I219-V
+    0x15D6, // I219-LM (2)
+    0x15D7, // I219-V (2)
+    0x15D8, // I219-LM (3)
+    0x15E3, // I219-LM (4)
+    0x15BB, // I219-LM (5)
+    0x15BC, // I219-V (5)
+    0x15BD, // I219-LM (6)
+    0x15BE, // I219-V (6)
+    0x15BF, // I219-LM (7)
+    0x15C0, // I219-V (7)
+    0x15F9, // I219-LM (10)
+    0x15FA, // I219-V (10)
+    0x15FB, // I219-LM (11)
+    0x15FC, // I219-V (11)
+];
+
+// Register offsets (all 32-bit MMIO).
+const E1000_CTRL: u64 = 0x0000;
+const E1000_STATUS: u64 = 0x0008;
+const E1000_EERD: u64 = 0x0014;
+const E1000_CTRL_EXT: u64 = 0x0018;
+const E1000_ICR: u64 = 0x00C0;
+const E1000_IMC: u64 = 0x00D8;
+const E1000_RCTL: u64 = 0x0100;
+const E1000_TCTL: u64 = 0x0400;
+const E1000_TIPG: u64 = 0x0410;
+const E1000_RDBAL: u64 = 0x2800;
+const E1000_RDBAH: u64 = 0x2804;
+const E1000_RDLEN: u64 = 0x2808;
+const E1000_RDH: u64 = 0x2810;
+const E1000_RDT: u64 = 0x2818;
+const E1000_TDBAL: u64 = 0x3800;
+const E1000_TDBAH: u64 = 0x3804;
+const E1000_TDLEN: u64 = 0x3808;
+const E1000_TDH: u64 = 0x3810;
+const E1000_TDT: u64 = 0x3818;
+const E1000_MTA: u64 = 0x5200; // 128 entries
+const E1000_RAL0: u64 = 0x5400;
+const E1000_RAH0: u64 = 0x5404;
+
+const E1000_CTRL_FD: u32 = 1 << 0;
+const E1000_CTRL_ASDE: u32 = 1 << 5;
+const E1000_CTRL_SLU: u32 = 1 << 6;
+const E1000_CTRL_FRCSPD: u32 = 1 << 11;
+const E1000_CTRL_FRCDPX: u32 = 1 << 12;
+const E1000_CTRL_RST: u32 = 1 << 26;
+const E1000_CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
+
+const E1000_STATUS_LU: u32 = 1 << 1;
+
+const E1000_RCTL_EN: u32 = 1 << 1;
+const E1000_RCTL_BAM: u32 = 1 << 15;
+const E1000_RCTL_SECRC: u32 = 1 << 26;
+// BSIZE bits 17:16 = 0 -> 2048-byte buffers, BSEX = 0.
+
+const E1000_TCTL_EN: u32 = 1 << 1;
+const E1000_TCTL_PSP: u32 = 1 << 3;
+
+const E1000_RX_DESC_DD: u8 = 1 << 0;
+const E1000_RX_DESC_EOP: u8 = 1 << 1;
+const E1000_TX_CMD_EOP: u8 = 1 << 0;
+const E1000_TX_CMD_IFCS: u8 = 1 << 1;
+const E1000_TX_CMD_RS: u8 = 1 << 3;
+const E1000_TX_DESC_DD: u8 = 1 << 0;
+
+const E1000_RING: usize = 64; // descriptors per ring
+const E1000_BUF_LEN: usize = 2048;
+
+struct E1000 {
+    mmio: u64, // physical BAR base (direct-mapped)
+    mac: [u8; 6],
+    device_id: u16,
+    rx_ring: u64, // E1000_RING legacy descriptors, DMA
+    tx_ring: u64,
+    rx_bufs: u64, // E1000_RING * E1000_BUF_LEN
+    tx_bufs: u64,
+    rx_next: usize, // next descriptor to reap
+    tx_next: usize, // next descriptor to fill
+    tx_timeouts: u64,
+}
+
+impl E1000 {
+    fn r32(&self, off: u64) -> u32 {
+        unsafe { ptr::read_volatile(phys_to_virt(self.mmio + off) as *const u32) }
+    }
+    fn w32(&self, off: u64, v: u32) {
+        unsafe { ptr::write_volatile(phys_to_virt(self.mmio + off) as *mut u32, v) }
+    }
+
+    fn link_up(&self) -> bool {
+        self.r32(E1000_STATUS) & E1000_STATUS_LU != 0
+    }
+
+    /// Link speed in Mb/s from STATUS.SPEED (0/unknown if down).
+    fn link_mbps(&self) -> u32 {
+        if !self.link_up() {
+            return 0;
+        }
+        match (self.r32(E1000_STATUS) >> 6) & 0b11 {
+            0 => 10,
+            1 => 100,
+            _ => 1000,
+        }
+    }
+
+    fn rx_desc(&self, i: usize) -> *mut u8 {
+        (phys_to_virt(self.rx_ring) as *mut u8).wrapping_add(i * 16)
+    }
+    fn tx_desc(&self, i: usize) -> *mut u8 {
+        (phys_to_virt(self.tx_ring) as *mut u8).wrapping_add(i * 16)
+    }
+
+    /// Transmit one Ethernet frame. Synchronous like virtio-net:
+    /// fill one descriptor, ring the tail, spin (TSC-bounded)
+    /// for the descriptor-done bit. Caller holds the net lock.
+    fn transmit(&mut self, frame: &[u8]) -> bool {
+        if frame.len() > E1000_BUF_LEN {
+            return false;
+        }
+        let i = self.tx_next;
+        let buf_phys = self.tx_bufs + (i * E1000_BUF_LEN) as u64;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                frame.as_ptr(),
+                phys_to_virt(buf_phys) as *mut u8,
+                frame.len(),
+            );
+            let d = self.tx_desc(i);
+            ptr::write_unaligned(d as *mut u64, buf_phys);
+            ptr::write_unaligned(d.add(8) as *mut u16, frame.len() as u16);
+            *d.add(10) = 0; // CSO
+            *d.add(11) = E1000_TX_CMD_EOP | E1000_TX_CMD_IFCS | E1000_TX_CMD_RS;
+            *d.add(12) = 0; // status: clear DD before handing over
+            *d.add(13) = 0; // CSS
+            ptr::write_unaligned(d.add(14) as *mut u16, 0);
+        }
+        fence(Ordering::SeqCst);
+        self.tx_next = (i + 1) % E1000_RING;
+        self.w32(E1000_TDT, self.tx_next as u32);
+        // 100 ms is generous for one frame even at 10 Mb/s with
+        // the link still training; on timeout the descriptor is
+        // abandoned (it may still complete later, harmlessly).
+        let deadline = deadline_ms(100);
+        loop {
+            let status = unsafe { ptr::read_volatile(self.tx_desc(i).add(12)) };
+            if status & E1000_TX_DESC_DD != 0 {
+                return true;
+            }
+            if deadline_passed(deadline) {
+                self.tx_timeouts += 1;
+                crate::klog!(
+                    "[net] e1000 TX timeout (link {}, total {})",
+                    if self.link_up() { "up" } else { "down" },
+                    self.tx_timeouts
+                );
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Pop one received frame; same contract as VirtioNet::poll_rx.
+    fn poll_rx(&mut self) -> Option<Vec<u8>> {
+        let i = self.rx_next;
+        let d = self.rx_desc(i);
+        let status = unsafe { ptr::read_volatile(d.add(12)) };
+        if status & E1000_RX_DESC_DD == 0 {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let (len, errors) = unsafe {
+            (
+                ptr::read_unaligned(d.add(8) as *const u16) as usize,
+                ptr::read_volatile(d.add(13)),
+            )
+        };
+        let mut frame = Vec::new();
+        if status & E1000_RX_DESC_EOP != 0 && errors == 0 && (14..=E1000_BUF_LEN).contains(&len)
+        {
+            let start = phys_to_virt(self.rx_bufs) as usize + i * E1000_BUF_LEN;
+            frame = unsafe { core::slice::from_raw_parts(start as *const u8, len).to_vec() };
+        }
+        // Hand the descriptor back: clear status, advance tail.
+        unsafe { ptr::write_volatile(d.add(12), 0) };
+        fence(Ordering::SeqCst);
+        self.w32(E1000_RDT, i as u32);
+        self.rx_next = (i + 1) % E1000_RING;
+        Some(frame)
+    }
+}
+
+/// Read one EEPROM word via EERD. DONE is bit 4 on 82540-era
+/// parts and bit 1 on 82571+; accept either. Bounded wait.
+fn e1000_eeprom_read(nic: &E1000, addr: u32) -> Option<u16> {
+    nic.w32(E1000_EERD, (addr << 8) | 1); // START
+    let deadline = deadline_ms(50);
+    loop {
+        let v = nic.r32(E1000_EERD);
+        if v & ((1 << 4) | (1 << 1)) != 0 {
+            return Some((v >> 16) as u16);
+        }
+        if deadline_passed(deadline) {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn e1000_init(bus: u8, dev: u8, func: u8, device_id: u16) -> Result<E1000, &'static str> {
+    // BAR0: memory space, 32- or 64-bit. e1000e BAR0 is 128 KiB.
+    let bar0 = pci_read32(bus, dev, func, 0x10);
+    if bar0 & 1 != 0 {
+        return Err("e1000 BAR0 is I/O space");
+    }
+    let mut mmio = (bar0 & 0xFFFF_FFF0) as u64;
+    if bar0 & 0b110 == 0b100 {
+        let bar1 = pci_read32(bus, dev, func, 0x14);
+        mmio |= (bar1 as u64) << 32;
+    }
+    if mmio == 0 {
+        return Err("e1000 BAR0 unassigned");
+    }
+    if !map_mmio(mmio, 0x2_0000) {
+        return Err("e1000 BAR0 cannot be mapped");
+    }
+    // Memory space + bus mastering (DMA), INTx disabled: we poll.
+    let cmd = pci_read32(bus, dev, func, 0x04);
+    pci_write32(bus, dev, func, 0x04, cmd | (1 << 1) | (1 << 2) | (1 << 10));
+
+    let mut nic = E1000 {
+        mmio,
+        mac: [0; 6],
+        device_id,
+        rx_ring: 0,
+        tx_ring: 0,
+        rx_bufs: 0,
+        tx_bufs: 0,
+        rx_next: 0,
+        tx_next: 0,
+        tx_timeouts: 0,
+    };
+
+    // Mask interrupts, then reset. RST self-clears; on real
+    // hardware it can take a while, so the wait is wall-clock.
+    nic.w32(E1000_IMC, 0xFFFF_FFFF);
+    let _ = nic.r32(E1000_ICR);
+    nic.w32(E1000_CTRL, nic.r32(E1000_CTRL) | E1000_CTRL_RST);
+    let deadline = deadline_ms(1000);
+    while nic.r32(E1000_CTRL) & E1000_CTRL_RST != 0 {
+        if deadline_passed(deadline) {
+            return Err("e1000 reset timeout");
+        }
+        core::hint::spin_loop();
+    }
+    nic.w32(E1000_IMC, 0xFFFF_FFFF);
+    let _ = nic.r32(E1000_ICR);
+
+    // Link: set link up + auto-speed-detect, let the PHY
+    // auto-negotiate (clear forced speed/duplex). No per-chipset
+    // PHY programming — documented limit.
+    let ctrl = nic.r32(E1000_CTRL);
+    nic.w32(
+        E1000_CTRL,
+        (ctrl | E1000_CTRL_FD | E1000_CTRL_ASDE | E1000_CTRL_SLU)
+            & !(E1000_CTRL_FRCSPD | E1000_CTRL_FRCDPX),
+    );
+    // Tell firmware/ASF a driver is loaded (harmless elsewhere).
+    nic.w32(E1000_CTRL_EXT, nic.r32(E1000_CTRL_EXT) | E1000_CTRL_EXT_DRV_LOAD);
+
+    // MAC: RAL/RAH are loaded from EEPROM by hardware at reset
+    // (QEMU too). Fall back to EEPROM words 0..2 if they look
+    // invalid, then write the result back with the valid bit.
+    let ral = nic.r32(E1000_RAL0);
+    let rah = nic.r32(E1000_RAH0);
+    nic.mac = [
+        ral as u8,
+        (ral >> 8) as u8,
+        (ral >> 16) as u8,
+        (ral >> 24) as u8,
+        rah as u8,
+        (rah >> 8) as u8,
+    ];
+    if nic.mac == [0; 6] || nic.mac == [0xFF; 6] || nic.mac[0] & 1 != 0 {
+        let mut mac = [0u8; 6];
+        let mut ok = true;
+        for w in 0..3u32 {
+            match e1000_eeprom_read(&nic, w) {
+                Some(word) => {
+                    mac[(w * 2) as usize] = word as u8;
+                    mac[(w * 2 + 1) as usize] = (word >> 8) as u8;
+                }
+                None => ok = false,
+            }
+        }
+        if !ok || mac == [0; 6] || mac == [0xFF; 6] {
+            return Err("e1000 MAC unreadable (RAL/RAH and EEPROM)");
+        }
+        nic.mac = mac;
+    }
+    nic.w32(
+        E1000_RAL0,
+        u32::from_le_bytes([nic.mac[0], nic.mac[1], nic.mac[2], nic.mac[3]]),
+    );
+    nic.w32(
+        E1000_RAH0,
+        (1 << 31) | u32::from_le_bytes([nic.mac[4], nic.mac[5], 0, 0]),
+    );
+    // No multicast filters: unicast + broadcast only.
+    for i in 0..128u64 {
+        nic.w32(E1000_MTA + i * 4, 0);
+    }
+
+    // Rings + buffers (DMA memory from the frame allocator;
+    // frames are identity-physical, device sees physical addrs).
+    nic.rx_ring = alloc_frames(1).ok_or("out of frames for e1000 RX ring")?;
+    nic.tx_ring = alloc_frames(1).ok_or("out of frames for e1000 TX ring")?;
+    nic.rx_bufs =
+        alloc_frames(E1000_RING * E1000_BUF_LEN / 4096).ok_or("out of frames for e1000 RX")?;
+    nic.tx_bufs =
+        alloc_frames(E1000_RING * E1000_BUF_LEN / 4096).ok_or("out of frames for e1000 TX")?;
+    unsafe {
+        ptr::write_bytes(phys_to_virt(nic.rx_ring) as *mut u8, 0, 4096);
+        ptr::write_bytes(phys_to_virt(nic.tx_ring) as *mut u8, 0, 4096);
+        ptr::write_bytes(
+            phys_to_virt(nic.rx_bufs) as *mut u8,
+            0,
+            E1000_RING * E1000_BUF_LEN,
+        );
+        ptr::write_bytes(
+            phys_to_virt(nic.tx_bufs) as *mut u8,
+            0,
+            E1000_RING * E1000_BUF_LEN,
+        );
+        for i in 0..E1000_RING {
+            let d = nic.rx_desc(i);
+            ptr::write_unaligned(
+                d as *mut u64,
+                nic.rx_bufs + (i * E1000_BUF_LEN) as u64,
+            );
+        }
+    }
+    fence(Ordering::SeqCst);
+
+    // RX ring registers, then enable reception.
+    nic.w32(E1000_RDBAL, nic.rx_ring as u32);
+    nic.w32(E1000_RDBAH, (nic.rx_ring >> 32) as u32);
+    nic.w32(E1000_RDLEN, (E1000_RING * 16) as u32);
+    nic.w32(E1000_RDH, 0);
+    nic.w32(E1000_RDT, (E1000_RING - 1) as u32);
+    nic.w32(E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+
+    // TX ring registers, then enable transmission. CT/COLD are
+    // the datasheet-recommended collision values; TIPG is the
+    // standard copper inter-packet gap (10/8/6).
+    nic.w32(E1000_TDBAL, nic.tx_ring as u32);
+    nic.w32(E1000_TDBAH, (nic.tx_ring >> 32) as u32);
+    nic.w32(E1000_TDLEN, (E1000_RING * 16) as u32);
+    nic.w32(E1000_TDH, 0);
+    nic.w32(E1000_TDT, 0);
+    nic.w32(E1000_TIPG, 10 | (8 << 10) | (6 << 20));
+    nic.w32(
+        E1000_TCTL,
+        E1000_TCTL_EN | E1000_TCTL_PSP | (0x10 << 4) | (0x40 << 12),
+    );
+
+    // Brief link wait: QEMU links immediately, real PHY
+    // auto-negotiation can take seconds — don't stall boot for
+    // it; DHCP retries in netd cover a late link.
+    let deadline = deadline_ms(200);
+    while !nic.link_up() && !deadline_passed(deadline) {
+        core::hint::spin_loop();
+    }
+    crate::klog!(
+        "[net] e1000/e1000e {:04x} at {:02x}:{:02x}.{} mmio={:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} {}Mb/s rings={}",
+        device_id, bus, dev, func, mmio,
+        nic.mac[0], nic.mac[1], nic.mac[2], nic.mac[3], nic.mac[4], nic.mac[5],
+        if nic.link_up() { "up" } else { "down" },
+        nic.link_mbps(),
+        E1000_RING
+    );
+    Ok(nic)
+}
+
+// ---------------------------------------------------------------------------
+// NIC dispatch: the IP stack talks to this enum only (0.26.0,
+// same shape as storage's BlockDev). Selection rule, in order:
+// virtio-net first, then e1000-family; if the preferred driver's
+// init fails, the other is tried before giving up.
+// ---------------------------------------------------------------------------
+
+enum Nic {
+    Virtio(VirtioNet),
+    E1000(E1000),
+}
+
+impl Nic {
+    fn mac(&self) -> [u8; 6] {
+        match self {
+            Nic::Virtio(d) => d.mac,
+            Nic::E1000(d) => d.mac,
+        }
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Nic::Virtio(_) => "virtio-net",
+            // Pre-82571 parts are plain "e1000"; the rest of the
+            // claimed IDs are the e1000e generation.
+            Nic::E1000(d) => match d.device_id {
+                0x100E | 0x100F | 0x1019 | 0x1076 | 0x107C => "e1000",
+                _ => "e1000e",
+            },
+        }
+    }
+    /// (link up, Mb/s). virtio-net has no link concept here: the
+    /// host side is always "up" at an nominal gigabit.
+    fn link(&self) -> (bool, u32) {
+        match self {
+            Nic::Virtio(_) => (true, 1000),
+            Nic::E1000(d) => (d.link_up(), d.link_mbps()),
+        }
+    }
+    fn transmit(&mut self, frame: &[u8]) -> bool {
+        match self {
+            Nic::Virtio(d) => d.transmit(frame),
+            Nic::E1000(d) => d.transmit(frame),
+        }
+    }
+    fn poll_rx(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Nic::Virtio(d) => d.poll_rx(),
+            Nic::E1000(d) => d.poll_rx(),
+        }
+    }
+}
+
+fn find_nic() -> Option<Nic> {
+    let mut virtio_at: Option<(u8, u8, u8)> = None;
+    let mut e1000_at: Option<(u8, u8, u8, u16)> = None;
     let mut modern_seen = false;
     for bus in 0..=255u8 {
         for dev in 0..32u8 {
@@ -490,36 +1005,55 @@ fn find_virtio_net() -> Option<VirtioNet> {
                 }
                 let vendor = id as u16;
                 let device = (id >> 16) as u16;
-                if vendor != VIRTIO_VENDOR {
-                    continue;
-                }
-                if device == VIRTIO_NET_MODERN {
-                    modern_seen = true;
-                    continue;
-                }
-                if device != VIRTIO_NET_LEGACY {
-                    continue;
-                }
-                crate::klog!(
-                    "[pci] found virtio-net (legacy) at {:02x}:{:02x}.{}",
-                    bus, dev, func
-                );
-                match virtio_net_init(bus, dev, func) {
-                    Ok(nic) => return Some(nic),
-                    Err(why) => {
-                        crate::klog!("[net] init failed: {}", why);
-                        return None;
+                if vendor == VIRTIO_VENDOR {
+                    if device == VIRTIO_NET_MODERN {
+                        modern_seen = true;
+                    } else if device == VIRTIO_NET_LEGACY && virtio_at.is_none() {
+                        virtio_at = Some((bus, dev, func));
+                    }
+                } else if vendor == INTEL_VENDOR && e1000_at.is_none() {
+                    // Ethernet class only, and a known device ID:
+                    // other Intel parts must not be claimed.
+                    let class = pci_read32(bus, dev, func, 0x08) >> 16;
+                    if class == 0x0200 && E1000_DEVICE_IDS.contains(&device) {
+                        e1000_at = Some((bus, dev, func, device));
                     }
                 }
             }
         }
     }
-    if modern_seen {
+    if let (Some(_), Some((b, d, f, id))) = (virtio_at, e1000_at) {
+        crate::klog!(
+            "[net] both virtio-net and e1000 {:04x} at {:02x}:{:02x}.{} present; using virtio-net",
+            id, b, d, f
+        );
+    }
+    if let Some((bus, dev, func)) = virtio_at {
+        crate::klog!(
+            "[pci] found virtio-net (legacy) at {:02x}:{:02x}.{}",
+            bus, dev, func
+        );
+        match virtio_net_init(bus, dev, func) {
+            Ok(nic) => return Some(Nic::Virtio(nic)),
+            Err(why) => crate::klog!("[net] virtio-net init failed: {}; trying e1000", why),
+        }
+    }
+    if let Some((bus, dev, func, device_id)) = e1000_at {
+        crate::klog!(
+            "[pci] found Intel e1000/e1000e {:04x} at {:02x}:{:02x}.{}",
+            device_id, bus, dev, func
+        );
+        match e1000_init(bus, dev, func, device_id) {
+            Ok(nic) => return Some(Nic::E1000(nic)),
+            Err(why) => crate::klog!("[net] e1000 init failed: {}", why),
+        }
+    }
+    if modern_seen && virtio_at.is_none() && e1000_at.is_none() {
         crate::klog!(
             "[net] only modern (1.0) virtio-net found; use -device virtio-net-pci,disable-modern=on"
         );
     } else {
-        crate::klog!("[net] no virtio-net device on PCI bus (network disabled)");
+        crate::klog!("[net] no supported NIC on PCI bus (network disabled)");
     }
     None
 }
@@ -676,7 +1210,7 @@ enum DhcpPhase {
 }
 
 struct NetState {
-    dev: Option<VirtioNet>,
+    dev: Option<Nic>,
     mac: [u8; 6],
     ip: Ip,
     mask: Ip,
@@ -736,8 +1270,8 @@ fn with_net<T>(f: impl FnOnce(&mut NetState) -> T) -> T {
 /// from kernel::init before the scheduler starts; DHCP runs later
 /// in the netd thread once ticks advance.
 pub fn init_net() {
-    let dev = find_virtio_net();
-    let mac = dev.as_ref().map(|d| d.mac).unwrap_or([0; 6]);
+    let dev = find_nic();
+    let mac = dev.as_ref().map(|d| d.mac()).unwrap_or([0; 6]);
     let state = NetState {
         dev,
         mac,
@@ -807,27 +1341,11 @@ pub fn poll() {
 
 impl NetState {
     fn poll_locked(&mut self) {
-        // Drain the RX queue.
+        // Drain the RX queue (driver-agnostic since 0.26.0).
         loop {
             let frame = match self.dev.as_mut() {
-                Some(dev) => match dev.rx.poll_used() {
-                    Some((id, len)) => {
-                        let len = len as usize;
-                        let mut frame = Vec::new();
-                        if len > NET_HDR_LEN && len <= RX_BUF_LEN && (id as usize) < RX_BUFS {
-                            let start = phys_to_virt(dev.rx_bufs) as usize
-                                + id as usize * RX_BUF_LEN
-                                + NET_HDR_LEN;
-                            let payload = len - NET_HDR_LEN;
-                            frame = unsafe {
-                                core::slice::from_raw_parts(start as *const u8, payload)
-                                    .to_vec()
-                            };
-                        }
-                        dev.post_rx(id);
-                        dev.notify(0);
-                        frame
-                    }
+                Some(dev) => match dev.poll_rx() {
+                    Some(frame) => frame,
                     None => break,
                 },
                 None => break,
@@ -2374,6 +2892,10 @@ impl NetState {
 
 pub struct NetInfo {
     pub present: bool,
+    /// Driver name ("virtio-net" / "e1000e"), "" when absent.
+    pub driver: &'static str,
+    pub link_up: bool,
+    pub link_mbps: u32,
     pub mac: [u8; 6],
     pub ip: Ip,
     pub mask: Ip,
@@ -2388,19 +2910,25 @@ pub struct NetInfo {
 }
 
 pub fn info() -> NetInfo {
-    with_net(|s| NetInfo {
-        present: s.dev.is_some(),
-        mac: s.mac,
-        ip: s.ip,
-        mask: s.mask,
-        gateway: s.gateway,
-        dns: s.dns,
-        configured: s.configured,
-        dhcp_bound: s.dhcp_bound,
-        rx_frames: s.rx_frames,
-        tx_frames: s.tx_frames,
-        rx_dropped: s.rx_dropped,
-        bad_csum: s.bad_csum,
+    with_net(|s| {
+        let (link_up, link_mbps) = s.dev.as_ref().map(|d| d.link()).unwrap_or((false, 0));
+        NetInfo {
+            present: s.dev.is_some(),
+            driver: s.dev.as_ref().map(|d| d.name()).unwrap_or(""),
+            link_up,
+            link_mbps,
+            mac: s.mac,
+            ip: s.ip,
+            mask: s.mask,
+            gateway: s.gateway,
+            dns: s.dns,
+            configured: s.configured,
+            dhcp_bound: s.dhcp_bound,
+            rx_frames: s.rx_frames,
+            tx_frames: s.tx_frames,
+            rx_dropped: s.rx_dropped,
+            bad_csum: s.bad_csum,
+        }
     })
 }
 

@@ -1,4 +1,4 @@
-# MuseOS 0.25.0 — Rust로 만든 진짜 커널
+# MuseOS 0.26.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -83,8 +83,8 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    `cfile`(stdio 파일 IO + fork/pipe/waitpid + WC exec, 검사
    18개), `wc`(C판 coreutils, `seq 20 | wc`),
    `netdemo`(소켓 검사 11개)가 데모입니다.
-10. **네트워크 (virtio-net + TCP/IP)**: PCI에서 레거시 virtio-net을
-   찾아 RX/TX split virtqueue를 폴링하는 `netd` 커널 스레드가
+10. **네트워크 (virtio-net/e1000e + TCP/IP)**: PCI에서 NIC를
+   찾아(선택 규칙과 e1000e 드라이버는 22번) 폴링하는 `netd` 커널 스레드가
    Ethernet/ARP/IPv4/ICMP, DHCP 클라이언트, UDP, DNS A 레코드
    해석(CNAME 추적 포함), TCP 클라이언트/서버를 직접 구현합니다.
    QEMU user networking(slirp)에서는 DHCP로 보통
@@ -505,11 +505,31 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
     [docs/REAL-HARDWARE.md](docs/REAL-HARDWARE.md)에 있습니다.
     한계: **실하드웨어에서는 아직 검증하지 못했습니다**
     (QEMU 실기기 흉내 매트릭스만). BOOTX64.EFI는 서명이
-    없어 Secure Boot를 꺼야 하고, 네트워크는 virtio-net
-    전용이라 실기기에서는 없으며, Apple Silicon Mac은
+    없어 Secure Boot를 꺼야 하고, Apple Silicon Mac은
     아키텍처가 달라 부팅할 수 없습니다.
 
 ![MuseOS 실하드웨어 하드닝 화면](boot-screenshot-realhw.png)
+
+22. **실기기 NIC 드라이버 (Intel e1000/e1000e)**: 네트워크
+    송수신 경로가 enum 디스패치 뒤로 정리돼 IP 스택은
+    드라이버를 모릅니다(스토리지 BlockDev와 같은 모양).
+    선택 규칙은 virtio-net 우선, 없거나 초기화에 실패하면
+    e1000 계열입니다. e1000 드라이버는 PCI에서 벤더 8086 +
+    이더넷 클래스 + 알려진 디바이스 ID(82540EM·82545EM·
+    82541·82547·82571·82572·82573·82574L·82575·82576·I350·
+    82577·82578·82579·I217·I218·I219 계열)만 잡고, BAR0
+    MMIO 매핑, 리셋, RAL/RAH에서 MAC 읽기(무효하면 EEPROM
+    폴백), 레거시 RX/TX 디스크립터 링 64개씩, 링크 상태·
+    속도 표시까지 폴링으로 동작합니다. PHY는 CTRL.SLU/ASDE
+    자동 협상만 켜고 칩셋별 PHY 워크어라운드는 없습니다.
+    QEMU `e1000e`(82574L)와 `e1000`(82540EM) 모델에서
+    DHCP·ping·DNS·TCP HTTP·서버까지 검증했지만, 칩셋마다
+    PHY 초기화와 errata가 달라(I219 등) 특정 실 PC에서
+    링크가 되는지는 실기기 확인이 필요합니다. Realtek
+    r8169 계열은 다른 드라이버라 범위 밖입니다.
+    `NIC=e1000e make run`으로 QEMU에서 이 경로를 탑니다.
+
+![MuseOS e1000e 네트워크 화면](boot-screenshot-e1000e.png)
 
 ## 명령어
 
@@ -539,7 +559,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `exit`로 커널 셸 복귀)
 `rm <파일>`(파일 삭제) `mkdir <디렉터리>`(8.3 이름으로 생성)
 `sync`(디스크 쓰기 flush)
-`net`(MAC/IP/DHCP 상태와 프레임·체크섬 카운터) `netstat`(소켓 표)
+`net`(드라이버·MAC·링크 상태/속도·IP/DHCP 상태와 프레임·체크섬 카운터) `netstat`(소켓 표)
 `ping <호스트|IP>`(ICMP echo 4회) `nslookup <이름>`(DNS A 조회)
 `httpget <호스트> [포트] [경로]`(TCP HTTP GET 상태줄·바이트 수)
 `nettest`(체크섬 known-answer와 잘못된 체크섬 패킷 드롭 검사)
@@ -547,7 +567,9 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `shutdown`(ACPI/QEMU 전원 포트)
 
 네트워크 확인법: `make run`은 기본으로 QEMU user networking과
-레거시 `virtio-net-pci`를 붙입니다. 부팅 배너와 `net`에서 DHCP
+레거시 `virtio-net-pci`를 붙입니다. `NIC=e1000e make run`이면
+Intel 82574L 모델을 붙여 실기기 드라이버 경로를 탑니다
+(`NIC=none`이면 NIC 없음). 부팅 배너와 `net`에서 DHCP
 주소(보통 `10.0.2.15`, 게이트웨이 `10.0.2.2`, DNS `10.0.2.3`)를
 확인하고, `ping 10.0.2.2`, `nslookup example.com`,
 `httpget example.com`, `nettest`를 실행할 수 있습니다. 유저 셸의
@@ -559,7 +581,8 @@ UDP DNS, TCP HTTP GET, 루프백 listen/accept/echo, 닫힌 포트
 게스트 서버로 접속하려면 예를 들어
 `NET=none make run QEMU_ARGS="-netdev user,id=net0,hostfwd=tcp::18080-:8080 -device virtio-net-pci,netdev=net0,disable-modern=on"`
 로 실행한 뒤 게스트에서 `netdemo serve 8080`, 호스트에서
-`curl http://127.0.0.1:18080/`를 사용합니다. NIC 없이 부팅하려면
+`curl http://127.0.0.1:18080/`를 사용합니다(e1000e로 하려면
+`-device e1000e,netdev=net0`). NIC 없이 부팅하려면
 `NET=none make run`입니다.
 
 선점 확인법: `spawn` 후 `ps`를 몇 번 실행하면, yield를 전혀 하지 않는
@@ -925,6 +948,7 @@ DISK=nvme make run # 데이터 디스크를 NVMe로 연결 (DISK=none이면 데�
 DISK=usb make run  # 데이터 디스크를 USB 스틱으로 (DISK=usb-hub이면 허브 뒤 스틱)
 SMP=1 make run    # 단일 코어 부팅
 NET=none make run # NIC 없이 부팅
+NIC=e1000e make run # Intel e1000e NIC (실기기 드라이버 경로, NIC=none도 가능)
 USB=only make run # PS/2 컨트롤러 제거(i8042=off), USB 키보드/마우스만
 USB=hub make run  # 키보드/마우스를 USB 허브 뒤에 (USB=hub-only는 PS/2 제거 포함)
 USB=none make run # xHCI 없이 PS/2만
@@ -995,9 +1019,11 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
   디스크 선택(볼륨 스코어링), FAT12/16/32 파서+라이터 (LFN 읽기,
   서브디렉터리, 슈퍼플로피/MBR/GPT 파티션, 클러스터 할당/해제,
   파일 생성·성장·삭제, mkdir)
-- `src/net.rs` — 레거시 virtio-net 드라이버(폴링 RX/TX virtqueue),
-  Ethernet/ARP/IPv4/ICMP, DHCP, UDP/DNS, TCP 클라이언트/서버,
-  소켓 테이블과 체크섬/드롭 카운터
+- `src/net.rs` — NIC enum 디스패치 아래 레거시 virtio-net
+  (폴링 RX/TX virtqueue)과 Intel e1000/e1000e(MMIO, 레거시
+  디스크립터 링, 폴링) 드라이버, Ethernet/ARP/IPv4/ICMP,
+  DHCP, UDP/DNS, TCP 클라이언트/서버, 소켓 테이블과
+  체크섬/드롭 카운터
 - `userland/hello/` — 링 3 유저 프로그램 (Rust no_std, 자체 링커
   스크립트, syscall 래퍼, brk free-list 힙). 빌드 산출물
   `userland/hello.elf`는 커널에 내장되며 git에는 넣지 않습니다
@@ -1131,7 +1157,10 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
   mmap은 bump 할당이라 munmap한 공간을 재사용하지 않고,
   유저 스택은 256KiB 예약까지만 자랍니다(rsp 근접 규칙).
   getrandom은 암호용이 아닙니다
-- 네트워크는 단일 레거시 virtio-net 인터페이스와 IPv4만 지원합니다.
+- 네트워크는 단일 인터페이스(virtio-net 또는 e1000/e1000e 중
+  하나)와 IPv4만 지원합니다. e1000은 큐 1쌍·폴링만이고
+  체크섬/TSO 오프로드, 멀티캐스트 필터, 칩셋별 PHY
+  워크어라운드가 없으며 Realtek 등 다른 NIC는 미지원입니다.
   IPv6, IP 단편화/재조립, TLS, TCP 혼잡 제어·윈도우 스케일링·
   SACK·타임스탬프가 없고, 순서가 어긋난 TCP 데이터는 버려
   재전송을 유도합니다. 소켓은 최대 16개, TCP 송수신 버퍼는
@@ -1141,5 +1170,4 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
 
 ## 다음 단계 로드맵
 
-IPv6 또는 네트워크 드라이버 확장 (virtio-net 현대 인터페이스·
-TCP 혼잡 제어) / 실하드웨어 부팅 검증
+IPv6 / 실하드웨어 부팅 검증 (스틱 부팅 + e1000e 링크 확인)
