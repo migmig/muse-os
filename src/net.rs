@@ -1,12 +1,16 @@
 //! Network stack: NIC drivers (legacy virtio-net, Intel
 //! e1000/e1000e and Realtek r8169-family, all polling, behind
 //! one enum dispatch) +
-//! Ethernet / ARP / IPv4 / ICMP / UDP / DHCP / DNS / TCP, written
-//! from scratch with no external crates.
+//! Ethernet / ARP / IPv4 / IPv6 / ICMP(v6) / NDP / UDP / DHCP /
+//! DNS / TCP, written from scratch with no external crates.
 //!
 //! Design notes (honest scope):
-//! - One interface, IPv4 only, no fragmentation/reassembly (frames
-//!   over the MTU are dropped), no IPv6, no TLS.
+//! - One interface, dual-stack IPv4+IPv6 (0.28.0). No
+//!   fragmentation/reassembly in either family (frames over the
+//!   MTU are dropped; IPv6 extension headers are dropped too),
+//!   no TLS. IPv6 addressing is link-local (EUI-64 + DAD) plus a
+//!   SLAAC global address from Router Advertisements; DHCPv6 is
+//!   a fallback when no RA arrives (see the IPv6 section).
 //! - A kernel thread (`netd`) polls the RX queue every 10 ms and
 //!   drives DHCP + TCP retransmit timers; socket syscalls also poll
 //!   opportunistically. Blocking is sleep-polling like pipes.
@@ -60,6 +64,7 @@ pub const EISCONN: i64 = 106;
 pub const ETIMEDOUT: i64 = 110;
 pub const ECONNREFUSED: i64 = 111;
 pub const EALREADY: i64 = 114;
+pub const EAFNOSUPPORT: i64 = 97;
 
 pub type Ip = [u8; 4];
 pub const IP_ANY: Ip = [0, 0, 0, 0];
@@ -122,6 +127,231 @@ fn is_loopback(ip: Ip) -> bool {
     ip[0] == 127
 }
 
+// ---------------------------------------------------------------------------
+// IPv6 addresses (0.28.0). Sockets carry an IpAddr so the UDP/TCP
+// machinery is family-agnostic; family-specific code (ARP/DHCPv4
+// vs NDP/SLAAC) stays separate below.
+// ---------------------------------------------------------------------------
+
+pub type Ipv6 = [u8; 16];
+pub const IP6_ANY: Ipv6 = [0; 16];
+pub const IP6_LOOPBACK: Ipv6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub const IP6_ALL_NODES: Ipv6 = [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub const IP6_ALL_ROUTERS: Ipv6 = [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+pub const IP6_ALL_DHCP6: Ipv6 = [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0x02];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IpAddr {
+    V4(Ip),
+    V6(Ipv6),
+}
+
+impl IpAddr {
+    pub fn family(&self) -> u8 {
+        match self {
+            IpAddr::V4(_) => 2,  // AF_INET
+            IpAddr::V6(_) => 10, // AF_INET6
+        }
+    }
+    pub fn is_unspecified(&self) -> bool {
+        match self {
+            IpAddr::V4(ip) => *ip == IP_ANY,
+            IpAddr::V6(ip) => *ip == IP6_ANY,
+        }
+    }
+    pub fn is_loopback(&self) -> bool {
+        match self {
+            IpAddr::V4(ip) => is_loopback(*ip),
+            IpAddr::V6(ip) => *ip == IP6_LOOPBACK,
+        }
+    }
+    pub fn unspecified(family: u8) -> IpAddr {
+        if family == 10 {
+            IpAddr::V6(IP6_ANY)
+        } else {
+            IpAddr::V4(IP_ANY)
+        }
+    }
+}
+
+pub fn ipaddr_str(addr: IpAddr) -> String {
+    match addr {
+        IpAddr::V4(ip) => ip_str(ip),
+        IpAddr::V6(ip) => ip6_str(ip),
+    }
+}
+
+fn is_link_local6(ip: &Ipv6) -> bool {
+    ip[0] == 0xFE && ip[1] & 0xC0 == 0x80
+}
+
+fn is_multicast6(ip: &Ipv6) -> bool {
+    ip[0] == 0xFF
+}
+
+fn is_multicast6_dst(addr: IpAddr) -> bool {
+    matches!(addr, IpAddr::V6(ip) if is_multicast6(&ip))
+}
+
+/// fe80::/64 + modified EUI-64 of the MAC (RFC 4291).
+fn link_local_from_mac(mac: [u8; 6]) -> Ipv6 {
+    let mut ip = [0u8; 16];
+    ip[0] = 0xFE;
+    ip[1] = 0x80;
+    ip[8] = mac[0] ^ 0x02;
+    ip[9] = mac[1];
+    ip[10] = mac[2];
+    ip[11] = 0xFF;
+    ip[12] = 0xFE;
+    ip[13] = mac[3];
+    ip[14] = mac[4];
+    ip[15] = mac[5];
+    ip
+}
+
+/// ff02::1:ffXX:XXXX solicited-node multicast for `ip`.
+fn solicited_node(ip: &Ipv6) -> Ipv6 {
+    let mut m = [0u8; 16];
+    m[0] = 0xFF;
+    m[1] = 0x02;
+    m[11] = 0x01;
+    m[12] = 0xFF;
+    m[13] = ip[13];
+    m[14] = ip[14];
+    m[15] = ip[15];
+    m
+}
+
+/// Ethernet multicast MAC 33:33:xx:xx:xx:xx for an IPv6 group.
+fn multicast_mac(ip: &Ipv6) -> [u8; 6] {
+    [0x33, 0x33, ip[12], ip[13], ip[14], ip[15]]
+}
+
+/// RFC 5952-ish text form: lowercase, longest zero run (>= 2
+/// groups) compressed to "::".
+pub fn ip6_str(ip: Ipv6) -> String {
+    let groups: [u16; 8] = core::array::from_fn(|i| be16(&ip, i * 2));
+    // Find the longest run of zero groups.
+    let (mut best_start, mut best_len) = (usize::MAX, 0usize);
+    let (mut cur_start, mut cur_len) = (0usize, 0usize);
+    for i in 0..8 {
+        if groups[i] == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    if best_len < 2 {
+        best_start = usize::MAX;
+    }
+    let mut s = String::new();
+    let mut i = 0;
+    while i < 8 {
+        if i == best_start {
+            s.push_str("::");
+            i += best_len;
+            if i >= 8 {
+                break;
+            }
+            continue;
+        }
+        if !s.is_empty() && !s.ends_with(':') {
+            s.push(':');
+        }
+        // Hex without leading zeros.
+        let v = groups[i];
+        let mut started = false;
+        for shift in [12, 8, 4, 0] {
+            let digit = (v >> shift) & 0xF;
+            if digit != 0 || started || shift == 0 {
+                s.push(char::from_digit(digit as u32, 16).unwrap());
+                started = true;
+            }
+        }
+        i += 1;
+    }
+    if s.is_empty() {
+        s.push_str("::");
+    }
+    s
+}
+
+/// Parse an IPv6 literal: full form, "::" compression, and an
+/// optional trailing embedded IPv4 part (e.g. ::ffff:10.0.2.15).
+/// Zone ids (fe80::1%eth0) are not accepted.
+pub fn parse_ip6(s: &str) -> Option<Ipv6> {
+    if s.is_empty() || s.len() > 45 {
+        return None;
+    }
+    let (head, tail) = match s.find("::") {
+        Some(idx) => {
+            if s[idx + 2..].contains("::") {
+                return None;
+            }
+            (&s[..idx], Some(&s[idx + 2..]))
+        }
+        None => (s, None),
+    };
+    fn parse_groups(part: &str, out: &mut Vec<u16>) -> Option<()> {
+        if part.is_empty() {
+            return Some(());
+        }
+        for piece in part.split(':') {
+            if piece.is_empty() {
+                return None;
+            }
+            if piece.contains('.') {
+                let v4 = parse_ip(piece)?;
+                out.push(u16::from_be_bytes([v4[0], v4[1]]));
+                out.push(u16::from_be_bytes([v4[2], v4[3]]));
+            } else {
+                if piece.len() > 4 {
+                    return None;
+                }
+                let mut v: u32 = 0;
+                for ch in piece.bytes() {
+                    v = v * 16 + (ch as char).to_digit(16)?;
+                }
+                out.push(v as u16);
+            }
+        }
+        Some(())
+    }
+    let mut head_groups = Vec::new();
+    parse_groups(head, &mut head_groups)?;
+    let mut groups = [0u16; 8];
+    match tail {
+        None => {
+            if head_groups.len() != 8 {
+                return None;
+            }
+            groups.copy_from_slice(&head_groups);
+        }
+        Some(tail) => {
+            let mut tail_groups = Vec::new();
+            parse_groups(tail, &mut tail_groups)?;
+            if head_groups.len() + tail_groups.len() >= 8 {
+                return None; // "::" must compress at least one group
+            }
+            groups[..head_groups.len()].copy_from_slice(&head_groups);
+            let start = 8 - tail_groups.len();
+            groups[start..].copy_from_slice(&tail_groups);
+        }
+    }
+    let mut ip = [0u8; 16];
+    for (i, g) in groups.iter().enumerate() {
+        ip[i * 2..i * 2 + 2].copy_from_slice(&g.to_be_bytes());
+    }
+    Some(ip)
+}
+
 /// Internet checksum (RFC 1071) over a byte slice.
 fn csum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
@@ -138,15 +368,30 @@ fn csum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// Checksum over pseudo-header + segment (TCP/UDP).
-fn csum_pseudo(src: Ip, dst: Ip, proto: u8, segment: &[u8]) -> u16 {
-    let mut pseudo = [0u8; 12];
-    pseudo[0..4].copy_from_slice(&src);
-    pseudo[4..8].copy_from_slice(&dst);
-    pseudo[9] = proto;
-    pseudo[10..12].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+/// Checksum over pseudo-header + segment (TCP/UDP/ICMPv6).
+/// IPv4 pseudo-header is 12 bytes, IPv6 is 40 (RFC 8200 §8.1).
+fn csum_pseudo(src: IpAddr, dst: IpAddr, proto: u8, segment: &[u8]) -> u16 {
+    let mut pseudo = [0u8; 40];
+    let pseudo_len = match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            pseudo[0..4].copy_from_slice(&s);
+            pseudo[4..8].copy_from_slice(&d);
+            pseudo[9] = proto;
+            pseudo[10..12].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+            12
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            pseudo[0..16].copy_from_slice(&s);
+            pseudo[16..32].copy_from_slice(&d);
+            pseudo[32..36].copy_from_slice(&(segment.len() as u32).to_be_bytes());
+            pseudo[39] = proto;
+            40
+        }
+        _ => return 0, // family mismatch never reaches the wire
+    };
+    let pseudo = &pseudo[..pseudo_len];
     let mut sum: u32 = 0;
-    for data in [&pseudo[..], segment] {
+    for data in [pseudo, segment] {
         let mut chunks = data.chunks_exact(2);
         for c in &mut chunks {
             sum += u16::from_be_bytes([c[0], c[1]]) as u32;
@@ -604,6 +849,7 @@ const E1000_STATUS_LU: u32 = 1 << 1;
 
 const E1000_RCTL_EN: u32 = 1 << 1;
 const E1000_RCTL_BAM: u32 = 1 << 15;
+const E1000_RCTL_MPE: u32 = 1 << 4; // multicast promiscuous (IPv6 ND)
 const E1000_RCTL_SECRC: u32 = 1 << 26;
 // BSIZE bits 17:16 = 0 -> 2048-byte buffers, BSEX = 0.
 
@@ -859,7 +1105,8 @@ fn e1000_init(bus: u8, dev: u8, func: u8, device_id: u16) -> Result<E1000, &'sta
         E1000_RAH0,
         (1 << 31) | u32::from_le_bytes([nic.mac[4], nic.mac[5], 0, 0]),
     );
-    // No multicast filters: unicast + broadcast only.
+    // MTA left zero; RCTL.MPE accepts all multicast (IPv6
+    // solicited-node/all-nodes) and the stack filters by group.
     for i in 0..128u64 {
         nic.w32(E1000_MTA + i * 4, 0);
     }
@@ -901,7 +1148,7 @@ fn e1000_init(bus: u8, dev: u8, func: u8, device_id: u16) -> Result<E1000, &'sta
     nic.w32(E1000_RDLEN, (E1000_RING * 16) as u32);
     nic.w32(E1000_RDH, 0);
     nic.w32(E1000_RDT, (E1000_RING - 1) as u32);
-    nic.w32(E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_SECRC);
+    nic.w32(E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_MPE | E1000_RCTL_SECRC);
 
     // TX ring registers, then enable transmission. CT/COLD are
     // the datasheet-recommended collision values; TIPG is the
@@ -1004,7 +1251,7 @@ const R8169_TX_POLL_NPQ: u8 = 0x40;
 // RxConfig: RXFTH unlimited (7<<13), MXDMA unlimited (7<<8),
 // accept broadcast + my physical address; no promiscuous, no
 // multicast (same filter policy as the e1000 driver).
-const R8169_RX_CONFIG_VAL: u32 = (7 << 13) | (7 << 8) | 0x08 | 0x02;
+const R8169_RX_CONFIG_VAL: u32 = (7 << 13) | (7 << 8) | 0x08 | 0x04 | 0x02; // AB|AM|APM
 // TxConfig: IFG normal (3<<24), MXDMA unlimited (7<<8).
 const R8169_TX_CONFIG_VAL: u32 = (3 << 24) | (7 << 8);
 
@@ -1618,7 +1865,7 @@ pub fn r8169test() -> Vec<String> {
     );
     check(
         &mut out,
-        "RxConfig unicast+broadcast, no promiscuous",
+        "RxConfig unicast+broadcast+multicast, no promiscuous",
         nic.r32(R8169_RX_CONFIG) == R8169_RX_CONFIG_VAL,
     );
     check(
@@ -1993,20 +2240,24 @@ impl TcpState {
 }
 
 struct UdpDatagram {
-    src_ip: Ip,
+    src_ip: IpAddr,
     src_port: u16,
     data: Vec<u8>,
 }
 
 struct Socket {
     kind: SockKind,
+    /// Address family: 2 (AF_INET) or 10 (AF_INET6). A socket
+    /// only ever carries addresses of its own family (no
+    /// v4-mapped addresses; IPV6_V6ONLY is effectively always on).
+    family: u8,
     /// fd references (dup/fork add, close/exit remove). The accept
     /// queue holds one reference for queued children.
     refs: u32,
     nonblock: bool,
-    local_ip: Ip,
+    local_ip: IpAddr,
     local_port: u16,
-    remote_ip: Ip,
+    remote_ip: IpAddr,
     remote_port: u16,
     udp_connected: bool,
     udp_rx: VecDeque<UdpDatagram>,
@@ -2043,14 +2294,15 @@ struct Socket {
 }
 
 impl Socket {
-    fn new(kind: SockKind) -> Socket {
+    fn new(kind: SockKind, family: u8) -> Socket {
         Socket {
             kind,
+            family,
             refs: 1,
             nonblock: false,
-            local_ip: IP_ANY,
+            local_ip: IpAddr::unspecified(family),
             local_port: 0,
-            remote_ip: IP_ANY,
+            remote_ip: IpAddr::unspecified(family),
             remote_port: 0,
             udp_connected: false,
             udp_rx: VecDeque::new(),
@@ -2085,10 +2337,36 @@ impl Socket {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Dhcp6Phase {
+    Idle, // not started, bound, or given up
+    Solicit,
+    Request,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DhcpPhase {
     Idle,       // no device, or finished (bound / fallback)
     Discover,
     Request,
+}
+
+/// IPv6 address lifecycle (RFC 4862): tentative while DAD runs,
+/// preferred once DAD passes, failed on a detected conflict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum V6AddrState {
+    Tentative,
+    Preferred,
+    Failed,
+}
+
+impl V6AddrState {
+    fn name(self) -> &'static str {
+        match self {
+            V6AddrState::Tentative => "tentative (DAD)",
+            V6AddrState::Preferred => "preferred",
+            V6AddrState::Failed => "DAD failed",
+        }
+    }
 }
 
 struct NetState {
@@ -2099,6 +2377,33 @@ struct NetState {
     gateway: Ip,
     dns: Ip,
     configured: bool,
+    // IPv6 (0.28.0)
+    ll: Ipv6,
+    ll_state: V6AddrState,
+    ll_dad_sent: bool,
+    dad_deadline: u64,
+    global: Option<Ipv6>,
+    global_state: V6AddrState,
+    global_dad_sent: bool,
+    global_dad_deadline: u64,
+    prefix: Ipv6,
+    prefix_len: u8,
+    router: Option<Ipv6>,
+    ra_dns: Option<Ipv6>,
+    ra_managed: bool,
+    rs_tries: u32,
+    rs_deadline: u64,
+    dhcp6_phase: Dhcp6Phase,
+    dhcp6_xid: u32,
+    dhcp6_deadline: u64,
+    dhcp6_tries: u32,
+    dhcp6_server: Option<Ipv6>,
+    dhcp6_server_duid: Vec<u8>,
+    dhcp6_offer: Option<Ipv6>,
+    ndp: [Option<(Ipv6, [u8; 6], u64)>; 8],
+    /// Suppress RA/DAD logs while nettest injects synthetic
+    /// frames (state is saved/restored around them).
+    quiet_logs: bool,
     dhcp_bound: bool,
     dhcp_phase: DhcpPhase,
     dhcp_xid: u32,
@@ -2113,6 +2418,7 @@ struct NetState {
     isn_counter: u32,
     ping_seq: u16,
     ping_wait: Option<(u16, u16, Option<u64>)>, // id, seq, reply tick
+    ping6_wait: Option<(u16, u16, Option<u64>)>,
     dns_wait: Option<DnsWait>,
     // Counters for `net` / `nettest`.
     rx_frames: u64,
@@ -2124,7 +2430,8 @@ struct NetState {
 struct DnsWait {
     port: u16,
     id: u16,
-    result: Option<Result<Ip, &'static str>>,
+    qtype: u16, // 1 = A, 28 = AAAA
+    result: Option<Result<IpAddr, &'static str>>,
     cname: Option<String>,
 }
 
@@ -2162,6 +2469,30 @@ pub fn init_net() {
         gateway: IP_ANY,
         dns: IP_ANY,
         configured: false,
+        ll: link_local_from_mac(mac),
+        ll_state: V6AddrState::Tentative,
+        ll_dad_sent: false,
+        dad_deadline: 0,
+        global: None,
+        global_state: V6AddrState::Tentative,
+        global_dad_sent: false,
+        global_dad_deadline: 0,
+        prefix: IP6_ANY,
+        prefix_len: 0,
+        router: None,
+        ra_dns: None,
+        ra_managed: false,
+        rs_tries: 0,
+        rs_deadline: 0,
+        dhcp6_phase: Dhcp6Phase::Idle,
+        dhcp6_xid: 0,
+        dhcp6_deadline: 0,
+        dhcp6_tries: 0,
+        dhcp6_server: None,
+        dhcp6_server_duid: Vec::new(),
+        dhcp6_offer: None,
+        ndp: [None; 8],
+        quiet_logs: false,
         dhcp_bound: false,
         dhcp_phase: DhcpPhase::Idle,
         dhcp_xid: 0,
@@ -2176,6 +2507,7 @@ pub fn init_net() {
         isn_counter: 0,
         ping_seq: 0,
         ping_wait: None,
+        ping6_wait: None,
         dns_wait: None,
         rx_frames: 0,
         tx_frames: 0,
@@ -2240,6 +2572,7 @@ impl NetState {
             self.process_frame(&frame);
         }
         self.dhcp_tick();
+        self.v6_tick();
         self.tcp_timers();
         self.reap_sockets();
     }
@@ -2409,6 +2742,813 @@ impl NetState {
         false
     }
 
+
+    // -------------------------------------------------------------------
+    // IPv6 core (0.28.0): link-local + DAD, NDP, RS/RA + SLAAC,
+    // DHCPv6 fallback, ICMPv6. One interface, no extension
+    // headers, no fragmentation (documented limits).
+    // -------------------------------------------------------------------
+
+    /// Is `ip` one of our unicast addresses (any DAD state
+    /// except failed)? Used for NDP target checks.
+    fn is_our_addr6(&self, ip: &Ipv6) -> bool {
+        (*ip == self.ll && self.ll_state != V6AddrState::Failed)
+            || (self.global == Some(*ip) && self.global_state != V6AddrState::Failed)
+    }
+
+    /// Preferred (usable) unicast address check for RX delivery.
+    fn is_preferred_addr6(&self, ip: &Ipv6) -> bool {
+        (*ip == self.ll && self.ll_state == V6AddrState::Preferred)
+            || (self.global == Some(*ip) && self.global_state == V6AddrState::Preferred)
+    }
+
+    fn v6_source_for(&self, dst: &Ipv6) -> Ipv6 {
+        if *dst == IP6_LOOPBACK {
+            return IP6_LOOPBACK;
+        }
+        if is_link_local6(dst) || is_multicast6(dst) {
+            return self.ll;
+        }
+        match self.global {
+            Some(g) if self.global_state == V6AddrState::Preferred => g,
+            _ => self.ll,
+        }
+    }
+
+    fn ndp_learn(&mut self, ip: Ipv6, mac: [u8; 6]) {
+        if ip == IP6_ANY || mac == [0; 6] || is_multicast6(&ip) {
+            return;
+        }
+        let now = ticks();
+        let mut oldest = 0usize;
+        let mut oldest_tick = u64::MAX;
+        for (i, slot) in self.ndp.iter_mut().enumerate() {
+            match slot {
+                Some((known, m, t)) if *known == ip => {
+                    *m = mac;
+                    *t = now;
+                    return;
+                }
+                Some((_, _, t)) => {
+                    if *t < oldest_tick {
+                        oldest_tick = *t;
+                        oldest = i;
+                    }
+                }
+                None => {
+                    *slot = Some((ip, mac, now));
+                    return;
+                }
+            }
+        }
+        self.ndp[oldest] = Some((ip, mac, now));
+    }
+
+    fn ndp_lookup(&self, ip: &Ipv6) -> Option<[u8; 6]> {
+        for slot in self.ndp.iter().flatten() {
+            if slot.0 == *ip {
+                return Some(slot.1);
+            }
+        }
+        None
+    }
+
+    /// Next hop for a destination: itself when link-local or
+    /// on-link (same SLAAC prefix), else the default router.
+    /// With no router known we still try the destination itself
+    /// (optimistic on-link; NDP failure surfaces as a timeout).
+    fn next_hop6(&self, dst: &Ipv6) -> Ipv6 {
+        if is_link_local6(dst) || is_multicast6(dst) {
+            return *dst;
+        }
+        if self.prefix_len > 0 {
+            let full = (self.prefix_len / 8) as usize;
+            let rem = self.prefix_len % 8;
+            let mut on_link = dst[..full] == self.prefix[..full];
+            if on_link && rem > 0 && full < 16 {
+                let mask = 0xFFu8 << (8 - rem);
+                on_link = dst[full] & mask == self.prefix[full] & mask;
+            }
+            if on_link {
+                return *dst;
+            }
+        }
+        self.router.unwrap_or(*dst)
+    }
+
+    /// Send an ICMPv6 message with correct pseudo-header checksum.
+    fn icmp6_send(&mut self, src: Ipv6, dst: Ipv6, msg: &mut [u8], hop_limit: u8) -> bool {
+        msg[2] = 0;
+        msg[3] = 0;
+        let sum = csum_pseudo(IpAddr::V6(src), IpAddr::V6(dst), 58, msg);
+        put_be16(msg, 2, sum);
+        self.ip6_send(src, dst, 58, msg, hop_limit)
+    }
+
+    /// Neighbor Solicitation for `target` (src :: = DAD probe).
+    fn ndp_solicit(&mut self, src: Ipv6, target: Ipv6) {
+        let dst = solicited_node(&target);
+        let mut msg = alloc::vec![0u8; 24];
+        msg[0] = 135; // NS
+        msg[8..24].copy_from_slice(&target);
+        if src != IP6_ANY {
+            // Source link-layer address option.
+            msg.push(1);
+            msg.push(1);
+            msg.extend_from_slice(&self.mac);
+        }
+        self.icmp6_send(src, dst, &mut msg, 255);
+    }
+
+    fn send_na(&mut self, target: Ipv6, dst: Ipv6, solicited: bool) {
+        let mut msg = alloc::vec![0u8; 24];
+        msg[0] = 136; // NA
+        // Flags: router=0, solicited, override=1.
+        msg[4] = if solicited { 0x60 } else { 0x20 };
+        msg[8..24].copy_from_slice(&target);
+        msg.push(2); // target link-layer address option
+        msg.push(1);
+        msg.extend_from_slice(&self.mac);
+        self.icmp6_send(target, dst, &mut msg, 255);
+    }
+
+    fn send_rs(&mut self) {
+        let src = if self.ll_state == V6AddrState::Preferred {
+            self.ll
+        } else {
+            IP6_ANY
+        };
+        let mut msg = alloc::vec![0u8; 8];
+        msg[0] = 133; // RS
+        if src != IP6_ANY {
+            msg.push(1);
+            msg.push(1);
+            msg.extend_from_slice(&self.mac);
+        }
+        self.icmp6_send(src, IP6_ALL_ROUTERS, &mut msg, 255);
+    }
+
+    /// Send an IPv6 packet. Returns false when the next hop's
+    /// MAC is not yet known (an NS has been issued; callers with
+    /// retransmission timers simply retry). Loopback and
+    /// own-address destinations are delivered internally.
+    fn ip6_send(
+        &mut self,
+        src: Ipv6,
+        dst: Ipv6,
+        next_header: u8,
+        payload: &[u8],
+        hop_limit: u8,
+    ) -> bool {
+        if payload.len() + 40 > MTU {
+            return false;
+        }
+        let mut pkt = alloc::vec![0u8; 40 + payload.len()];
+        pkt[0] = 0x60; // version 6, traffic class / flow label 0
+        put_be16(&mut pkt, 4, payload.len() as u16);
+        pkt[6] = next_header;
+        pkt[7] = hop_limit;
+        pkt[8..24].copy_from_slice(&src);
+        pkt[24..40].copy_from_slice(&dst);
+        pkt[40..].copy_from_slice(payload);
+
+        if dst == IP6_LOOPBACK || self.is_preferred_addr6(&dst) {
+            let mac = self.mac;
+            self.handle_ipv6(mac, &pkt);
+            return true;
+        }
+        if self.dev.is_none() {
+            return false;
+        }
+        if is_multicast6(&dst) {
+            return self.send_frame(multicast_mac(&dst), 0x86DD, &pkt);
+        }
+        let hop = self.next_hop6(&dst);
+        match self.ndp_lookup(&hop) {
+            Some(mac) => self.send_frame(mac, 0x86DD, &pkt),
+            None => {
+                let ns_src = self.v6_source_for(&hop);
+                self.ndp_solicit(ns_src, hop);
+                false
+            }
+        }
+    }
+
+    /// Blocking NDP resolution for syscall/command context
+    /// (never called with the lock held or from netd).
+    fn resolve_ndp_blocking(dst: Ipv6) -> bool {
+        if dst == IP6_LOOPBACK || is_multicast6(&dst) {
+            return true;
+        }
+        for _ in 0..200 {
+            let done = with_net(|s| {
+                if s.dev.is_none() {
+                    return true; // nothing to resolve; send will fail
+                }
+                if s.is_preferred_addr6(&dst) {
+                    return true;
+                }
+                let hop = s.next_hop6(&dst);
+                if s.ndp_lookup(&hop).is_some() {
+                    true
+                } else {
+                    let src = s.v6_source_for(&hop);
+                    s.ndp_solicit(src, hop);
+                    false
+                }
+            });
+            if done {
+                return true;
+            }
+            sleep_ms(10);
+        }
+        false
+    }
+
+    fn handle_ipv6(&mut self, src_mac: [u8; 6], pkt: &[u8]) {
+        if pkt.len() < 40 || pkt[0] >> 4 != 6 {
+            self.rx_dropped += 1;
+            return;
+        }
+        let payload_len = be16(pkt, 4) as usize;
+        if 40 + payload_len > pkt.len() {
+            self.rx_dropped += 1;
+            return;
+        }
+        let next_header = pkt[6];
+        let hop_limit = pkt[7];
+        let src: Ipv6 = pkt[8..24].try_into().unwrap();
+        let dst: Ipv6 = pkt[24..40].try_into().unwrap();
+        if is_multicast6(&src) {
+            self.rx_dropped += 1;
+            return;
+        }
+        let for_us = dst == IP6_LOOPBACK
+            || self.is_preferred_addr6(&dst)
+            || dst == IP6_ALL_NODES
+            || dst == solicited_node(&self.ll)
+            || self.global.map_or(false, |g| dst == solicited_node(&g))
+            || dst == IP6_ALL_DHCP6;
+        if !for_us {
+            self.rx_dropped += 1;
+            return;
+        }
+        let payload = pkt[40..40 + payload_len].to_vec();
+        match next_header {
+            58 => self.handle_icmpv6(src_mac, src, dst, hop_limit, &payload),
+            17 => {
+                if src == IP6_ANY {
+                    self.rx_dropped += 1;
+                    return;
+                }
+                self.handle_udp(IpAddr::V6(src), IpAddr::V6(dst), &payload)
+            }
+            6 => {
+                if src == IP6_ANY {
+                    self.rx_dropped += 1;
+                    return;
+                }
+                self.handle_tcp(IpAddr::V6(src), IpAddr::V6(dst), &payload)
+            }
+            _ => {
+                // Extension headers (hop-by-hop, routing,
+                // fragment, AH/ESP, destination options) and
+                // unknown protocols: dropped, documented.
+                self.rx_dropped += 1;
+            }
+        }
+    }
+
+    fn handle_icmpv6(
+        &mut self,
+        src_mac: [u8; 6],
+        src: Ipv6,
+        dst: Ipv6,
+        hop_limit: u8,
+        msg: &[u8],
+    ) {
+        if msg.len() < 8
+            || csum_pseudo(IpAddr::V6(src), IpAddr::V6(dst), 58, msg) != 0
+        {
+            self.bad_csum += 1;
+            self.rx_dropped += 1;
+            return;
+        }
+        match (msg[0], msg[1]) {
+            (128, 0) => {
+                // Echo request -> reply.
+                let mut reply = msg.to_vec();
+                reply[0] = 129;
+                let reply_src = if is_multicast6(&dst) {
+                    self.v6_source_for(&src)
+                } else {
+                    dst
+                };
+                self.icmp6_send(reply_src, src, &mut reply, 64);
+            }
+            (129, 0) => {
+                let id = be16(msg, 4);
+                let seq = be16(msg, 6);
+                if let Some((wid, wseq, slot)) = &mut self.ping6_wait {
+                    if *wid == id && *wseq == seq {
+                        *slot = Some(ticks());
+                    }
+                }
+            }
+            (135, 0) => self.handle_ns(src_mac, src, hop_limit, msg),
+            (136, 0) => self.handle_na(src_mac, src, hop_limit, msg),
+            (134, 0) => self.handle_ra(src_mac, src, hop_limit, msg),
+            (1, _) => {
+                // Destination unreachable: surface ECONNREFUSED
+                // to a connected UDP6 socket matching the quote.
+                if msg.len() >= 8 + 40 + 8 {
+                    let inner = &msg[8..];
+                    if inner[0] >> 4 == 6 && inner[6] == 17 {
+                        let orig_dst: Ipv6 = inner[24..40].try_into().unwrap();
+                        let sport = be16(inner, 40);
+                        let dport = be16(inner, 42);
+                        for slot in self.sockets.iter_mut().flatten() {
+                            if slot.kind == SockKind::Dgram
+                                && slot.udp_connected
+                                && slot.local_port == sport
+                                && slot.remote_port == dport
+                                && slot.remote_ip == IpAddr::V6(orig_dst)
+                            {
+                                slot.err = ECONNREFUSED;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Parse an ND option list; returns (src_ll, tgt_ll) MACs.
+    fn nd_options(msg: &[u8], mut off: usize) -> (Option<[u8; 6]>, Option<[u8; 6]>) {
+        let mut src_ll = None;
+        let mut tgt_ll = None;
+        while off + 2 <= msg.len() {
+            let ty = msg[off];
+            let len_units = msg[off + 1] as usize;
+            if len_units == 0 {
+                break; // malformed; stop (RFC 4861 §4.6)
+            }
+            let len = len_units * 8;
+            if off + len > msg.len() {
+                break;
+            }
+            if len == 8 && (ty == 1 || ty == 2) {
+                let mac: [u8; 6] = msg[off + 2..off + 8].try_into().unwrap();
+                if ty == 1 {
+                    src_ll = Some(mac);
+                } else {
+                    tgt_ll = Some(mac);
+                }
+            }
+            off += len;
+        }
+        (src_ll, tgt_ll)
+    }
+
+    fn handle_ns(&mut self, src_mac: [u8; 6], src: Ipv6, hop_limit: u8, msg: &[u8]) {
+        // RFC 4861 §7.1.1 validity: hop limit 255, code 0,
+        // target not multicast, src :: only for DAD (and then
+        // no source link-layer option).
+        if hop_limit != 255 || msg.len() < 24 {
+            self.rx_dropped += 1;
+            return;
+        }
+        let target: Ipv6 = msg[8..24].try_into().unwrap();
+        if is_multicast6(&target) {
+            self.rx_dropped += 1;
+            return;
+        }
+        let (src_ll, _) = Self::nd_options(msg, 24);
+        if src == IP6_ANY && src_ll.is_some() {
+            self.rx_dropped += 1;
+            return;
+        }
+        if src != IP6_ANY {
+            self.ndp_learn(src, src_ll.unwrap_or(src_mac));
+        }
+        if !self.is_our_addr6(&target) {
+            return;
+        }
+        // DAD probe from another node for our tentative
+        // address: that is a conflict (RFC 4862 §5.4.3) unless
+        // it is our own probe looped back (src MAC == ours).
+        let tentative = (target == self.ll && self.ll_state == V6AddrState::Tentative)
+            || (self.global == Some(target)
+                && self.global_state == V6AddrState::Tentative);
+        if tentative && src == IP6_ANY && src_mac != self.mac {
+            self.dad_conflict(target);
+            return;
+        }
+        if src == IP6_ANY {
+            return; // DAD probe: never answer with NA
+        }
+        if self.is_preferred_addr6(&target) {
+            self.send_na(target, src, true);
+        }
+    }
+
+    fn handle_na(&mut self, src_mac: [u8; 6], src: Ipv6, hop_limit: u8, msg: &[u8]) {
+        if hop_limit != 255 || msg.len() < 24 {
+            self.rx_dropped += 1;
+            return;
+        }
+        let target: Ipv6 = msg[8..24].try_into().unwrap();
+        if is_multicast6(&target) {
+            self.rx_dropped += 1;
+            return;
+        }
+        let (_, tgt_ll) = Self::nd_options(msg, 24);
+        // NA for our tentative address from another node = DAD
+        // conflict. Our own NA never arrives from the wire, so
+        // any such NA is someone else claiming the address.
+        let tentative = (target == self.ll && self.ll_state == V6AddrState::Tentative)
+            || (self.global == Some(target)
+                && self.global_state == V6AddrState::Tentative);
+        if tentative && src_mac != self.mac {
+            self.dad_conflict(target);
+            return;
+        }
+        if !self.is_our_addr6(&target) {
+            self.ndp_learn(target, tgt_ll.unwrap_or(src_mac));
+        }
+        let _ = src;
+    }
+
+    fn dad_conflict(&mut self, addr: Ipv6) {
+        if addr == self.ll {
+            self.ll_state = V6AddrState::Failed;
+        }
+        if self.global == Some(addr) {
+            self.global_state = V6AddrState::Failed;
+        }
+        if !self.quiet_logs {
+            crate::klog!(
+                "[net] ipv6 DAD conflict: {} is already in use; address disabled",
+                ip6_str(addr)
+            );
+        }
+    }
+
+    fn handle_ra(&mut self, src_mac: [u8; 6], src: Ipv6, hop_limit: u8, msg: &[u8]) {
+        // RFC 4861 §6.1.2 validity: hop limit 255, code 0,
+        // source must be link-local.
+        if hop_limit != 255 || msg.len() < 16 || !is_link_local6(&src) {
+            self.rx_dropped += 1;
+            return;
+        }
+        let managed = msg[5] & 0x80 != 0;
+        let router_lifetime = be16(msg, 6);
+        self.ndp_learn(src, src_mac);
+        let mut changed = false;
+        if router_lifetime > 0 && self.router != Some(src) {
+            self.router = Some(src);
+            changed = true;
+        }
+        if self.ra_managed != managed {
+            self.ra_managed = managed;
+            changed = true;
+        }
+        // Options.
+        let mut off = 16usize;
+        while off + 2 <= msg.len() {
+            let ty = msg[off];
+            let len_units = msg[off + 1] as usize;
+            if len_units == 0 {
+                break;
+            }
+            let len = len_units * 8;
+            if off + len > msg.len() {
+                break;
+            }
+            match ty {
+                1 if len == 8 => {
+                    let mac: [u8; 6] = msg[off + 2..off + 8].try_into().unwrap();
+                    self.ndp_learn(src, mac);
+                }
+                3 if len == 32 => {
+                    // Prefix information (RFC 4861 §4.6.2).
+                    let plen = msg[off + 2];
+                    let flags = msg[off + 3];
+                    let valid_lifetime = u32::from_be_bytes(
+                        msg[off + 4..off + 8].try_into().unwrap(),
+                    );
+                    let prefix: Ipv6 = msg[off + 16..off + 32].try_into().unwrap();
+                    if flags & 0x40 != 0 && plen == 64 && valid_lifetime > 0 {
+                        // Autonomous + /64: SLAAC (RFC 4862).
+                        let mut addr = prefix;
+                        addr[8..16].copy_from_slice(&self.ll[8..16]);
+                        if self.prefix != prefix || self.prefix_len != plen {
+                            self.prefix = prefix;
+                            self.prefix_len = plen;
+                            changed = true;
+                        }
+                        if self.global != Some(addr) {
+                            self.global = Some(addr);
+                            self.global_state = V6AddrState::Tentative;
+                            self.global_dad_sent = false;
+                            changed = true;
+                            if !self.quiet_logs {
+                                crate::klog!(
+                                    "[net] ipv6 SLAAC address {} (DAD pending)",
+                                    ip6_str(addr)
+                                );
+                            }
+                        }
+                    } else if flags & 0x80 != 0 && self.prefix_len == 0 {
+                        // On-link prefix only: remember for
+                        // next-hop decisions.
+                        self.prefix = prefix;
+                        self.prefix_len = plen;
+                    }
+                }
+                25 if len >= 24 => {
+                    // RDNSS (RFC 8106): first server wins.
+                    let dns: Ipv6 = msg[off + 8..off + 24].try_into().unwrap();
+                    if self.ra_dns != Some(dns) {
+                        self.ra_dns = Some(dns);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            off += len;
+        }
+        if changed && !self.quiet_logs {
+            crate::klog!(
+                "[net] ipv6 RA from {} router={} prefix={}/{} managed={} dns={}",
+                ip6_str(src),
+                self.router.map(ip6_str).unwrap_or_else(|| "-".into()),
+                ip6_str(self.prefix),
+                self.prefix_len,
+                managed,
+                self.ra_dns.map(ip6_str).unwrap_or_else(|| "-".into())
+            );
+        }
+        // Managed flag: addresses come from DHCPv6.
+        if managed
+            && self.global.is_none()
+            && self.dhcp6_phase == Dhcp6Phase::Idle
+            && self.ll_state == V6AddrState::Preferred
+        {
+            self.dhcp6_start();
+        }
+    }
+
+    /// DAD / RS / DHCPv6 timers, driven from poll_locked.
+    fn v6_tick(&mut self) {
+        if self.dev.is_none() {
+            return;
+        }
+        let now = ticks();
+        // Link-local DAD.
+        if self.ll_state == V6AddrState::Tentative {
+            if !self.ll_dad_sent {
+                self.ll_dad_sent = true;
+                self.dad_deadline = now + 100; // 1 s (RFC 4862)
+                let ll = self.ll;
+                self.ndp_solicit(IP6_ANY, ll);
+            } else if now >= self.dad_deadline {
+                self.ll_state = V6AddrState::Preferred;
+                crate::klog!(
+                    "[net] ipv6 link-local {} preferred (DAD ok)",
+                    ip6_str(self.ll)
+                );
+                self.rs_tries = 0;
+                self.rs_deadline = now; // solicit a router now
+            }
+        }
+        // Global DAD.
+        if let Some(global) = self.global {
+            if self.global_state == V6AddrState::Tentative {
+                if !self.global_dad_sent {
+                    self.global_dad_sent = true;
+                    self.global_dad_deadline = now + 100;
+                    self.ndp_solicit(IP6_ANY, global);
+                } else if now >= self.global_dad_deadline {
+                    self.global_state = V6AddrState::Preferred;
+                    crate::klog!(
+                        "[net] ipv6 global {} preferred (DAD ok)",
+                        ip6_str(global)
+                    );
+                }
+            }
+        }
+        // Router solicitation until an RA gives us a router.
+        if self.ll_state == V6AddrState::Preferred
+            && self.router.is_none()
+            && self.rs_tries < 5
+            && now >= self.rs_deadline
+        {
+            self.send_rs();
+            self.rs_tries += 1;
+            self.rs_deadline = now + 400; // 4 s between RS
+            if self.rs_tries >= 5
+                && self.global.is_none()
+                && self.dhcp6_phase == Dhcp6Phase::Idle
+            {
+                // No RA at all (e.g. a DHCPv6-only network):
+                // fall back to DHCPv6 for a global address.
+                crate::klog!("[net] ipv6 no RA after RS retries; trying DHCPv6");
+                self.dhcp6_start();
+            }
+        }
+        self.dhcp6_tick();
+    }
+
+    // --- DHCPv6 client (RFC 8415, IA_NA only) ---
+    // Started when an RA sets the Managed flag, or as a fallback
+    // when no RA arrives. Stateless DHCPv6 (information-request
+    // for DNS only) is not implemented; RDNSS covers DNS.
+
+    fn dhcp6_start(&mut self) {
+        if self.ll_state != V6AddrState::Preferred {
+            return;
+        }
+        self.dhcp6_phase = Dhcp6Phase::Solicit;
+        self.dhcp6_tries = 0;
+        self.dhcp6_deadline = 0;
+        self.dhcp6_xid = 0x4D55_00 ^ (ticks() as u32 & 0xFF) ^ self.mac[5] as u32;
+        crate::klog!("[net] dhcp6 solicit");
+    }
+
+    fn dhcp6_tick(&mut self) {
+        if self.dhcp6_phase == Dhcp6Phase::Idle {
+            return;
+        }
+        let now = ticks();
+        if now < self.dhcp6_deadline {
+            return;
+        }
+        if self.dhcp6_tries >= 6 {
+            self.dhcp6_phase = Dhcp6Phase::Idle;
+            crate::klog!("[net] dhcp6 gave up (no server); link-local/SLAAC only");
+            return;
+        }
+        let msg_type = match self.dhcp6_phase {
+            Dhcp6Phase::Solicit => 1,
+            Dhcp6Phase::Request => 3,
+            Dhcp6Phase::Idle => return,
+        };
+        self.dhcp6_send(msg_type);
+        self.dhcp6_tries += 1;
+        // 1s, 2s, 4s, 8s... retransmission backoff.
+        let backoff = 100u64 << self.dhcp6_tries.min(4);
+        self.dhcp6_deadline = now + backoff;
+    }
+
+    fn dhcp6_send(&mut self, msg_type: u8) {
+        let mut pkt = Vec::new();
+        pkt.push(msg_type);
+        pkt.extend_from_slice(&self.dhcp6_xid.to_be_bytes()[1..4]);
+        // Client DUID (option 1): DUID-LL, Ethernet.
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&10u16.to_be_bytes());
+        pkt.extend_from_slice(&3u16.to_be_bytes()); // DUID-LL
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // Ethernet
+        pkt.extend_from_slice(&self.mac);
+        // Server DUID (option 2) on Request.
+        if msg_type == 3 && !self.dhcp6_server_duid.is_empty() {
+            pkt.extend_from_slice(&2u16.to_be_bytes());
+            pkt.extend_from_slice(&(self.dhcp6_server_duid.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(&self.dhcp6_server_duid);
+        }
+        // IA_NA (option 3): IAID=1, T1=T2=0; on Request include
+        // the offered IA Address (option 5).
+        let ia_body_len = if msg_type == 3 && self.dhcp6_offer.is_some() {
+            12 + 4 + 24
+        } else {
+            12
+        };
+        pkt.extend_from_slice(&3u16.to_be_bytes());
+        pkt.extend_from_slice(&(ia_body_len as u16).to_be_bytes());
+        pkt.extend_from_slice(&1u32.to_be_bytes()); // IAID
+        pkt.extend_from_slice(&0u32.to_be_bytes()); // T1
+        pkt.extend_from_slice(&0u32.to_be_bytes()); // T2
+        if msg_type == 3 {
+            if let Some(addr) = self.dhcp6_offer {
+                pkt.extend_from_slice(&5u16.to_be_bytes());
+                pkt.extend_from_slice(&24u16.to_be_bytes());
+                pkt.extend_from_slice(&addr);
+                pkt.extend_from_slice(&0u32.to_be_bytes()); // preferred lifetime
+                pkt.extend_from_slice(&0u32.to_be_bytes()); // valid lifetime
+            }
+        }
+        // Elapsed time (option 8) + ORO (option 6: DNS=23).
+        pkt.extend_from_slice(&8u16.to_be_bytes());
+        pkt.extend_from_slice(&2u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&6u16.to_be_bytes());
+        pkt.extend_from_slice(&2u16.to_be_bytes());
+        pkt.extend_from_slice(&23u16.to_be_bytes());
+        let ll = self.ll;
+        self.udp_send_raw(
+            IpAddr::V6(ll),
+            546,
+            IpAddr::V6(IP6_ALL_DHCP6),
+            547,
+            &pkt,
+        );
+    }
+
+    fn dhcp6_handle(&mut self, src: IpAddr, data: &[u8]) {
+        if data.len() < 4 || self.dhcp6_phase == Dhcp6Phase::Idle {
+            return;
+        }
+        let msg_type = data[0];
+        let xid = u32::from_be_bytes([0, data[1], data[2], data[3]]);
+        if xid != self.dhcp6_xid & 0x00FF_FFFF {
+            return;
+        }
+        let mut server_duid: Vec<u8> = Vec::new();
+        let mut offered: Option<Ipv6> = None;
+        let mut dns: Option<Ipv6> = None;
+        let mut status_ok = true;
+        let mut off = 4usize;
+        while off + 4 <= data.len() {
+            let code = be16(data, off);
+            let len = be16(data, off + 2) as usize;
+            let body = off + 4;
+            if body + len > data.len() {
+                break;
+            }
+            match code {
+                2 => server_duid = data[body..body + len].to_vec(),
+                3 if len >= 12 => {
+                    // IA_NA: walk sub-options for IA Address.
+                    let mut sub = body + 12;
+                    while sub + 4 <= body + len {
+                        let scode = be16(data, sub);
+                        let slen = be16(data, sub + 2) as usize;
+                        let sbody = sub + 4;
+                        if sbody + slen > body + len {
+                            break;
+                        }
+                        if scode == 5 && slen >= 24 {
+                            offered = Some(data[sbody..sbody + 16].try_into().unwrap());
+                        }
+                        if scode == 13 && slen >= 2 && be16(data, sbody) != 0 {
+                            status_ok = false;
+                        }
+                        sub = sbody + slen;
+                    }
+                }
+                23 if len >= 16 => {
+                    dns = Some(data[body..body + 16].try_into().unwrap());
+                }
+                13 if len >= 2 && be16(data, body) != 0 => {
+                    status_ok = false;
+                }
+                _ => {}
+            }
+            off = body + len;
+        }
+        if !status_ok {
+            crate::klog!("[net] dhcp6 server returned an error status");
+            self.dhcp6_phase = Dhcp6Phase::Idle;
+            return;
+        }
+        match (self.dhcp6_phase, msg_type) {
+            (Dhcp6Phase::Solicit, 2) => {
+                // Advertise -> Request the offered address.
+                if let Some(addr) = offered {
+                    self.dhcp6_offer = Some(addr);
+                    self.dhcp6_server_duid = server_duid;
+                    if let IpAddr::V6(server) = src {
+                        self.dhcp6_server = Some(server);
+                    }
+                    self.dhcp6_phase = Dhcp6Phase::Request;
+                    self.dhcp6_tries = 0;
+                    self.dhcp6_deadline = 0;
+                    crate::klog!("[net] dhcp6 advertise {}; requesting", ip6_str(addr));
+                }
+            }
+            (Dhcp6Phase::Request, 7) => {
+                // Reply -> bind (DAD still applies).
+                if let Some(addr) = offered.or(self.dhcp6_offer) {
+                    self.global = Some(addr);
+                    self.global_state = V6AddrState::Tentative;
+                    self.global_dad_sent = false;
+                    if let Some(d) = dns {
+                        self.ra_dns = Some(d);
+                    }
+                    self.dhcp6_phase = Dhcp6Phase::Idle;
+                    crate::klog!(
+                        "[net] dhcp6 bound {} (DAD pending) dns={}",
+                        ip6_str(addr),
+                        self.ra_dns.map(ip6_str).unwrap_or_else(|| "-".into())
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     // -------------------------------------------------------------------
     // Receive path
     // -------------------------------------------------------------------
@@ -2426,6 +3566,10 @@ impl NetState {
         match be16(frame, 12) {
             0x0806 => self.handle_arp(&frame[14..]),
             0x0800 => self.handle_ipv4(&frame[14..]),
+            0x86DD => {
+                let src_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+                self.handle_ipv6(src_mac, &frame[14..])
+            }
             _ => {
                 self.rx_dropped += 1;
             }
@@ -2497,8 +3641,8 @@ impl NetState {
         let payload = pkt[ihl..total].to_vec();
         match proto {
             1 => self.handle_icmp(src, dst, &payload),
-            17 => self.handle_udp(src, dst, &payload),
-            6 => self.handle_tcp(src, dst, &payload),
+            17 => self.handle_udp(IpAddr::V4(src), IpAddr::V4(dst), &payload),
+            6 => self.handle_tcp(IpAddr::V4(src), IpAddr::V4(dst), &payload),
             _ => {
                 self.rx_dropped += 1;
             }
@@ -2551,7 +3695,7 @@ impl NetState {
                                     && slot.udp_connected
                                     && slot.local_port == sport
                                     && slot.remote_port == dport
-                                    && slot.remote_ip == orig_dst
+                                    && slot.remote_ip == IpAddr::V4(orig_dst)
                                 {
                                     slot.err = ECONNREFUSED;
                                 }
@@ -2564,7 +3708,7 @@ impl NetState {
         }
     }
 
-    fn handle_udp(&mut self, src: Ip, dst: Ip, seg: &[u8]) {
+    fn handle_udp(&mut self, src: IpAddr, dst: IpAddr, seg: &[u8]) {
         if seg.len() < 8 {
             self.rx_dropped += 1;
             return;
@@ -2585,9 +3729,13 @@ impl NetState {
         }
         let data = &seg[8..];
 
-        // DHCP client port.
-        if dport == 68 {
+        // DHCP client ports (v4 68, v6 546).
+        if dport == 68 && matches!(dst, IpAddr::V4(_)) {
             self.dhcp_handle(data);
+            return;
+        }
+        if dport == 546 && matches!(dst, IpAddr::V6(_)) {
+            self.dhcp6_handle(src, data);
             return;
         }
         // Internal DNS resolver port.
@@ -2605,7 +3753,10 @@ impl NetState {
             if slot.kind != SockKind::Dgram || slot.local_port != dport {
                 continue;
             }
-            if slot.local_ip != IP_ANY && slot.local_ip != dst && !is_loopback(dst) {
+            if slot.family != dst.family() {
+                continue;
+            }
+            if !slot.local_ip.is_unspecified() && slot.local_ip != dst && !dst.is_loopback() {
                 continue;
             }
             if slot.udp_connected
@@ -2625,35 +3776,65 @@ impl NetState {
             delivered = true;
             break;
         }
-        if !delivered && dst != IP_BROADCAST && !is_loopback(dst) && self.configured {
-            // ICMP port unreachable (type 3, code 3) with the
-            // original IP header + 8 bytes, as RFC 792 requires.
-            let mut msg = alloc::vec![0u8; 8 + 20 + 8];
-            msg[0] = 3;
-            msg[1] = 3;
-            // Rebuild a minimal original header for the quote.
-            msg[8] = 0x45;
-            put_be16(&mut msg, 10, (20 + len) as u16);
-            msg[16] = 64;
-            msg[17] = 17;
-            msg[20..24].copy_from_slice(&src);
-            msg[24..28].copy_from_slice(&dst);
-            msg[28..36].copy_from_slice(&seg[..8]);
-            let sum = csum(&msg);
-            put_be16(&mut msg, 2, sum);
-            self.ip_send(self.ip, src, 1, &msg);
+        if !delivered
+            && dst != IpAddr::V4(IP_BROADCAST)
+            && !dst.is_loopback()
+            && !is_multicast6_dst(dst)
+            && (self.configured || matches!(dst, IpAddr::V6(_)))
+        {
+            // Port unreachable with the original IP header + 8
+            // bytes quoted, as RFC 792 / RFC 4443 require.
+            match (src, dst) {
+                (IpAddr::V4(src4), IpAddr::V4(dst4)) => {
+                    let mut msg = alloc::vec![0u8; 8 + 20 + 8];
+                    msg[0] = 3;
+                    msg[1] = 3;
+                    msg[8] = 0x45;
+                    put_be16(&mut msg, 10, (20 + len) as u16);
+                    msg[16] = 64;
+                    msg[17] = 17;
+                    msg[20..24].copy_from_slice(&src4);
+                    msg[24..28].copy_from_slice(&dst4);
+                    msg[28..36].copy_from_slice(&seg[..8]);
+                    let sum = csum(&msg);
+                    put_be16(&mut msg, 2, sum);
+                    self.ip_send(self.ip, src4, 1, &msg);
+                }
+                (IpAddr::V6(src6), IpAddr::V6(dst6)) => {
+                    let mut msg = alloc::vec![0u8; 8 + 40 + 8];
+                    msg[0] = 1; // destination unreachable
+                    msg[1] = 4; // port unreachable
+                    msg[8] = 0x60;
+                    put_be16(&mut msg, 12, len as u16);
+                    msg[14] = 64;
+                    msg[15] = 17;
+                    msg[16..32].copy_from_slice(&src6);
+                    msg[32..48].copy_from_slice(&dst6);
+                    msg[48..56].copy_from_slice(&seg[..8]);
+                    let sum = csum_pseudo(
+                        IpAddr::V6(dst6),
+                        IpAddr::V6(src6),
+                        58,
+                        &msg,
+                    );
+                    put_be16(&mut msg, 2, sum);
+                    self.ip6_send(dst6, src6, 58, &msg, 64);
+                }
+                _ => {}
+            }
         }
     }
 
     fn udp_send_raw(
         &mut self,
-        src_ip: Ip,
+        src_ip: IpAddr,
         src_port: u16,
-        dst_ip: Ip,
+        dst_ip: IpAddr,
         dst_port: u16,
         data: &[u8],
     ) -> bool {
-        if data.len() + 8 + 20 > MTU {
+        let ip_hdr = if matches!(dst_ip, IpAddr::V6(_)) { 40 } else { 20 };
+        if data.len() + 8 + ip_hdr > MTU {
             return false;
         }
         let mut seg = alloc::vec![0u8; 8 + data.len()];
@@ -2666,7 +3847,16 @@ impl NetState {
             sum = 0xFFFF; // 0 means "no checksum" on the wire
         }
         put_be16(&mut seg, 6, sum);
-        self.ip_send(src_ip, dst_ip, 17, &seg)
+        self.ip_send_any(src_ip, dst_ip, 17, &seg)
+    }
+
+    /// Family-dispatching IP send for UDP/TCP.
+    fn ip_send_any(&mut self, src: IpAddr, dst: IpAddr, proto: u8, payload: &[u8]) -> bool {
+        match (src, dst) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => self.ip_send(s, d, proto, payload),
+            (IpAddr::V6(s), IpAddr::V6(d)) => self.ip6_send(s, d, proto, payload, 64),
+            _ => false,
+        }
     }
 }
 
@@ -2705,7 +3895,7 @@ impl NetState {
         cid[1..7].copy_from_slice(&self.mac);
         opt(&mut pkt, 61, &cid);
         pkt[o] = 255;
-        self.udp_send_raw(IP_ANY, 68, IP_BROADCAST, 67, &pkt);
+        self.udp_send_raw(IpAddr::V4(IP_ANY), 68, IpAddr::V4(IP_BROADCAST), 67, &pkt);
     }
 
     fn dhcp_tick(&mut self) {
@@ -2920,8 +4110,8 @@ fn dns_decode_name(msg: &[u8], mut off: usize) -> Option<String> {
 
 impl NetState {
     fn dns_handle(&mut self, msg: &[u8]) {
-        let (want_id, already) = match &self.dns_wait {
-            Some(w) => (w.id, w.result.is_some()),
+        let (want_id, already, qtype) = match &self.dns_wait {
+            Some(w) => (w.id, w.result.is_some(), w.qtype),
             None => return,
         };
         if already || msg.len() < 12 || be16(msg, 0) != want_id {
@@ -2932,7 +4122,7 @@ impl NetState {
             return; // not a response
         }
         let rcode = flags & 0x000F;
-        let result: Result<Ip, &'static str> = if rcode == 3 {
+        let result: Result<IpAddr, &'static str> = if rcode == 3 {
             Err("NXDOMAIN")
         } else if rcode != 0 {
             Err("DNS server error")
@@ -2940,7 +4130,11 @@ impl NetState {
             let qd = be16(msg, 4) as usize;
             let an = be16(msg, 6) as usize;
             let mut off = 12usize;
-            let mut parsed = Err("no A record in answer");
+            let mut parsed = Err(if qtype == 28 {
+                "no AAAA record in answer"
+            } else {
+                "no A record in answer"
+            });
             let mut ok = true;
             for _ in 0..qd {
                 match dns_skip_name(msg, off) {
@@ -2967,8 +4161,12 @@ impl NetState {
                     if rdata + rdlen > msg.len() {
                         break;
                     }
-                    if rtype == 1 && rdlen == 4 {
-                        parsed = Ok(msg[rdata..rdata + 4].try_into().unwrap());
+                    if rtype == 1 && rdlen == 4 && qtype == 1 {
+                        parsed = Ok(IpAddr::V4(msg[rdata..rdata + 4].try_into().unwrap()));
+                        break;
+                    }
+                    if rtype == 28 && rdlen == 16 && qtype == 28 {
+                        parsed = Ok(IpAddr::V6(msg[rdata..rdata + 16].try_into().unwrap()));
                         break;
                     }
                     if rtype == 5 {
@@ -2995,16 +4193,42 @@ impl NetState {
     }
 }
 
-/// Resolve a hostname to an IPv4 address via the DHCP-provided DNS
-/// server. Blocking; syscall/command context only.
+/// Resolve a hostname to an IPv4 address (A record).
 pub fn dns_resolve(name: &str) -> Result<Ip, &'static str> {
-    if let Some(ip) = parse_ip(name) {
-        return Ok(ip);
+    match dns_resolve_family(name, 1)? {
+        IpAddr::V4(ip) => Ok(ip),
+        IpAddr::V6(_) => Err("unexpected AAAA answer"),
+    }
+}
+
+/// Resolve a hostname to an IPv6 address (AAAA record).
+pub fn dns_resolve6(name: &str) -> Result<Ipv6, &'static str> {
+    match dns_resolve_family(name, 28)? {
+        IpAddr::V6(ip) => Ok(ip),
+        IpAddr::V4(_) => Err("unexpected A answer"),
+    }
+}
+
+/// DNS lookup over whichever transport has a server: the
+/// DHCPv4-provided server first, else the RA/DHCPv6 one.
+/// Blocking; syscall/command context only.
+fn dns_resolve_family(name: &str, qtype: u16) -> Result<IpAddr, &'static str> {
+    if qtype == 1 {
+        if let Some(ip) = parse_ip(name) {
+            return Ok(IpAddr::V4(ip));
+        }
+    } else if let Some(ip) = parse_ip6(name) {
+        return Ok(IpAddr::V6(ip));
     }
     if name == "localhost" {
-        return Ok(IP_LOOPBACK);
+        return Ok(if qtype == 28 {
+            IpAddr::V6(IP6_LOOPBACK)
+        } else {
+            IpAddr::V4(IP_LOOPBACK)
+        });
     }
-    if !wait_configured(5000) {
+    let have_v4_dns = with_net(|s| s.dns != IP_ANY);
+    if have_v4_dns && !wait_configured(5000) {
         return Err("network not configured (no DHCP lease)");
     }
     let mut current = String::from(name);
@@ -3017,14 +4241,26 @@ pub fn dns_resolve(name: &str) -> Result<Ip, &'static str> {
                 s.dns_wait = Some(DnsWait {
                     port,
                     id,
+                    qtype,
                     result: None,
                     cname: None,
                 });
-                (port, id, s.dns, if is_loopback(s.dns) { IP_LOOPBACK } else { s.ip })
+                if s.dns != IP_ANY {
+                    (
+                        port,
+                        id,
+                        IpAddr::V4(s.dns),
+                        IpAddr::V4(if is_loopback(s.dns) { IP_LOOPBACK } else { s.ip }),
+                    )
+                } else if let Some(dns6) = s.ra_dns {
+                    (port, id, IpAddr::V6(dns6), IpAddr::V6(s.v6_source_for(&dns6)))
+                } else {
+                    (port, id, IpAddr::V4(IP_ANY), IpAddr::V4(IP_ANY))
+                }
             });
-            if dns_ip == IP_ANY {
+            if dns_ip.is_unspecified() {
                 with_net(|s| s.dns_wait = None);
-                return Err("no DNS server from DHCP");
+                return Err("no DNS server (DHCP/RA/DHCPv6)");
             }
             let mut query = Vec::new();
             query.extend_from_slice(&id.to_be_bytes());
@@ -3035,10 +4271,16 @@ pub fn dns_resolve(name: &str) -> Result<Ip, &'static str> {
                 with_net(|s| s.dns_wait = None);
                 return Err("invalid hostname");
             }
-            query.extend_from_slice(&1u16.to_be_bytes()); // A
+            query.extend_from_slice(&qtype.to_be_bytes()); // A or AAAA
             query.extend_from_slice(&1u16.to_be_bytes()); // IN
-            if !is_loopback(dns_ip) {
-                NetState::resolve_mac_blocking(dns_ip);
+            match dns_ip {
+                IpAddr::V4(ip) if !is_loopback(ip) => {
+                    NetState::resolve_mac_blocking(ip);
+                }
+                IpAddr::V6(ip) if ip != IP6_LOOPBACK => {
+                    NetState::resolve_ndp_blocking(ip);
+                }
+                _ => {}
             }
             with_net(|s| {
                 s.udp_send_raw(src_ip, port, dns_ip, 53, &query);
@@ -3156,9 +4398,9 @@ impl NetState {
     #[allow(clippy::too_many_arguments)]
     fn tcp_segment_raw(
         &mut self,
-        src_ip: Ip,
+        src_ip: IpAddr,
         src_port: u16,
-        dst_ip: Ip,
+        dst_ip: IpAddr,
         dst_port: u16,
         flags: u8,
         seq: u32,
@@ -3168,7 +4410,8 @@ impl NetState {
         with_mss: bool,
     ) -> bool {
         let hdr_len = if with_mss { 24 } else { 20 };
-        if hdr_len + payload.len() + 20 > MTU {
+        let ip_hdr = if matches!(dst_ip, IpAddr::V6(_)) { 40 } else { 20 };
+        if hdr_len + payload.len() + ip_hdr > MTU {
             return false;
         }
         let mut seg = alloc::vec![0u8; hdr_len + payload.len()];
@@ -3182,12 +4425,12 @@ impl NetState {
         if with_mss {
             seg[20] = 2; // MSS option
             seg[21] = 4;
-            put_be16(&mut seg, 22, (MTU - 40) as u16);
+            put_be16(&mut seg, 22, (MTU - ip_hdr - 20) as u16);
         }
         seg[hdr_len..].copy_from_slice(payload);
         let sum = csum_pseudo(src_ip, dst_ip, 6, &seg);
         put_be16(&mut seg, 16, sum);
-        self.ip_send(src_ip, dst_ip, 6, &seg)
+        self.ip_send_any(src_ip, dst_ip, 6, &seg)
     }
 
     fn tcp_send_ack(&mut self, id: u32) {
@@ -3224,7 +4467,8 @@ impl NetState {
                 let unsent = s.tx_buf.len().saturating_sub(data_sent);
                 let in_flight = s.snd_nxt.wrapping_sub(s.snd_una);
                 let usable = (s.peer_wnd as i64 - in_flight as i64).max(0) as usize;
-                let n = unsent.min(s.peer_mss).min(usable).min(MTU - 40);
+                let mss_cap = if s.family == 10 { MTU - 60 } else { MTU - 40 };
+                let n = unsent.min(s.peer_mss).min(usable).min(mss_cap);
                 if n > 0 {
                     let payload = s.tx_buf[data_sent..data_sent + n].to_vec();
                     (s.state, s.snd_nxt, s.rcv_nxt, payload, false)
@@ -3314,7 +4558,8 @@ impl NetState {
                             false,
                         )
                     } else {
-                        let n = s.tx_buf.len().min(s.peer_mss).min(MTU - 40);
+                        let mss_cap = if s.family == 10 { MTU - 60 } else { MTU - 40 };
+                        let n = s.tx_buf.len().min(s.peer_mss).min(mss_cap);
                         (
                             s.state,
                             s.snd_una,
@@ -3406,7 +4651,7 @@ impl NetState {
         }
     }
 
-    fn handle_tcp(&mut self, src: Ip, dst: Ip, seg: &[u8]) {
+    fn handle_tcp(&mut self, src: IpAddr, dst: IpAddr, seg: &[u8]) {
         if seg.len() < 20 {
             self.rx_dropped += 1;
             return;
@@ -3455,11 +4700,12 @@ impl NetState {
         let mut listener: Option<u32> = None;
         for (i, slot) in self.sockets.iter().enumerate() {
             if let Some(s) = slot {
-                if s.kind != SockKind::Stream || s.local_port != dport {
+                if s.kind != SockKind::Stream || s.local_port != dport || s.family != dst.family()
+                {
                     continue;
                 }
                 if s.state == TcpState::Listen {
-                    if s.local_ip == IP_ANY || s.local_ip == dst || is_loopback(dst) {
+                    if s.local_ip.is_unspecified() || s.local_ip == dst || dst.is_loopback() {
                         listener = Some(i as u32);
                     }
                 } else if s.remote_port == sport && s.remote_ip == src {
@@ -3557,9 +4803,9 @@ impl NetState {
                     }
                     crate::klog!(
                         "[net] tcp established {}:{} -> {}:{}",
-                        ip_str(dst),
+                        ipaddr_str(dst),
                         dport,
-                        ip_str(src),
+                        ipaddr_str(src),
                         sport
                     );
                     self.tcp_send_ack(id);
@@ -3579,9 +4825,9 @@ impl NetState {
                         }
                         crate::klog!(
                             "[net] tcp accepted {}:{} <- {}:{}",
-                            ip_str(dst),
+                            ipaddr_str(dst),
                             dport,
-                            ip_str(src),
+                            ipaddr_str(src),
                             sport
                         );
                     }
@@ -3597,15 +4843,21 @@ impl NetState {
     fn tcp_accept_syn(
         &mut self,
         listener: u32,
-        src: Ip,
+        src: IpAddr,
         sport: u16,
-        dst: Ip,
+        dst: IpAddr,
         seq: u32,
         peer_mss: usize,
         window: u32,
     ) {
-        let (backlog, queued, local_ip, local_port) = match self.sock(listener) {
-            Some(s) => (s.backlog, s.accept_queue.len(), s.local_ip, s.local_port),
+        let (backlog, queued, local_ip, local_port, family) = match self.sock(listener) {
+            Some(s) => (
+                s.backlog,
+                s.accept_queue.len(),
+                s.local_ip,
+                s.local_port,
+                s.family,
+            ),
             None => return,
         };
         if queued >= backlog.max(1) {
@@ -3616,14 +4868,20 @@ impl NetState {
             None => return,
         };
         let iss = self.next_isn();
-        let mut s = Socket::new(SockKind::Stream);
+        let mut s = Socket::new(SockKind::Stream, family);
         s.refs = 1; // owned by the accept queue until accept()
-        s.local_ip = if local_ip == IP_ANY {
-            if is_loopback(src) { IP_LOOPBACK } else { self.ip }
+        s.local_ip = if local_ip.is_unspecified() {
+            // The address the SYN was sent to (loopback stays
+            // loopback; a v4 broadcast SYN is answered from our
+            // configured address).
+            if dst == IpAddr::V4(IP_BROADCAST) {
+                IpAddr::V4(self.ip)
+            } else {
+                dst
+            }
         } else {
             local_ip
         };
-        let _ = dst;
         s.local_port = local_port;
         s.remote_ip = src;
         s.remote_port = sport;
@@ -3785,6 +5043,14 @@ pub struct NetInfo {
     pub dns: Ip,
     pub configured: bool,
     pub dhcp_bound: bool,
+    pub ll: Ipv6,
+    pub ll_state: &'static str,
+    pub global: Option<Ipv6>,
+    pub global_state: &'static str,
+    pub router: Option<Ipv6>,
+    pub ra_dns: Option<Ipv6>,
+    pub prefix: Ipv6,
+    pub prefix_len: u8,
     pub rx_frames: u64,
     pub tx_frames: u64,
     pub rx_dropped: u64,
@@ -3806,6 +5072,14 @@ pub fn info() -> NetInfo {
             dns: s.dns,
             configured: s.configured,
             dhcp_bound: s.dhcp_bound,
+            ll: s.ll,
+            ll_state: s.ll_state.name(),
+            global: s.global,
+            global_state: s.global_state.name(),
+            router: s.router,
+            ra_dns: s.ra_dns,
+            prefix: s.prefix,
+            prefix_len: s.prefix_len,
             rx_frames: s.rx_frames,
             tx_frames: s.tx_frames,
             rx_dropped: s.rx_dropped,
@@ -3883,10 +5157,67 @@ pub fn ping(dst: Ip, timeout_ms: u64) -> Result<u64, &'static str> {
     }
 }
 
+/// One ICMPv6 echo round trip. Returns RTT in ms (10 ms tick grain).
+pub fn ping6(dst: Ipv6, timeout_ms: u64) -> Result<u64, &'static str> {
+    if dst != IP6_LOOPBACK {
+        if !present() {
+            return Err("no NIC");
+        }
+        // Wait briefly for DAD so the source address is usable.
+        let deadline = ticks() + 300;
+        loop {
+            let ready = with_net(|s| {
+                s.ll_state == V6AddrState::Preferred || s.is_preferred_addr6(&dst)
+            });
+            if ready || ticks() >= deadline {
+                break;
+            }
+            sleep_ms(10);
+        }
+        NetState::resolve_ndp_blocking(dst);
+    }
+    let (id, seq, src) = with_net(|s| {
+        s.ping_seq = s.ping_seq.wrapping_add(1);
+        let seq = s.ping_seq;
+        s.ping6_wait = Some((0x4D55, seq, None));
+        (0x4D55u16, seq, s.v6_source_for(&dst))
+    });
+    let mut msg = alloc::vec![0u8; 8 + 32];
+    msg[0] = 128; // echo request
+    put_be16(&mut msg, 4, id);
+    put_be16(&mut msg, 6, seq);
+    for (i, b) in msg[8..].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let sent_at = ticks();
+    let sent = with_net(|s| s.icmp6_send(src, dst, &mut msg, 64));
+    if !sent {
+        with_net(|s| s.ping6_wait = None);
+        return Err("send failed (NDP unresolved?)");
+    }
+    let deadline = ticks() + timeout_ms / 10;
+    loop {
+        poll();
+        let reply = with_net(|s| match &s.ping6_wait {
+            Some((_, _, slot)) => *slot,
+            None => None,
+        });
+        if let Some(at) = reply {
+            with_net(|s| s.ping6_wait = None);
+            return Ok((at - sent_at) * 10);
+        }
+        if ticks() >= deadline {
+            with_net(|s| s.ping6_wait = None);
+            return Err("timeout");
+        }
+        sleep_ms(5);
+    }
+}
+
 // --- Socket operations (single-step; blocking loops live in the
 // --- syscall layer, which owns user copies and timeouts) ---
 
-pub fn sock_create(kind: SockKind, nonblock: bool) -> Result<u32, i64> {
+pub fn sock_create(kind: SockKind, nonblock: bool, family: u8) -> Result<u32, i64> {
     with_net(|s| {
         if s.dev.is_none() {
             // Loopback-only sockets still work without a NIC? No:
@@ -3897,7 +5228,7 @@ pub fn sock_create(kind: SockKind, nonblock: bool) -> Result<u32, i64> {
         }
         for (i, slot) in s.sockets.iter_mut().enumerate() {
             if slot.is_none() {
-                let mut sock = Socket::new(kind);
+                let mut sock = Socket::new(kind, family);
                 sock.nonblock = nonblock;
                 *slot = Some(sock);
                 return Ok(i as u32);
@@ -3968,19 +5299,28 @@ pub fn sock_unref(id: u32) {
     });
 }
 
-pub fn sock_bind(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
+pub fn sock_bind(id: u32, ip: IpAddr, port: u16) -> Result<(), i64> {
     with_net(|s| {
-        let (kind, state, cur_port) = match s.sock(id) {
-            Some(sock) => (sock.kind, sock.state, sock.local_port),
+        let (kind, state, cur_port, family) = match s.sock(id) {
+            Some(sock) => (sock.kind, sock.state, sock.local_port, sock.family),
             None => return Err(ENOTSOCK),
         };
+        if ip.family() != family {
+            return Err(EAFNOSUPPORT);
+        }
         if kind == SockKind::Stream && state != TcpState::Closed {
             return Err(EINVAL);
         }
         if cur_port != 0 && port != 0 {
             return Err(EINVAL);
         }
-        if ip != IP_ANY && ip != s.ip && !is_loopback(ip) {
+        let local_ok = match ip {
+            IpAddr::V4(v4) => v4 == IP_ANY || v4 == s.ip || is_loopback(v4),
+            IpAddr::V6(v6) => {
+                v6 == IP6_ANY || v6 == IP6_LOOPBACK || s.is_our_addr6(&v6)
+            }
+        };
+        if !local_ok {
             return Err(EADDRNOTAVAIL);
         }
         let port = if port == 0 { s.alloc_ephemeral() } else { port };
@@ -4019,13 +5359,24 @@ pub fn sock_listen(id: u32, backlog: i64) -> Result<(), i64> {
 
 /// Start a TCP connect (SYN) or set the UDP peer. Completion is
 /// observed via sock_connect_status.
-pub fn sock_connect_start(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
-    if !is_loopback(ip) {
+pub fn sock_connect_start(id: u32, ip: IpAddr, port: u16) -> Result<(), i64> {
+    let family = with_net(|s| s.sock(id).map(|x| x.family)).ok_or(ENOTSOCK)?;
+    if ip.family() != family {
+        return Err(EAFNOSUPPORT);
+    }
+    if !ip.is_loopback() {
         if !present() {
             return Err(ENETDOWN);
         }
-        if !wait_configured(5000) {
-            return Err(ENETDOWN);
+        match ip {
+            IpAddr::V4(_) => {
+                if !wait_configured(5000) {
+                    return Err(ENETDOWN);
+                }
+            }
+            IpAddr::V6(v6) => {
+                NetState::resolve_ndp_blocking(v6);
+            }
         }
     }
     with_net(|s| {
@@ -4038,14 +5389,19 @@ pub fn sock_connect_start(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
                         sock.local_port = p;
                     }
                 }
-                let our_ip = s.ip;
+                let our_ip = match ip {
+                    IpAddr::V4(v4) => {
+                        IpAddr::V4(if is_loopback(v4) { IP_LOOPBACK } else { s.ip })
+                    }
+                    IpAddr::V6(v6) => IpAddr::V6(s.v6_source_for(&v6)),
+                };
                 if let Some(sock) = s.sock(id) {
                     sock.remote_ip = ip;
                     sock.remote_port = port;
                     sock.udp_connected = true;
                     sock.err = 0;
-                    if sock.local_ip == IP_ANY {
-                        sock.local_ip = if is_loopback(ip) { IP_LOOPBACK } else { our_ip };
+                    if sock.local_ip.is_unspecified() {
+                        sock.local_ip = our_ip;
                     }
                 }
                 Ok(())
@@ -4068,9 +5424,14 @@ pub fn sock_connect_start(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
                     }
                 }
                 let iss = s.next_isn();
-                let local_ip = if is_loopback(ip) { IP_LOOPBACK } else { s.ip };
+                let local_ip = match ip {
+                    IpAddr::V4(v4) => {
+                        IpAddr::V4(if is_loopback(v4) { IP_LOOPBACK } else { s.ip })
+                    }
+                    IpAddr::V6(v6) => IpAddr::V6(s.v6_source_for(&v6)),
+                };
                 if let Some(sock) = s.sock(id) {
-                    if sock.local_ip == IP_ANY {
+                    if sock.local_ip.is_unspecified() {
                         sock.local_ip = local_ip;
                     }
                     sock.remote_ip = ip;
@@ -4086,18 +5447,30 @@ pub fn sock_connect_start(id: u32, ip: Ip, port: u16) -> Result<(), i64> {
                     sock.rto_deadline = ticks() + RTO_INIT_TICKS;
                     sock.connect_deadline = ticks() + 1000; // 10 s
                 }
-                crate::klog!("[net] tcp connect -> {}:{}", ip_str(ip), port);
-                // SYN may fail to leave if ARP is unresolved; the
-                // retransmit timer (and an early retry below via
-                // poll) resends it.
-                if !is_loopback(ip) {
-                    let hop = s.next_hop(ip);
-                    if s.arp_lookup(hop).is_none() {
-                        s.arp_request(hop);
-                        if let Some(sock) = s.sock(id) {
-                            sock.rto_deadline = ticks() + 20; // retry soon
+                crate::klog!("[net] tcp connect -> {}:{}", ipaddr_str(ip), port);
+                // SYN may fail to leave if ARP/NDP is unresolved;
+                // the retransmit timer resends it.
+                match ip {
+                    IpAddr::V4(v4) if !is_loopback(v4) => {
+                        let hop = s.next_hop(v4);
+                        if s.arp_lookup(hop).is_none() {
+                            s.arp_request(hop);
+                            if let Some(sock) = s.sock(id) {
+                                sock.rto_deadline = ticks() + 20; // retry soon
+                            }
                         }
                     }
+                    IpAddr::V6(v6) if v6 != IP6_LOOPBACK => {
+                        let hop = s.next_hop6(&v6);
+                        if s.ndp_lookup(&hop).is_none() && !s.is_preferred_addr6(&v6) {
+                            let src = s.v6_source_for(&hop);
+                            s.ndp_solicit(src, hop);
+                            if let Some(sock) = s.sock(id) {
+                                sock.rto_deadline = ticks() + 20;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 s.tcp_segment(id, TCP_SYN, iss, 0, &[], true);
                 Ok(())
@@ -4161,7 +5534,7 @@ pub fn sock_accept(id: u32) -> Result<u32, i64> {
 /// Send data. TCP: copies into the tx buffer (short count when
 /// full, EAGAIN when no space). UDP: one datagram to `dst` or the
 /// connected peer.
-pub fn sock_send(id: u32, data: &[u8], dst: Option<(Ip, u16)>) -> Result<usize, i64> {
+pub fn sock_send(id: u32, data: &[u8], dst: Option<(IpAddr, u16)>) -> Result<usize, i64> {
     poll();
     // UDP to a new destination may need ARP first (blocking,
     // outside the lock).
@@ -4172,14 +5545,21 @@ pub fn sock_send(id: u32, data: &[u8], dst: Option<(Ip, u16)>) -> Result<usize, 
         _ => None,
     });
     if let Some((ip, _)) = udp_dst {
-        if ip != IP_ANY && ip != IP_BROADCAST && !is_loopback(ip) {
+        if !ip.is_unspecified() && ip != IpAddr::V4(IP_BROADCAST) && !ip.is_loopback() {
             if !present() {
                 return Err(ENETDOWN);
             }
-            if !wait_configured(5000) {
-                return Err(ENETDOWN);
+            match ip {
+                IpAddr::V4(v4) => {
+                    if !wait_configured(5000) {
+                        return Err(ENETDOWN);
+                    }
+                    NetState::resolve_mac_blocking(v4);
+                }
+                IpAddr::V6(v6) => {
+                    NetState::resolve_ndp_blocking(v6);
+                }
             }
-            NetState::resolve_mac_blocking(ip);
         }
     }
     with_net(|s| {
@@ -4196,7 +5576,11 @@ pub fn sock_send(id: u32, data: &[u8], dst: Option<(Ip, u16)>) -> Result<usize, 
                         (sock.remote_ip, sock.remote_port)
                     }
                 };
-                if data.len() + 28 > MTU {
+                if dst_ip.family() != s.sock(id).map(|x| x.family).unwrap_or(0) {
+                    return Err(EAFNOSUPPORT);
+                }
+                let overhead = if dst_ip.family() == 10 { 48 } else { 28 };
+                if data.len() + overhead > MTU {
                     return Err(EMSGSIZE);
                 }
                 if s.sock(id).map(|x| x.local_port).unwrap_or(0) == 0 {
@@ -4205,17 +5589,21 @@ pub fn sock_send(id: u32, data: &[u8], dst: Option<(Ip, u16)>) -> Result<usize, 
                         sock.local_port = p;
                     }
                 }
-                let our_ip = s.ip;
-                let (src_ip, src_port) = {
+                let (bound_ip, src_port) = {
                     let sock = s.sock(id).unwrap();
-                    let src = if sock.local_ip != IP_ANY {
-                        sock.local_ip
-                    } else if is_loopback(dst_ip) {
-                        IP_LOOPBACK
-                    } else {
-                        our_ip
-                    };
-                    (src, sock.local_port)
+                    (sock.local_ip, sock.local_port)
+                };
+                let src_ip = if !bound_ip.is_unspecified() {
+                    bound_ip
+                } else {
+                    match dst_ip {
+                        IpAddr::V4(v4) => IpAddr::V4(if is_loopback(v4) {
+                            IP_LOOPBACK
+                        } else {
+                            s.ip
+                        }),
+                        IpAddr::V6(v6) => IpAddr::V6(s.v6_source_for(&v6)),
+                    }
                 };
                 if s.udp_send_raw(src_ip, src_port, dst_ip, dst_port, data) {
                     Ok(data.len())
@@ -4263,7 +5651,7 @@ pub fn sock_recv(
     id: u32,
     buf: &mut [u8],
     peek: bool,
-) -> Result<(usize, Option<(Ip, u16)>), i64> {
+) -> Result<(usize, Option<(IpAddr, u16)>), i64> {
     poll();
     with_net(|s| {
         let kind = s.sock(id).map(|x| x.kind).ok_or(ENOTSOCK)?;
@@ -4418,7 +5806,7 @@ pub fn sock_shutdown(id: u32, how: u64) -> Result<(), i64> {
     })
 }
 
-pub fn sock_addrs(id: u32) -> Option<((Ip, u16), (Ip, u16))> {
+pub fn sock_addrs(id: u32) -> Option<((IpAddr, u16), (IpAddr, u16))> {
     with_net(|s| {
         s.sock(id).map(|sock| {
             (
@@ -4485,16 +5873,18 @@ pub fn sock_kind(id: u32) -> Option<SockKind> {
 }
 
 /// Snapshot rows for `netstat`.
-pub fn socket_table() -> Vec<(u32, &'static str, &'static str, (Ip, u16), (Ip, u16))> {
+pub fn socket_table() -> Vec<(u32, &'static str, &'static str, (IpAddr, u16), (IpAddr, u16))> {
     with_net(|s| {
         let mut rows = Vec::new();
         for (i, slot) in s.sockets.iter().enumerate() {
             if let Some(sock) = slot {
                 rows.push((
                     i as u32,
-                    match sock.kind {
-                        SockKind::Stream => "tcp",
-                        SockKind::Dgram => "udp",
+                    match (sock.kind, sock.family) {
+                        (SockKind::Stream, 10) => "tcp6",
+                        (SockKind::Stream, _) => "tcp",
+                        (SockKind::Dgram, 10) => "udp6",
+                        (SockKind::Dgram, _) => "udp",
                     },
                     match sock.kind {
                         SockKind::Stream => sock.state.name(),
@@ -4524,9 +5914,9 @@ pub fn http_get(
     host: &str,
     path: &str,
 ) -> Result<(String, usize, String), &'static str> {
-    let id = sock_create(SockKind::Stream, false).map_err(|_| "socket failed")?;
+    let id = sock_create(SockKind::Stream, false, 2).map_err(|_| "socket failed")?;
     let result = (|| {
-        sock_connect_start(id, ip, port).map_err(|_| "connect failed")?;
+        sock_connect_start(id, IpAddr::V4(ip), port).map_err(|_| "connect failed")?;
         let deadline = ticks() + 1000;
         loop {
             match sock_connect_status(id) {
@@ -4612,6 +6002,40 @@ pub fn nettest() -> Vec<String> {
         kat,
         if kat == 0x220d { "ok" } else { "FAIL" }
     ));
+    // IPv6 pseudo-header checksum KAT: ICMPv6 echo fe80::1 ->
+    // fe80::2, id 0x1234 seq 1, payload "abcd" (computed
+    // independently of this code).
+    let mut echo6 = alloc::vec![0u8; 12];
+    echo6[0] = 128;
+    put_be16(&mut echo6, 4, 0x1234);
+    put_be16(&mut echo6, 6, 1);
+    echo6[8..12].copy_from_slice(b"abcd");
+    let mut src6 = IP6_ANY;
+    src6[0] = 0xFE;
+    src6[1] = 0x80;
+    src6[15] = 1;
+    let mut dst6 = src6;
+    dst6[15] = 2;
+    let kat6 = csum_pseudo(IpAddr::V6(src6), IpAddr::V6(dst6), 58, &echo6);
+    out.push(alloc::format!(
+        "ipv6 checksum KAT: {:#06x} {}",
+        kat6,
+        if kat6 == 0xabb8 { "ok" } else { "FAIL" }
+    ));
+    // Address text round-trips + invalid forms.
+    let rt_ok = parse_ip6("::1") == Some(IP6_LOOPBACK)
+        && parse_ip6("fe80::5054:ff:fe12:3456").map(ip6_str).as_deref()
+            == Some("fe80::5054:ff:fe12:3456")
+        && parse_ip6("2001:db8:0:0:1:0:0:1").map(ip6_str).as_deref()
+            == Some("2001:db8::1:0:0:1")
+        && parse_ip6("::ffff:10.0.2.15").is_some()
+        && parse_ip6("fe80:::1").is_none()
+        && parse_ip6("12345::").is_none()
+        && parse_ip6("1:2:3:4:5:6:7").is_none();
+    out.push(alloc::format!(
+        "ipv6 parse/format round-trip: {}",
+        if rt_ok { "ok" } else { "FAIL" }
+    ));
     with_net(|s| {
         let our_ip = if s.configured { s.ip } else { [10, 0, 2, 15] };
         let src_ip = [10, 0, 2, 99];
@@ -4661,7 +6085,7 @@ pub fn nettest() -> Vec<String> {
         seg[12] = 5 << 4;
         seg[13] = TCP_SYN;
         put_be16(&mut seg, 14, 8192);
-        let good = csum_pseudo(src_ip, our_ip, 6, &seg);
+        let good = csum_pseudo(IpAddr::V4(src_ip), IpAddr::V4(our_ip), 6, &seg);
         put_be16(&mut seg, 16, good ^ 0xFFFF);
         let (tx0, bad0) = (s.tx_frames, s.bad_csum);
         let frame = build_frame(6, &seg, false);
@@ -4692,6 +6116,186 @@ pub fn nettest() -> Vec<String> {
                 "closed-port SYN -> RST: skipped (no NIC or unconfigured)",
             ));
         }
+
+        // --- IPv6 synthetic-frame tests (0.28.0) ---
+        s.quiet_logs = true;
+        let fake_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x64];
+        let mut peer_ll = IP6_ANY;
+        peer_ll[0] = 0xFE;
+        peer_ll[1] = 0x80;
+        peer_ll[15] = 0x63;
+        let build6 = |src: Ipv6, dst: Ipv6, hop: u8, msg: &[u8]| -> Vec<u8> {
+            let mut pkt = alloc::vec![0u8; 40 + msg.len()];
+            pkt[0] = 0x60;
+            put_be16(&mut pkt, 4, msg.len() as u16);
+            pkt[6] = 58;
+            pkt[7] = hop;
+            pkt[8..24].copy_from_slice(&src);
+            pkt[24..40].copy_from_slice(&dst);
+            pkt[40..].copy_from_slice(msg);
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&our_mac);
+            frame.extend_from_slice(&fake_mac);
+            frame.extend_from_slice(&0x86DDu16.to_be_bytes());
+            frame.extend_from_slice(&pkt);
+            frame
+        };
+        let icmp6_msg = |src: Ipv6, dst: Ipv6, ty: u8, body: &[u8]| -> Vec<u8> {
+            let mut msg = alloc::vec![0u8; 8 + body.len()];
+            msg[0] = ty;
+            msg[8..].copy_from_slice(body);
+            let sum = csum_pseudo(IpAddr::V6(src), IpAddr::V6(dst), 58, &msg);
+            put_be16(&mut msg, 2, sum);
+            msg
+        };
+
+        // 4. ICMPv6 echo with a bad checksum: dropped, no reply.
+        {
+            let mut msg = icmp6_msg(peer_ll, s.ll, 128, &[0; 8]);
+            msg[2] ^= 0xFF; // corrupt checksum
+            let (tx0, bad0) = (s.tx_frames, s.bad_csum);
+            let frame = build6(peer_ll, s.ll, 64, &msg);
+            s.process_frame(&frame);
+            out.push(alloc::format!(
+                "bad ICMPv6 checksum dropped: {} (bad_csum {}->{}, tx unchanged: {})",
+                if s.bad_csum == bad0 + 1 && s.tx_frames == tx0 { "ok" } else { "FAIL" },
+                bad0,
+                s.bad_csum,
+                s.tx_frames == tx0
+            ));
+        }
+
+        // 5. NS for our link-local -> NA emitted (needs DAD done
+        // and a NIC to observe the TX).
+        if s.dev.is_some() && s.ll_state == V6AddrState::Preferred {
+            let mut body = alloc::vec![0u8; 16];
+            body.copy_from_slice(&s.ll);
+            let dst = solicited_node(&s.ll);
+            let mut msg = icmp6_msg(peer_ll, dst, 135, &body);
+            msg.extend_from_slice(&[1, 1]);
+            msg.extend_from_slice(&fake_mac);
+            // Recompute checksum over the extended message.
+            msg[2] = 0;
+            msg[3] = 0;
+            let sum = csum_pseudo(IpAddr::V6(peer_ll), IpAddr::V6(dst), 58, &msg);
+            put_be16(&mut msg, 2, sum);
+            let tx0 = s.tx_frames;
+            let frame = build6(peer_ll, dst, 255, &msg);
+            s.process_frame(&frame);
+            out.push(alloc::format!(
+                "NS for our link-local -> NA sent: {} (tx {}->{})",
+                if s.tx_frames == tx0 + 1 { "ok" } else { "FAIL" },
+                tx0,
+                s.tx_frames
+            ));
+        } else {
+            out.push(String::from(
+                "NS for our link-local -> NA: skipped (no NIC or DAD pending)",
+            ));
+        }
+
+        // 6/7. RA handling with state save/restore: hop limit
+        // != 255 must be ignored; a valid RA must form the SLAAC
+        // global, router and RDNSS entries.
+        {
+            let saved = (
+                s.global,
+                s.global_state,
+                s.global_dad_sent,
+                s.prefix,
+                s.prefix_len,
+                s.router,
+                s.ra_dns,
+                s.ra_managed,
+                s.ndp,
+            );
+            let mut router_ll = IP6_ANY;
+            router_ll[0] = 0xFE;
+            router_ll[1] = 0x80;
+            router_ll[15] = 2;
+            let prefix: Ipv6 = parse_ip6("2001:db8:1::").unwrap();
+            let mut ra_body = alloc::vec![0u8; 8];
+            put_be16(&mut ra_body, 2, 1800); // router lifetime
+            // Prefix option: L+A flags, /64, valid lifetime.
+            ra_body.extend_from_slice(&[3, 4, 64, 0xC0]);
+            ra_body.extend_from_slice(&86400u32.to_be_bytes());
+            ra_body.extend_from_slice(&86400u32.to_be_bytes());
+            ra_body.extend_from_slice(&[0; 4]);
+            ra_body.extend_from_slice(&prefix);
+            // RDNSS option: lifetime + one server.
+            ra_body.extend_from_slice(&[25, 3, 0, 0]);
+            ra_body.extend_from_slice(&1800u32.to_be_bytes());
+            ra_body.extend_from_slice(&parse_ip6("2001:db8::53").unwrap());
+            let msg = icmp6_msg(router_ll, IP6_ALL_NODES, 134, &ra_body);
+
+            let frame = build6(router_ll, IP6_ALL_NODES, 64, &msg);
+            s.process_frame(&frame);
+            let ignored = s.global == saved.0 && s.router == saved.5;
+            out.push(alloc::format!(
+                "RA with hop limit != 255 ignored: {}",
+                if ignored { "ok" } else { "FAIL" }
+            ));
+
+            let frame = build6(router_ll, IP6_ALL_NODES, 255, &msg);
+            s.process_frame(&frame);
+            let mut expect = prefix;
+            expect[8..16].copy_from_slice(&s.ll[8..16]);
+            let slaac_ok = s.global == Some(expect)
+                && s.router == Some(router_ll)
+                && s.ra_dns == parse_ip6("2001:db8::53");
+            out.push(alloc::format!(
+                "valid RA -> SLAAC {} + router + RDNSS: {}",
+                ip6_str(expect),
+                if slaac_ok { "ok" } else { "FAIL" }
+            ));
+            // Restore pre-test state.
+            s.global = saved.0;
+            s.global_state = saved.1;
+            s.global_dad_sent = saved.2;
+            s.prefix = saved.3;
+            s.prefix_len = saved.4;
+            s.router = saved.5;
+            s.ra_dns = saved.6;
+            s.ra_managed = saved.7;
+            s.ndp = saved.8;
+        }
+
+        // 8. DAD conflict: NA claiming our tentative link-local
+        // from another MAC disables the address (state restored).
+        {
+            let saved_state = s.ll_state;
+            s.ll_state = V6AddrState::Tentative;
+            let mut body = alloc::vec![0u8; 16];
+            body.copy_from_slice(&s.ll);
+            let mut msg = icmp6_msg(s.ll, IP6_ALL_NODES, 136, &body);
+            msg[4] = 0x20; // override flag
+            msg[2] = 0;
+            msg[3] = 0;
+            let sum = csum_pseudo(
+                IpAddr::V6(s.ll),
+                IpAddr::V6(IP6_ALL_NODES),
+                58,
+                &msg,
+            );
+            put_be16(&mut msg, 2, sum);
+            let frame = build6(s.ll, IP6_ALL_NODES, 255, &msg);
+            s.process_frame(&frame);
+            let conflict_ok = s.ll_state == V6AddrState::Failed;
+            out.push(alloc::format!(
+                "DAD conflict NA disables tentative address: {}",
+                if conflict_ok { "ok" } else { "FAIL" }
+            ));
+            s.ll_state = saved_state;
+        }
+        s.quiet_logs = false;
     });
+    let fail = out.iter().filter(|l| l.contains("FAIL")).count();
+    let skipped = out.iter().filter(|l| l.contains("skipped")).count();
+    crate::klog!(
+        "[net] nettest: {} ok, {} FAIL, {} skipped",
+        out.len() - fail - skipped,
+        fail,
+        skipped
+    );
     out
 }

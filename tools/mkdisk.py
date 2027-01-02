@@ -64,6 +64,7 @@ Try:
                       helloc / cfile   C + musl libc demos
                       seq 20 | wc      C wc in a pipeline
                       netdemo          C sockets: DNS + HTTP + loopback
+                      netdemo6         C IPv6 sockets: UDP6/TCP6 loopback
                       threads          C pthread: mutex/condvar/barrier
                       dynhello         dynamic musl + dlopen + file mmap
                       dynfoo           DT_NEEDED libfoo.so from /lib
@@ -77,7 +78,7 @@ Try:
                       ttydemo          tty/pty + termios checks
                       sleep 30 & / jobs / fg / bg   shell job control
                       cd LIB / pwd / ls   shell cwd (0.16.0)
-  net / ping 10.0.2.2 / nslookup example.com / httpget example.com
+  net / ping 10.0.2.2 / ping6 fe80::1 / nslookup example.com
 """
 
 LONG_NAME_TXT = b"""\
@@ -302,6 +303,7 @@ def main(argv):
     parser.add_argument("--cfile", help="musl C file/fork demo ELF (CFILE.ELF)")
     parser.add_argument("--wc", help="musl C wc ELF (WC.ELF)")
     parser.add_argument("--netdemo", help="musl C sockets demo ELF (NETDEMO.ELF)")
+    parser.add_argument("--netdemo6", help="musl C IPv6 sockets demo ELF (NETDEMO6.ELF)")
     parser.add_argument("--threads", help="musl pthread demo ELF (THREADS.ELF)")
     parser.add_argument("--paths", help="musl cwd/dirfd/envp demo ELF (PATHS.ELF)")
     parser.add_argument("--spawn", help="musl posix_spawn/rename/symlink demo ELF (SPAWN.ELF)")
@@ -349,6 +351,7 @@ def main(argv):
         cfile = read_input(args.cfile) if args.cfile else None
         wc = read_input(args.wc) if args.wc else None
         netdemo = read_input(args.netdemo) if args.netdemo else None
+        netdemo6 = read_input(args.netdemo6) if args.netdemo6 else None
         threads = read_input(args.threads) if args.threads else None
         paths = read_input(args.paths) if args.paths else None
         spawn = read_input(args.spawn) if args.spawn else None
@@ -389,6 +392,8 @@ def main(argv):
         tree.append(Node("WC.ELF", data=wc))
     if netdemo is not None:
         tree.append(Node("NETDEMO.ELF", data=netdemo))
+    if netdemo6 is not None:
+        tree.append(Node("NETDEMO6.ELF", data=netdemo6))
     if threads is not None:
         tree.append(Node("THREADS.ELF", data=threads))
     if dynhello is not None:

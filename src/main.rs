@@ -1,4 +1,4 @@
-//! MuseOS 0.27.0 — a real kernel in Rust, booted via UEFI.
+//! MuseOS 0.28.0 — a real kernel in Rust, booted via UEFI.
 //!
 //! Boot flow:
 //!   1. UEFI firmware loads BOOTX64.EFI and calls `efi_main`.
@@ -738,7 +738,7 @@ fn draw_shell_window(s: &Screen) {
         return;
     }
     let focused = gui().top == WinId::Shell;
-    draw_window_frame(s, WinId::Shell, "MuseOS 0.27.0 - Rust Kernel Shell", focused);
+    draw_window_frame(s, WinId::Shell, "MuseOS 0.28.0 - Rust Kernel Shell", focused);
     let (tx, ty) = term_origin(s);
     s.fill_rect_i(tx - 6, ty - 6, s.term_w + 12, s.term_h + 12, 0x05070C);
     redraw_terminal(s);
@@ -755,7 +755,7 @@ fn draw_about_window(s: &Screen) {
     let mut ly = y + title_h(s) as i32 + 14 * sc as i32;
     let lx = x + 16 * sc as i32;
     let lines: [(&str, u32); 7] = [
-        ("MuseOS 0.27.0", COL_CYAN),
+        ("MuseOS 0.28.0", COL_CYAN),
         ("A bootable Rust kernel.", COL_WHITE),
         ("", COL_WHITE),
         ("Drag title bars to move windows.", COL_WHITE),
@@ -1795,7 +1795,7 @@ fn print_dmesg() {
 
 fn banner() {
     set_color(COL_CYAN);
-    print("MuseOS 0.27.0 - a real Rust kernel (post-ExitBootServices)\n");
+    print("MuseOS 0.28.0 - a real Rust kernel (post-ExitBootServices)\n");
     set_color(COL_WHITE);
     print("Own GDT/IDT, ACPI MADT + Local APIC/IOAPIC, PS/2 keyboard IRQ, frame+heap.\n");
     print("SMP: ");
@@ -1845,9 +1845,13 @@ fn banner() {
             } else {
                 " (DHCP pending)"
             });
-            print(". Try 'net', 'ping 10.0.2.2', 'httpget example.com'.\n");
+            print(" + IPv6 ");
+            print(&net::ip6_str(n.ll));
+            print(". Try 'net', 'ping 10.0.2.2', 'ping6 ");
+            print(&net::ip6_str(n.ll));
+            print("'.\n");
         } else {
-            print("Network: none (no virtio-net/e1000e NIC).\n");
+            print("Network: none (no virtio-net/e1000e/r8169 NIC).\n");
         }
     }
     if let Some(s) = gfx() {
@@ -1915,10 +1919,11 @@ fn print_help() {
     print("  rm <file>       delete a file from the FAT disk\n");
     print("  mkdir <dir>     create a directory (8.3 name)\n");
     print("  sync            flush disk writes\n");
-    print("  net             network interface / DHCP / counters\n");
+    print("  net             network interface / DHCP / IPv6 / counters\n");
     print("  netstat         socket table\n");
     print("  ping <host>     ICMP echo (4 packets)\n");
-    print("  nslookup <name> DNS A-record lookup\n");
+    print("  ping6 <addr>    ICMPv6 echo (4 packets)\n");
+    print("  nslookup <name> DNS A + AAAA lookup\n");
     print("  httpget <host> [port] [path]  HTTP GET over TCP\n");
     print("  nettest         checksum / bad-packet drop self-tests\n");
     print("  r8169test       Realtek r8169 driver test (fake regs; QEMU has no model)\n");
@@ -2700,10 +2705,46 @@ fn cmd_net() {
     }
     let _ = writeln!(
         out,
+        "ipv6 link-local {} ({})",
+        net::ip6_str(n.ll),
+        n.ll_state
+    );
+    match n.global {
+        Some(g) => {
+            let _ = writeln!(
+                out,
+                "ipv6 global {} ({}) prefix {}/{} router {} dns {}",
+                net::ip6_str(g),
+                n.global_state,
+                net::ip6_str(n.prefix),
+                n.prefix_len,
+                n.router.map(net::ip6_str).unwrap_or_else(|| "-".into()),
+                n.ra_dns.map(net::ip6_str).unwrap_or_else(|| "-".into())
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "ipv6 global: none yet (SLAAC/DHCPv6) router {} dns {}",
+                n.router.map(net::ip6_str).unwrap_or_else(|| "-".into()),
+                n.ra_dns.map(net::ip6_str).unwrap_or_else(|| "-".into())
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
         "frames rx {} tx {} dropped {} bad-checksum {}",
         n.rx_frames, n.tx_frames, n.rx_dropped, n.bad_csum
     );
     print(&out);
+    klog!(
+        "[net] {} ip {} ipv6 ll {} global {} router {}",
+        n.driver,
+        net::ip_str(n.ip),
+        net::ip6_str(n.ll),
+        n.global.map(net::ip6_str).unwrap_or_else(|| "-".into()),
+        n.router.map(net::ip6_str).unwrap_or_else(|| "-".into())
+    );
 }
 
 fn cmd_netstat() {
@@ -2715,17 +2756,28 @@ fn cmd_netstat() {
     }
     let mut out = alloc::string::String::new();
     let _ = writeln!(out, " ID PROTO STATE        LOCAL                REMOTE");
+    fn fmt_addr(addr: net::IpAddr, port: u16) -> alloc::string::String {
+        use core::fmt::Write as _;
+        let mut s = alloc::string::String::new();
+        match addr {
+            net::IpAddr::V6(_) => {
+                let _ = write!(s, "[{}]:{}", net::ipaddr_str(addr), port);
+            }
+            net::IpAddr::V4(_) => {
+                let _ = write!(s, "{}:{}", net::ipaddr_str(addr), port);
+            }
+        }
+        s
+    }
     for (id, proto, state, local, remote) in rows {
         let _ = writeln!(
             out,
-            " {:<3} {:<5} {:<12} {}:{}  {}:{}",
+            " {:<3} {:<5} {:<12} {}  {}",
             id,
             proto,
             state,
-            net::ip_str(local.0),
-            local.1,
-            net::ip_str(remote.0),
-            remote.1
+            fmt_addr(local.0, local.1),
+            fmt_addr(remote.0, remote.1)
         );
     }
     print(&out);
@@ -2754,10 +2806,69 @@ fn resolve_host(arg: &str) -> Option<net::Ip> {
     }
 }
 
+fn cmd_ping6(arg: &str) {
+    let host = arg.split_whitespace().next().unwrap_or("");
+    if host.is_empty() {
+        print("usage: ping6 <ipv6-address|host>\n");
+        return;
+    }
+    let ip = match net::parse_ip6(host) {
+        Some(ip) => ip,
+        None => match net::dns_resolve6(host) {
+            Ok(ip) => {
+                print(host);
+                print(" -> ");
+                print(&net::ip6_str(ip));
+                print("\n");
+                ip
+            }
+            Err(why) => {
+                print("dns: ");
+                print(host);
+                print(": ");
+                print(why);
+                print("\n");
+                return;
+            }
+        },
+    };
+    let mut ok = 0;
+    for seq in 1..=4 {
+        print("ping6 ");
+        print(&net::ip6_str(ip));
+        print(" seq=");
+        print_u64(seq);
+        match net::ping6(ip, 2000) {
+            Ok(ms) => {
+                ok += 1;
+                print(" reply time=");
+                print_u64(ms);
+                print("ms\n");
+            }
+            Err(why) => {
+                print(" ");
+                print(why);
+                print("\n");
+            }
+        }
+        if seq < 4 {
+            kernel::sleep_ms(200);
+        }
+    }
+    print("ping6: ");
+    print_u64(ok);
+    print("/4 replies\n");
+    klog!("[ping6] {} {}/4 replies", net::ip6_str(ip), ok);
+}
+
 fn cmd_ping(arg: &str) {
     let host = arg.split_whitespace().next().unwrap_or("");
     if host.is_empty() {
         print("usage: ping <host|ip>\n");
+        return;
+    }
+    if host.contains(':') {
+        cmd_ping6(arg);
         return;
     }
     let ip = match resolve_host(host) {
@@ -2800,6 +2911,22 @@ fn cmd_nslookup(arg: &str) {
         return;
     }
     let _ = resolve_host(name);
+    match net::dns_resolve6(name) {
+        Ok(ip) => {
+            print(name);
+            print(" AAAA -> ");
+            print(&net::ip6_str(ip));
+            print("\n");
+            klog!("[dns] {} AAAA {}", name, net::ip6_str(ip));
+        }
+        Err(why) => {
+            print("dns AAAA: ");
+            print(name);
+            print(": ");
+            print(why);
+            print("\n");
+        }
+    }
 }
 
 fn cmd_httpget(arg: &str) {
@@ -2868,7 +2995,7 @@ fn run_command(line: &str) {
             print("a real kernel: own GDT/IDT, timer + keyboard IRQs,\n");
             print("frame/heap allocators, GOP framebuffer desktop.\n");
         }
-        "version" => print("MuseOS 0.27.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
+        "version" => print("MuseOS 0.28.0 (x86_64 kernel, Rust no_std, zero crates)\n"),
         "info" | "sysinfo" => print_info(),
         "dmesg" => print_dmesg(),
         "mem" => print_mem(),
@@ -3261,6 +3388,7 @@ fn run_command(line: &str) {
         "net" => cmd_net(),
         "netstat" => cmd_netstat(),
         "ping" => cmd_ping(arg),
+        "ping6" => cmd_ping6(arg),
         "nslookup" => cmd_nslookup(arg),
         "httpget" => cmd_httpget(arg),
         "nettest" => {
@@ -3434,7 +3562,7 @@ static mut SAVED_RSDP: u64 = 0;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable) -> EfiStatus {
     kernel::serial_init();
-    klog!("[loader] MuseOS 0.27.0 loader starting (UEFI phase)");
+    klog!("[loader] MuseOS 0.28.0 loader starting (UEFI phase)");
 
     // GOP first (mode set must happen before ExitBootServices).
     let screen = init_graphics(st);
@@ -3459,7 +3587,7 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, st: *mut SystemTable)
     // boot hangs, the last line on screen says where.
     if let Some(scr) = gfx() {
         scr.fill_rect(0, 0, scr.width, scr.height, 0x0A0F1E);
-        scr.draw_text(24, 24, "MuseOS 0.27.0 loader", COL_CYAN, scr.scale);
+        scr.draw_text(24, 24, "MuseOS 0.28.0 loader", COL_CYAN, scr.scale);
         scr.draw_text(24, 24 + 14 * scr.scale, "GOP ok, locating ACPI RSDP...", COL_WHITE, scr.scale);
     }
     let rsdp = find_rsdp(st);

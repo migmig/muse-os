@@ -241,8 +241,9 @@ static int serve_once(int port)
 
 
 /* DNS server for deterministic local testing: bind UDP/53 and
- * answer A queries. example.com resolves to 10.0.2.2 (the QEMU
- * host), localhost to 127.0.0.1, everything else NXDOMAIN.
+ * answer A/AAAA queries. example.com resolves to 10.0.2.2 /
+ * fec0::2 (the QEMU host), localhost to 127.0.0.1 / ::1,
+ * everything else NXDOMAIN.
  * Used with QEMU `-netdev user,dns=127.0.0.1` so the guest's own
  * resolver queries land here via loopback when slirp's upstream
  * DNS forwarding is unavailable. Runs until killed. */
@@ -281,10 +282,13 @@ static int dns_serve(void)
             o += len;
         }
         o++; /* root label */
+        unsigned qtype = (o + 1 < (size_t)n)
+            ? ((unsigned)query[o] << 8) | query[o + 1] : 1;
         size_t question_end = o + 4;
         if (question_end > (size_t)n) continue;
-        int known = strcmp(name, "example.com") == 0 ||
-                    strcmp(name, "localhost") == 0;
+        int known = (strcmp(name, "example.com") == 0 ||
+                     strcmp(name, "localhost") == 0) &&
+                    (qtype == 1 || qtype == 28);
         unsigned char resp[512];
         memcpy(resp, query, question_end);
         resp[2] = 0x81; /* QR + RD */
@@ -295,17 +299,29 @@ static int dns_serve(void)
         size_t rlen = question_end;
         if (known) {
             resp[rlen++] = 0xC0; resp[rlen++] = 0x0C; /* name ptr */
-            resp[rlen++] = 0; resp[rlen++] = 1;       /* A */
+            resp[rlen++] = 0; resp[rlen++] = (unsigned char)qtype;
             resp[rlen++] = 0; resp[rlen++] = 1;       /* IN */
             resp[rlen++] = 0; resp[rlen++] = 0;
             resp[rlen++] = 0; resp[rlen++] = 60;      /* TTL */
-            resp[rlen++] = 0; resp[rlen++] = 4;       /* RDLEN */
-            if (strcmp(name, "localhost") == 0) {
-                resp[rlen++] = 127; resp[rlen++] = 0;
-                resp[rlen++] = 0; resp[rlen++] = 1;
+            if (qtype == 28) {
+                resp[rlen++] = 0; resp[rlen++] = 16;  /* RDLEN */
+                memset(resp + rlen, 0, 16);
+                if (strcmp(name, "localhost") == 0) {
+                    resp[rlen + 15] = 1;              /* ::1 */
+                } else {
+                    resp[rlen] = 0xFE; resp[rlen + 1] = 0xC0;
+                    resp[rlen + 15] = 2;              /* fec0::2 */
+                }
+                rlen += 16;
             } else {
-                resp[rlen++] = 10; resp[rlen++] = 0;
-                resp[rlen++] = 2; resp[rlen++] = 2;
+                resp[rlen++] = 0; resp[rlen++] = 4;   /* RDLEN */
+                if (strcmp(name, "localhost") == 0) {
+                    resp[rlen++] = 127; resp[rlen++] = 0;
+                    resp[rlen++] = 0; resp[rlen++] = 1;
+                } else {
+                    resp[rlen++] = 10; resp[rlen++] = 0;
+                    resp[rlen++] = 2; resp[rlen++] = 2;
+                }
             }
         }
         printf("netdemo dnsserve: %s -> %s\n", name,

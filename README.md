@@ -1,4 +1,4 @@
-# MuseOS 0.27.0 — Rust로 만든 진짜 커널
+# MuseOS 0.28.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -559,6 +559,34 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 ![MuseOS r8169test 화면](boot-screenshot-r8169.png)
 
+24. **IPv6 듀얼스택**: 소켓 계층이 `IpAddr`(V4/V6) enum으로
+    일반화돼 UDP/TCP 기계는 패밀리를 모르고, 패밀리별 코드
+    (ARP/DHCPv4 vs NDP/SLAAC)만 따로 있습니다. 링크로컬
+    주소는 EUI-64로 만들고 DAD(중복 주소 탐지)를 거치며,
+    충돌이 감지되면 그 주소를 비활성화하고 로그를 남깁니다.
+    NDP(NS/NA, solicited-node 멀티캐스트)가 ARP를 대체하고,
+    RS를 보내 RA를 받아 SLAAC 전역 주소·기본 라우터·RDNSS
+    DNS를 설정합니다. RA의 Managed 플래그가 켜져 있거나 RA가
+    아예 오지 않으면 DHCPv6(IA_NA)로 폴백합니다. ICMPv6
+    echo, UDP/TCP over IPv6(의사헤더 체크섬 포함),
+    AF_INET6 소켓(bind/connect/sendto/recvfrom/accept,
+    sockaddr_in6)이 musl 프로그램에서 동작합니다(v4-mapped
+    주소는 없고 IPV6_V6ONLY는 항상 켜진 것과 같습니다).
+    셸에 `ping6`, `net`의 IPv6 표시, `nslookup` AAAA 조회가
+    생겼고, C 데모 `netdemo6`이 루프백 UDP6/TCP6 등 13개를
+    검사합니다. QEMU slirp가 RA를 보내줘서 기본 구성에서
+    `fec0::/64` SLAAC 주소가 잡히고 라우터(fe80::2)·호스트
+    (fec0::2) ping6가 되며, 게스트 2대를 socket netdev로
+    이어 링크로컬 ping6/TCP6/UDP6도 검증했습니다. DHCPv6는
+    호스트 파이썬 피어와 Solicit/Advertise/Request/Reply를
+    주고받아 검증했습니다. 한계: IPv6 확장 헤더와 단편화는
+    드롭하고, 주소는 링크로컬 1개 + 전역 1개만, 프라이버시
+    주소·소스 주소 선택 정책·라우터 수명 만료 처리는
+    없습니다. 실기기 IPv6 네트워크에서는 아직 검증하지
+    못했습니다.
+
+![MuseOS IPv6 화면](boot-screenshot-ipv6.png)
+
 ## 명령어
 
 `help` `about` `version` `info`(주소 레이아웃 포함) `mem`(메모리 맵·프레임 통계+캐시 카운터)
@@ -588,7 +616,7 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 `rm <파일>`(파일 삭제) `mkdir <디렉터리>`(8.3 이름으로 생성)
 `sync`(디스크 쓰기 flush)
 `net`(드라이버·MAC·링크 상태/속도·IP/DHCP 상태와 프레임·체크섬 카운터) `netstat`(소켓 표)
-`ping <호스트|IP>`(ICMP echo 4회) `nslookup <이름>`(DNS A 조회)
+`ping <호스트|IP>`(ICMP echo 4회) `ping6 <주소|호스트>`(ICMPv6 echo 4회) `nslookup <이름>`(DNS A+AAAA 조회)
 `httpget <호스트> [포트] [경로]`(TCP HTTP GET 상태줄·바이트 수)
 `nettest`(체크섬 known-answer와 잘못된 체크섬 패킷 드롭 검사)
 `reboot`(PS/2 컨트롤러 리셋)
@@ -1191,19 +1219,24 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
   유저 스택은 256KiB 예약까지만 자랍니다(rsp 근접 규칙).
   getrandom은 암호용이 아닙니다
 - 네트워크는 단일 인터페이스(virtio-net/e1000/r8169 중
-  하나)와 IPv4만 지원합니다. 실기기 드라이버는 둘 다
-  큐 1쌍·폴링만이고 체크섬/TSO 오프로드, 멀티캐스트
-  필터, 칩셋별 PHY 워크어라운드/펌웨어 패치가 없습니다.
-  r8169는 QEMU 모델이 없어 가짜 레지스터 시뮬레이션으로만
-  검증했고 실기기 미검증입니다. rtl8139·8125(2.5GbE) 등
-  다른 NIC는 미지원입니다.
-  IPv6, IP 단편화/재조립, TLS, TCP 혼잡 제어·윈도우 스케일링·
+  하나)에서 IPv4+IPv6 듀얼스택입니다. 실기기 드라이버는
+  둘 다 큐 1쌍·폴링만이고 체크섬/TSO 오프로드,
+  칩셋별 PHY 워크어라운드/펌웨어 패치가 없습니다(멀티캐스트
+  수신은 e1000 MPE/r8169 AM으로 열어 스택이 그룹을
+  거릅니다). r8169는 QEMU 모델이 없어 가짜 레지스터
+  시뮬레이션으로만 검증했고 실기기 미검증입니다.
+  rtl8139·8125(2.5GbE) 등 다른 NIC는 미지원입니다.
+  IPv6는 링크로컬+전역 주소 각 1개, 확장 헤더·단편화
+  드롭, 프라이버시 주소와 라우터 수명 만료 처리 없음,
+  v4-mapped 주소 없음(IPV6_V6ONLY 상시)입니다.
+  IP 단편화/재조립, TLS, TCP 혼잡 제어·윈도우 스케일링·
   SACK·타임스탬프가 없고, 순서가 어긋난 TCP 데이터는 버려
-  재전송을 유도합니다. 소켓은 최대 16개, TCP 송수신 버퍼는
-  각각 16KiB이며 블로킹 대기는 10ms sleep 폴링입니다.
+  재전송을 유도합니다. 소켓은 최대 16개(포트 공간은
+  패밀리 공용), TCP 송수신 버퍼는 각각 16KiB이며 블로킹
+  대기는 10ms sleep 폴링입니다.
   `socketpair`와 `MSG_TRUNC` 보고는 미지원입니다.
 - 프레임 할당자는 4GiB까지의 물리 메모리만 관리
 
 ## 다음 단계 로드맵
 
-IPv6 / 실하드웨어 부팅 검증 (스틱 부팅 + e1000e·r8169 링크 확인)
+실하드웨어 부팅 검증 (스틱 부팅 + e1000e·r8169 링크 확인) / TLS

@@ -12665,13 +12665,29 @@ fn virtual_file_content(kind: u8) -> alloc::vec::Vec<u8> {
             } else {
                 [10, 0, 2, 3]
             };
-            text.push_str("nameserver ");
-            text.push_str(&crate::net::ip_str(dns));
-            text.push_str("\noptions timeout:2 attempts:2\n");
+            // One nameserver only: musl's resolver fails the
+            // whole lookup when a second (IPv6) server errors,
+            // even if the first answers. AAAA queries work over
+            // IPv4 transport, so prefer the DHCPv4 server and
+            // use the RA/DHCPv6 one only when there is none.
+            if info.dns != [0, 0, 0, 0] {
+                text.push_str("nameserver ");
+                text.push_str(&crate::net::ip_str(dns));
+                text.push('\n');
+            } else if let Some(dns6) = info.ra_dns {
+                text.push_str("nameserver ");
+                text.push_str(&crate::net::ip6_str(dns6));
+                text.push('\n');
+            } else {
+                text.push_str("nameserver ");
+                text.push_str(&crate::net::ip_str(dns));
+                text.push('\n');
+            }
+            text.push_str("options timeout:2 attempts:2\n");
         }
         1 => {
             // /etc/hosts
-            text.push_str("127.0.0.1 localhost\n");
+            text.push_str("127.0.0.1 localhost\n::1 localhost ip6-localhost\n");
             if info.configured {
                 text.push_str(&crate::net::ip_str(info.ip));
                 text.push_str(" museos\n");
@@ -12706,27 +12722,38 @@ fn sock_id_of(fd: u64) -> Result<u32, i64> {
     }
 }
 
-/// Parse a user sockaddr_in (16 bytes: family u16 LE, port BE,
-/// addr, padding). AF_UNSPEC is reported as family 0.
-fn parse_sockaddr(ptr: u64, len: u64) -> Result<(crate::net::Ip, u16), i64> {
+/// Parse a user sockaddr_in (16 bytes) or sockaddr_in6 (28
+/// bytes: family u16 LE, port BE, flowinfo, addr, scope_id;
+/// flowinfo/scope_id are accepted and ignored — one interface,
+/// no zones). Other families -> EAFNOSUPPORT.
+fn parse_sockaddr(ptr: u64, len: u64) -> Result<(crate::net::IpAddr, u16), i64> {
     if len < 16 {
         return Err(ERR_EINVAL);
     }
-    let mut raw = [0u8; 16];
-    if !copy_from_user(&mut raw, ptr, 16) {
+    let mut raw = [0u8; 28];
+    let want = (len as usize).min(28);
+    if !copy_from_user(&mut raw[..want], ptr, want) {
         return Err(ERR_EFAULT);
     }
     let family = u16::from_le_bytes([raw[0], raw[1]]);
-    if family != 2 {
-        // AF_INET only (IPv4 stack); AF_INET6 -> EAFNOSUPPORT.
-        return Err(-97);
-    }
     let port = u16::from_be_bytes([raw[2], raw[3]]);
-    let ip: crate::net::Ip = raw[4..8].try_into().unwrap();
-    Ok((ip, port))
+    match family {
+        2 => {
+            let ip: crate::net::Ip = raw[4..8].try_into().unwrap();
+            Ok((crate::net::IpAddr::V4(ip), port))
+        }
+        10 => {
+            if len < 28 {
+                return Err(ERR_EINVAL);
+            }
+            let ip: crate::net::Ipv6 = raw[8..24].try_into().unwrap();
+            Ok((crate::net::IpAddr::V6(ip), port))
+        }
+        _ => Err(-97), // EAFNOSUPPORT
+    }
 }
 
-fn write_sockaddr(ptr: u64, len_ptr: u64, ip: crate::net::Ip, port: u16) -> i64 {
+fn write_sockaddr(ptr: u64, len_ptr: u64, ip: crate::net::IpAddr, port: u16) -> i64 {
     if ptr == 0 {
         return 0;
     }
@@ -12735,23 +12762,35 @@ fn write_sockaddr(ptr: u64, len_ptr: u64, ip: crate::net::Ip, port: u16) -> i64 
         return ERR_EFAULT;
     }
     let cap = u32::from_le_bytes(cap);
-    let mut raw = [0u8; 16];
-    raw[0..2].copy_from_slice(&2u16.to_le_bytes());
-    raw[2..4].copy_from_slice(&port.to_be_bytes());
-    raw[4..8].copy_from_slice(&ip);
-    let n = (cap as usize).min(16);
+    let (raw, total): ([u8; 28], usize) = match ip {
+        crate::net::IpAddr::V4(v4) => {
+            let mut raw = [0u8; 28];
+            raw[0..2].copy_from_slice(&2u16.to_le_bytes());
+            raw[2..4].copy_from_slice(&port.to_be_bytes());
+            raw[4..8].copy_from_slice(&v4);
+            (raw, 16)
+        }
+        crate::net::IpAddr::V6(v6) => {
+            let mut raw = [0u8; 28];
+            raw[0..2].copy_from_slice(&10u16.to_le_bytes());
+            raw[2..4].copy_from_slice(&port.to_be_bytes());
+            raw[8..24].copy_from_slice(&v6);
+            (raw, 28)
+        }
+    };
+    let n = (cap as usize).min(total);
     if n > 0 && !copy_to_user(ptr, &raw[..n]) {
         return ERR_EFAULT;
     }
-    if !copy_to_user(len_ptr, &16u32.to_le_bytes()) {
+    if !copy_to_user(len_ptr, &(total as u32).to_le_bytes()) {
         return ERR_EFAULT;
     }
     0
 }
 
 fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
-    if domain != 2 {
-        return -97; // EAFNOSUPPORT (AF_INET only)
+    if domain != 2 && domain != 10 {
+        return -97; // EAFNOSUPPORT (AF_INET / AF_INET6 only)
     }
     let nonblock = ty & 0o4000 != 0; // SOCK_NONBLOCK
     let base = ty & 0xFF;
@@ -12764,7 +12803,7 @@ fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
         Some(f) => f,
         None => return ERR_EMFILE,
     };
-    match crate::net::sock_create(kind, nonblock) {
+    match crate::net::sock_create(kind, nonblock, domain as u8) {
         Ok(id) => {
             store_fd(fd, Some(OpenFd::Socket(id)));
             crate::klog!("[net] socket -> fd {} (id {})", fd, id);
@@ -12863,7 +12902,7 @@ fn sock_accept(fd: u64, addr_ptr: u64, len_ptr: u64) -> i64 {
 }
 
 /// Blocking send of the whole buffer (TCP) or one datagram (UDP).
-fn sock_send_blocking(id: u32, data: &[u8], dst: Option<(crate::net::Ip, u16)>) -> i64 {
+fn sock_send_blocking(id: u32, data: &[u8], dst: Option<(crate::net::IpAddr, u16)>) -> i64 {
     let (_, sndtimeo) = crate::net::sock_timeouts(id);
     let deadline = if sndtimeo > 0 {
         ticks() + sndtimeo / 10
@@ -12917,7 +12956,7 @@ fn sock_recvfrom_blocking(
     buf: &mut [u8],
     peek: bool,
     dontwait: bool,
-) -> Result<(usize, Option<(crate::net::Ip, u16)>), i64> {
+) -> Result<(usize, Option<(crate::net::IpAddr, u16)>), i64> {
     let (rcvtimeo, _) = crate::net::sock_timeouts(id);
     let deadline = if rcvtimeo > 0 {
         ticks() + rcvtimeo / 10
@@ -13068,15 +13107,25 @@ fn sys_msg(fd: u64, msg_ptr: u64, flags: u64, send: bool) -> i64 {
                 if name_ptr != 0 {
                     if let Some((ip, port)) = from {
                         // msg_namelen is at offset 8 (u32).
-                        let mut raw2 = [0u8; 16];
-                        raw2[0..2].copy_from_slice(&2u16.to_le_bytes());
+                        let mut raw2 = [0u8; 28];
+                        let total = match ip {
+                            crate::net::IpAddr::V4(v4) => {
+                                raw2[0..2].copy_from_slice(&2u16.to_le_bytes());
+                                raw2[4..8].copy_from_slice(&v4);
+                                16usize
+                            }
+                            crate::net::IpAddr::V6(v6) => {
+                                raw2[0..2].copy_from_slice(&10u16.to_le_bytes());
+                                raw2[8..24].copy_from_slice(&v6);
+                                28usize
+                            }
+                        };
                         raw2[2..4].copy_from_slice(&port.to_be_bytes());
-                        raw2[4..8].copy_from_slice(&ip);
-                        let cap = (name_len as usize).min(16);
+                        let cap = (name_len as usize).min(total);
                         if cap > 0 {
                             let _ = copy_to_user(name_ptr, &raw2[..cap]);
                         }
-                        let _ = copy_to_user(msg_ptr + 8, &16u32.to_le_bytes());
+                        let _ = copy_to_user(msg_ptr + 8, &(total as u32).to_le_bytes());
                     }
                 }
                 // msg_flags = 0 (no MSG_TRUNC reporting: datagrams
@@ -13125,6 +13174,8 @@ fn sys_setsockopt(fd: u64, level: u64, name: u64, val_ptr: u64, len: u64) -> i64
             0
         }
         (6, 1) => 0, // TCP_NODELAY: we never Nagle-delay anyway
+        (41, 26) => 0, // IPV6_V6ONLY: accepted; v6 sockets are
+        // always v6-only here (no v4-mapped addresses)
         _ => -92,    // ENOPROTOOPT (incl. TCP_FASTOPEN_CONNECT,
                      // which makes musl fall back to connect())
     }
@@ -13165,7 +13216,7 @@ fn sys_getsockopt(fd: u64, level: u64, name: u64, val_ptr: u64, len_ptr: u64) ->
             out[8..16].copy_from_slice(&(((ms % 1000) * 1000) as i64).to_le_bytes());
             16
         }
-        (1, 2) | (6, 1) => {
+        (1, 2) | (6, 1) | (41, 26) => {
             out[0..4].copy_from_slice(&1i32.to_le_bytes());
             4
         }
@@ -14530,8 +14581,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.27.0",
-                "MuseOS 0.27.0 r8169-nic e1000e-nic realhw-hardening usb-hub+storage ahci+nvme tty+pty signals musl+net+smp+pthread+dynlink",
+                "0.28.0",
+                "MuseOS 0.28.0 ipv6 r8169-nic e1000e-nic realhw-hardening usb-hub+storage ahci+nvme tty+pty signals musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -15803,7 +15854,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.27",
+                "MUSEOS=0.28",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);
