@@ -16,7 +16,8 @@
 #   MEM                     게스트 메모리 (기본 256M)
 #   QEMU_ARGS               QEMU 추가 인자 (예: QEMU_ARGS="-serial stdio")
 #   NET                     user(기본, slirp 네트워크) / none(NIC 없이 부팅)
-#   NIC                     virtio(기본) / e1000e / none (NIC 종류, 0.26.0)
+#   NIC                     virtio(기본) / e1000e / r8169 / rtl8139 / none (NIC 종류)
+#                           r8169는 QEMU 모델이 없어 오류로 안내, rtl8139는 미지원 확인용
 #   SMP                     게스트 CPU 수 (기본 4, SMP=1 단일 코어)
 #   USB                     on(기본, xHCI+USB 키보드/마우스) / only(PS/2 제거, USB만) /
 #                           hub(키보드/마우스를 허브 뒤에) / hub-only(허브+PS/2 제거) / none
@@ -50,8 +51,12 @@ MEM     ?= 256M
 # (then the built-in -netdev below must be replaced; simpler:
 #  NET=none make run QEMU_ARGS="-netdev user,id=net0,hostfwd=tcp::18080-:8080 -device virtio-net-pci,netdev=net0,disable-modern=on")
 NET     ?= user
-# NIC model (0.26.0): virtio (legacy virtio-net-pci, default),
-# e1000e (Intel 82574L, the real-hardware driver path), none.
+# NIC model: virtio (legacy virtio-net-pci, default), e1000e
+# (Intel 82574L, real-hardware driver path, 0.26.0), r8169
+# (Realtek driver, 0.27.0 — QEMU has no r8169-family model, so
+# this errors with an explanation instead of silently booting
+# something else; verify with the in-kernel `r8169test`),
+# rtl8139 (unsupported older Realtek, negative test only), none.
 # NET=none still boots without any NIC and wins over NIC.
 NIC     ?= virtio
 # Guest CPUs: the kernel enumerates them from the ACPI MADT and
@@ -189,8 +194,10 @@ run: $(IMG) $(DISK_IMG)
 		echo "오류: DISK=$(DISK) — virtio/ahci/nvme/usb/usb-hub/none 중 하나여야 합니다." >&2; exit 1;; esac
 	@case "$(USB)" in on|only|hub|hub-only|none) ;; *) \
 		echo "오류: USB=$(USB) — on/only/hub/hub-only/none 중 하나여야 합니다." >&2; exit 1;; esac
-	@case "$(NIC)" in virtio|e1000e|none) ;; *) \
-		echo "오류: NIC=$(NIC) — virtio/e1000e/none 중 하나여야 합니다." >&2; exit 1;; esac
+	@case "$(NIC)" in virtio|e1000e|rtl8139|none) ;; r8169) \
+		echo "오류: QEMU에는 r8169 계열 모델이 없습니다 (rtl8139만 있음, 다른 인터페이스)." >&2; \
+		echo "  드라이버 검증은 부팅 후 셸에서 r8169test, 실기기 확인은 docs/REAL-HARDWARE.md 참조." >&2; exit 1;; *) \
+		echo "오류: NIC=$(NIC) — virtio/e1000e/r8169/rtl8139/none 중 하나여야 합니다." >&2; exit 1;; esac
 	@if [ "$(USB)" = none ]; then case "$(DISK)" in usb|usb-hub) \
 		echo "오류: DISK=$(DISK)에는 USB 컨트롤러가 필요합니다 (USB=none과 함께 쓸 수 없음)." >&2; exit 1;; esac; fi
 	@set -e; \
@@ -275,7 +282,7 @@ run: $(IMG) $(DISK_IMG)
 		$(if $(filter virtio,$(DISK)),-device virtio-blk-pci,drive=musedisk,disable-modern=on) \
 		$(if $(filter ahci,$(DISK)),-device ahci,id=ahci0 -device ide-hd,drive=musedisk,bus=ahci0.0) \
 		$(if $(filter nvme,$(DISK)),-device nvme,drive=musedisk,serial=museos0) \
-		$(if $(filter none,$(NET) $(NIC)),-net none,-netdev user,id=net0 $(if $(filter e1000e,$(NIC)),-device e1000e,netdev=net0,-device virtio-net-pci,netdev=net0,disable-modern=on)) \
+		$(if $(filter none,$(NET) $(NIC)),-net none,-netdev user,id=net0 $(if $(filter e1000e,$(NIC)),-device e1000e,netdev=net0,$(if $(filter rtl8139,$(NIC)),-device rtl8139,netdev=net0,-device virtio-net-pci,netdev=net0,disable-modern=on))) \
 		$$usb_args \
 		$(QEMU_ARGS)
 
@@ -302,6 +309,7 @@ help:
 	@echo "  make run      QEMU + UEFI 펌웨어로 부팅 (virtio-blk 디스크 + virtio-net user 네트워크)"
 	@echo "                NET=none make run  # NIC 없이 부팅"
 	@echo "                NIC=e1000e make run # Intel e1000e NIC로 부팅 (실기기 드라이버 경로)"
+	@echo "                NIC=r8169 make run  # QEMU 모델 없음 안내 (드라이버 검증은 셸 r8169test)"
 	@echo "                SMP=1 make run     # 단일 코어 부팅 (기본 SMP=4)"
 	@echo "                USB=only make run  # PS/2 없이 USB 키보드/마우스만"
 	@echo "                USB=hub make run   # 키보드/마우스를 USB 허브 뒤에 (hub-only=PS/2 제거 포함)"

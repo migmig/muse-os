@@ -1,5 +1,6 @@
-//! Network stack: NIC drivers (legacy virtio-net and Intel
-//! e1000/e1000e, both polling, behind one enum dispatch) +
+//! Network stack: NIC drivers (legacy virtio-net, Intel
+//! e1000/e1000e and Realtek r8169-family, all polling, behind
+//! one enum dispatch) +
 //! Ethernet / ARP / IPv4 / ICMP / UDP / DHCP / DNS / TCP, written
 //! from scratch with no external crates.
 //!
@@ -22,11 +23,11 @@
 //!   lengths, checksums and header fields are validated before use
 //!   and bad packets are counted and dropped, never panicked on.
 //! - Without a supported NIC the stack stays disabled and the
-//!   rest of the system is unaffected. When both virtio-net and
-//!   an e1000-family NIC are present, virtio-net wins (it is the
-//!   QEMU default and the longer-tested path); the e1000 driver
-//!   is the fallback for real hardware without virtio, and is
-//!   also tried when virtio-net init fails.
+//!   rest of the system is unaffected. Selection order when
+//!   several NICs are present: virtio-net first (QEMU default,
+//!   longest-tested path), then e1000-family, then Realtek
+//!   r8169-family; if the preferred driver's init fails, the
+//!   next one is tried before giving up.
 
 use crate::kernel::{
     alloc_frames, deadline_ms, deadline_passed, inb, inw, map_mmio, outb, outw, phys_to_virt,
@@ -935,15 +936,864 @@ fn e1000_init(bus: u8, dev: u8, func: u8, device_id: u16) -> Result<E1000, &'sta
 }
 
 // ---------------------------------------------------------------------------
+// Realtek RTL8168 / RTL8169 / RTL8111 family (0.27.0) — C+
+// descriptor rings, MMIO BAR, polling. This is the other NIC
+// real PCs commonly ship with (onboard GbE on most consumer
+// boards). Register layout follows the RTL8169 datasheet /
+// OSDev RTL8169 guide; descriptor format is the C+ mode shared
+// by the whole family (16-byte descriptors: opts1, opts2/vlan,
+// 64-bit buffer address; OWN/EOR/FS/LS in opts1).
+//
+// Honest scope: one RX ring + normal-priority TX ring, no
+// checksum/TSO/VLAN offloads, no MSI/INTx (interrupts masked,
+// netd polls), unicast+broadcast RX filter only. PHY handling
+// is limited to checking BMCR auto-negotiation via PHYAR and
+// restarting it if firmware left it off — a full driver (Linux
+// r8169) carries extensive per-chipset PHY firmware patches;
+// without them some boards may link slowly, at a lower speed,
+// or not at all. QEMU has NO r8169-family model (only the older
+// rtl8139, a different register interface this driver does not
+// claim), so this driver cannot be exercised against an
+// emulated device: `r8169test` verifies the driver logic
+// against a RAM-backed fake register block driven by a
+// simulator thread, and real-hardware behaviour is unverified
+// (see README / docs/REAL-HARDWARE.md).
+// ---------------------------------------------------------------------------
+
+const REALTEK_VENDOR: u16 = 0x10EC;
+
+/// PCI device IDs this driver claims (vendor 10EC, class 0200).
+/// 8168 covers RTL8111/8168 onboard parts, 8169 the original
+/// PCI GbE, 8161 the RTL8111B-era variant. Deliberately NOT
+/// claimed: 8139 (RTL8139 10/100, different interface), 8125
+/// (2.5 GbE, needs different PHY/queue handling), 8162/8126
+/// (newer generations, untested register assumptions).
+const R8169_DEVICE_IDS: &[u16] = &[
+    0x8168, // RTL8111 / RTL8168 (onboard GbE, most common)
+    0x8169, // RTL8169 / RTL8110 (PCI GbE)
+    0x8161, // RTL8111B-era variant
+];
+
+// Register offsets. Byte/word/dword access widths matter on
+// this chip; the accessors below are used at the right width.
+const R8169_IDR0: u64 = 0x00; // MAC, 6 bytes
+const R8169_MAR0: u64 = 0x08; // multicast filter, 8 bytes
+const R8169_TX_DESC_LO: u64 = 0x20;
+const R8169_TX_DESC_HI: u64 = 0x24;
+const R8169_CHIP_CMD: u64 = 0x37; // byte: RST 0x10, RxEnb 0x08, TxEnb 0x04
+const R8169_TX_POLL: u64 = 0x38; // byte: NPQ 0x40 kicks normal TX queue
+const R8169_INTR_MASK: u64 = 0x3C; // word
+const R8169_INTR_STATUS: u64 = 0x3E; // word, write-1-to-clear
+const R8169_TX_CONFIG: u64 = 0x40;
+const R8169_RX_CONFIG: u64 = 0x44;
+const R8169_CFG9346: u64 = 0x50; // byte: 0xC0 unlock config regs, 0x00 lock
+const R8169_PHYAR: u64 = 0x60; // PHY access: bit31 done/write, reg<<16, data
+const R8169_PHY_STATUS: u64 = 0x6C; // byte: link/speed/duplex
+const R8169_RX_MAX_SIZE: u64 = 0xDA; // word
+const R8169_CPLUS_CMD: u64 = 0xE0; // word
+const R8169_RX_DESC_LO: u64 = 0xE4;
+const R8169_RX_DESC_HI: u64 = 0xE8;
+const R8169_MTPS: u64 = 0xEC; // byte: max TX packet size (128-byte units)
+
+const R8169_CMD_RST: u8 = 0x10;
+const R8169_CMD_RX_ENB: u8 = 0x08;
+const R8169_CMD_TX_ENB: u8 = 0x04;
+
+const R8169_TX_POLL_NPQ: u8 = 0x40;
+
+// RxConfig: RXFTH unlimited (7<<13), MXDMA unlimited (7<<8),
+// accept broadcast + my physical address; no promiscuous, no
+// multicast (same filter policy as the e1000 driver).
+const R8169_RX_CONFIG_VAL: u32 = (7 << 13) | (7 << 8) | 0x08 | 0x02;
+// TxConfig: IFG normal (3<<24), MXDMA unlimited (7<<8).
+const R8169_TX_CONFIG_VAL: u32 = (3 << 24) | (7 << 8);
+
+// CPlusCmd bits we must keep clear: RX checksum offload and
+// VLAN tag insertion/stripping would change frame contents
+// under the stack; everything else is left as firmware set it.
+const R8169_CPLUS_RX_CHKSUM: u16 = 0x0020;
+const R8169_CPLUS_RX_VLAN: u16 = 0x0040;
+
+// PHYstatus byte bits.
+const R8169_PHY_LINK: u8 = 0x02;
+const R8169_PHY_SPEED_10: u8 = 0x04;
+const R8169_PHY_SPEED_100: u8 = 0x08;
+const R8169_PHY_SPEED_1000: u8 = 0x10;
+
+// Descriptor opts1 bits (both rings).
+const R8169_DESC_OWN: u32 = 1 << 31; // owned by NIC
+const R8169_DESC_EOR: u32 = 1 << 30; // end of ring
+const R8169_DESC_FS: u32 = 1 << 29; // first segment
+const R8169_DESC_LS: u32 = 1 << 28; // last segment
+const R8169_DESC_LEN_MASK: u32 = 0x3FFF;
+// RX completion error summary (RES) plus the specific causes.
+const R8169_RX_ERR_MASK: u32 = 0x0020_0000 | 0x0010_0000 | 0x0008_0000 | 0x0040_0000;
+
+const R8169_RING: usize = 64; // descriptors per ring
+const R8169_BUF_LEN: usize = 2048;
+
+struct R8169 {
+    mmio: u64, // physical BAR base (direct-mapped; RAM in r8169test)
+    mac: [u8; 6],
+    device_id: u16,
+    rx_ring: u64, // R8169_RING C+ descriptors, DMA, 256B-aligned
+    tx_ring: u64,
+    rx_bufs: u64, // R8169_RING * R8169_BUF_LEN
+    tx_bufs: u64,
+    rx_next: usize,
+    tx_next: usize,
+    tx_timeouts: u64,
+}
+
+impl R8169 {
+    fn r8(&self, off: u64) -> u8 {
+        unsafe { ptr::read_volatile(phys_to_virt(self.mmio + off) as *const u8) }
+    }
+    fn w8(&self, off: u64, v: u8) {
+        unsafe { ptr::write_volatile(phys_to_virt(self.mmio + off) as *mut u8, v) }
+    }
+    fn r16(&self, off: u64) -> u16 {
+        unsafe { ptr::read_volatile(phys_to_virt(self.mmio + off) as *const u16) }
+    }
+    fn w16(&self, off: u64, v: u16) {
+        unsafe { ptr::write_volatile(phys_to_virt(self.mmio + off) as *mut u16, v) }
+    }
+    fn r32(&self, off: u64) -> u32 {
+        unsafe { ptr::read_volatile(phys_to_virt(self.mmio + off) as *const u32) }
+    }
+    fn w32(&self, off: u64, v: u32) {
+        unsafe { ptr::write_volatile(phys_to_virt(self.mmio + off) as *mut u32, v) }
+    }
+
+    fn link_up(&self) -> bool {
+        self.r8(R8169_PHY_STATUS) & R8169_PHY_LINK != 0
+    }
+
+    fn link_mbps(&self) -> u32 {
+        let s = self.r8(R8169_PHY_STATUS);
+        if s & R8169_PHY_LINK == 0 {
+            0
+        } else if s & R8169_PHY_SPEED_1000 != 0 {
+            1000
+        } else if s & R8169_PHY_SPEED_100 != 0 {
+            100
+        } else if s & R8169_PHY_SPEED_10 != 0 {
+            10
+        } else {
+            0
+        }
+    }
+
+    fn rx_desc(&self, i: usize) -> *mut u8 {
+        (phys_to_virt(self.rx_ring) as *mut u8).wrapping_add(i * 16)
+    }
+    fn tx_desc(&self, i: usize) -> *mut u8 {
+        (phys_to_virt(self.tx_ring) as *mut u8).wrapping_add(i * 16)
+    }
+    fn desc_opts1(desc: *mut u8) -> u32 {
+        unsafe { ptr::read_volatile(desc as *const u32) }
+    }
+    fn set_desc_opts1(desc: *mut u8, v: u32) {
+        unsafe { ptr::write_volatile(desc as *mut u32, v) }
+    }
+
+    /// Transmit one Ethernet frame. Synchronous like the other
+    /// drivers: fill one descriptor, kick TxPoll, spin
+    /// (TSC-bounded) for the NIC to clear OWN. Caller holds
+    /// the net lock.
+    fn transmit(&mut self, frame: &[u8]) -> bool {
+        if frame.len() > R8169_BUF_LEN || frame.len() > R8169_DESC_LEN_MASK as usize {
+            return false;
+        }
+        let i = self.tx_next;
+        let buf_phys = self.tx_bufs + (i * R8169_BUF_LEN) as u64;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                frame.as_ptr(),
+                phys_to_virt(buf_phys) as *mut u8,
+                frame.len(),
+            );
+            let d = self.tx_desc(i);
+            ptr::write_unaligned(d.add(4) as *mut u32, 0); // opts2/vlan
+            ptr::write_unaligned(d.add(8) as *mut u64, buf_phys);
+        }
+        fence(Ordering::SeqCst);
+        // OWN last: handing the descriptor to the NIC.
+        let eor = if i == R8169_RING - 1 { R8169_DESC_EOR } else { 0 };
+        Self::set_desc_opts1(
+            self.tx_desc(i),
+            R8169_DESC_OWN
+                | eor
+                | R8169_DESC_FS
+                | R8169_DESC_LS
+                | (frame.len() as u32 & R8169_DESC_LEN_MASK),
+        );
+        fence(Ordering::SeqCst);
+        self.tx_next = (i + 1) % R8169_RING;
+        self.w8(R8169_TX_POLL, R8169_TX_POLL_NPQ);
+        let deadline = deadline_ms(100);
+        loop {
+            if Self::desc_opts1(self.tx_desc(i)) & R8169_DESC_OWN == 0 {
+                return true;
+            }
+            if deadline_passed(deadline) {
+                self.tx_timeouts += 1;
+                crate::klog!(
+                    "[net] r8169 TX timeout (link {}, total {})",
+                    if self.link_up() { "up" } else { "down" },
+                    self.tx_timeouts
+                );
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Pop one received frame; same contract as the other
+    /// drivers (empty Vec = consumed-but-dropped frame).
+    /// Completion length includes the 4-byte FCS, stripped here.
+    fn poll_rx(&mut self) -> Option<Vec<u8>> {
+        let i = self.rx_next;
+        let d = self.rx_desc(i);
+        let opts1 = Self::desc_opts1(d);
+        if opts1 & R8169_DESC_OWN != 0 {
+            return None; // still owned by the NIC
+        }
+        fence(Ordering::SeqCst);
+        let len = (opts1 & R8169_DESC_LEN_MASK) as usize;
+        let mut frame = Vec::new();
+        if opts1 & R8169_DESC_FS != 0
+            && opts1 & R8169_DESC_LS != 0
+            && opts1 & R8169_RX_ERR_MASK == 0
+            && (18..=R8169_BUF_LEN + 4).contains(&len)
+        {
+            let start = phys_to_virt(self.rx_bufs) as usize + i * R8169_BUF_LEN;
+            frame = unsafe {
+                core::slice::from_raw_parts(start as *const u8, len - 4).to_vec()
+            };
+        }
+        // Hand the descriptor back to the NIC.
+        let eor = if i == R8169_RING - 1 { R8169_DESC_EOR } else { 0 };
+        Self::set_desc_opts1(
+            d,
+            R8169_DESC_OWN | eor | (R8169_BUF_LEN as u32 & R8169_DESC_LEN_MASK),
+        );
+        fence(Ordering::SeqCst);
+        self.rx_next = (i + 1) % R8169_RING;
+        Some(frame)
+    }
+}
+
+/// Read one PHY (MII) register via PHYAR. Bounded wait; the
+/// fake device in r8169test answers instantly.
+fn r8169_phy_read(nic: &R8169, reg: u32) -> Option<u16> {
+    nic.w32(R8169_PHYAR, reg << 16);
+    let deadline = deadline_ms(50);
+    loop {
+        let v = nic.r32(R8169_PHYAR);
+        if v & (1 << 31) != 0 {
+            return Some(v as u16);
+        }
+        if deadline_passed(deadline) {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn r8169_phy_write(nic: &R8169, reg: u32, val: u16) -> bool {
+    nic.w32(R8169_PHYAR, (1 << 31) | (reg << 16) | val as u32);
+    let deadline = deadline_ms(50);
+    loop {
+        if nic.r32(R8169_PHYAR) & (1 << 31) == 0 {
+            return true;
+        }
+        if deadline_passed(deadline) {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Register-level init shared by the PCI path and r8169test's
+/// fake register block. `mmio` must already be mapped (or RAM).
+fn r8169_init_regs(mmio: u64, device_id: u16) -> Result<R8169, &'static str> {
+    let mut nic = R8169 {
+        mmio,
+        mac: [0; 6],
+        device_id,
+        rx_ring: 0,
+        tx_ring: 0,
+        rx_bufs: 0,
+        tx_bufs: 0,
+        rx_next: 0,
+        tx_next: 0,
+        tx_timeouts: 0,
+    };
+
+    // Soft reset; the bit self-clears when the chip is ready.
+    // Registers must not be touched while it is set.
+    nic.w8(R8169_CHIP_CMD, R8169_CMD_RST);
+    let deadline = deadline_ms(1000);
+    while nic.r8(R8169_CHIP_CMD) & R8169_CMD_RST != 0 {
+        if deadline_passed(deadline) {
+            return Err("r8169 reset timeout");
+        }
+        core::hint::spin_loop();
+    }
+
+    // MAC: IDR0..5 are loaded from EEPROM by hardware at reset.
+    for i in 0..6u64 {
+        nic.mac[i as usize] = nic.r8(R8169_IDR0 + i);
+    }
+    if nic.mac == [0; 6] || nic.mac == [0xFF; 6] || nic.mac[0] & 1 != 0 {
+        return Err("r8169 MAC unreadable (IDR0-5)");
+    }
+
+    // Rings + buffers. Descriptor rings must be 256-byte
+    // aligned; whole frames from the allocator satisfy that.
+    nic.rx_ring = alloc_frames(1).ok_or("out of frames for r8169 RX ring")?;
+    nic.tx_ring = alloc_frames(1).ok_or("out of frames for r8169 TX ring")?;
+    nic.rx_bufs =
+        alloc_frames(R8169_RING * R8169_BUF_LEN / 4096).ok_or("out of frames for r8169 RX")?;
+    nic.tx_bufs =
+        alloc_frames(R8169_RING * R8169_BUF_LEN / 4096).ok_or("out of frames for r8169 TX")?;
+    unsafe {
+        ptr::write_bytes(phys_to_virt(nic.rx_ring) as *mut u8, 0, 4096);
+        ptr::write_bytes(phys_to_virt(nic.tx_ring) as *mut u8, 0, 4096);
+        ptr::write_bytes(
+            phys_to_virt(nic.rx_bufs) as *mut u8,
+            0,
+            R8169_RING * R8169_BUF_LEN,
+        );
+        ptr::write_bytes(
+            phys_to_virt(nic.tx_bufs) as *mut u8,
+            0,
+            R8169_RING * R8169_BUF_LEN,
+        );
+        for i in 0..R8169_RING {
+            let d = nic.rx_desc(i);
+            ptr::write_unaligned(d.add(8) as *mut u64, nic.rx_bufs + (i * R8169_BUF_LEN) as u64);
+            let eor = if i == R8169_RING - 1 { R8169_DESC_EOR } else { 0 };
+            R8169::set_desc_opts1(
+                d,
+                R8169_DESC_OWN | eor | (R8169_BUF_LEN as u32 & R8169_DESC_LEN_MASK),
+            );
+        }
+    }
+    fence(Ordering::SeqCst);
+
+    // Unlock config registers, program the chip, lock again.
+    nic.w8(R8169_CFG9346, 0xC0);
+    // No multicast filter entries (unicast + broadcast only).
+    for i in 0..8u64 {
+        nic.w8(R8169_MAR0 + i, 0);
+    }
+    nic.w32(R8169_RX_CONFIG, R8169_RX_CONFIG_VAL);
+    // TxEnb must be set before TxConfig takes effect.
+    nic.w8(R8169_CHIP_CMD, R8169_CMD_TX_ENB);
+    nic.w32(R8169_TX_CONFIG, R8169_TX_CONFIG_VAL);
+    nic.w16(R8169_RX_MAX_SIZE, R8169_BUF_LEN as u16);
+    nic.w8(R8169_MTPS, 0x3B);
+    // Keep frame contents untouched: no RX checksum/VLAN offload.
+    let cplus = nic.r16(R8169_CPLUS_CMD);
+    nic.w16(
+        R8169_CPLUS_CMD,
+        cplus & !(R8169_CPLUS_RX_CHKSUM | R8169_CPLUS_RX_VLAN),
+    );
+    nic.w32(R8169_TX_DESC_LO, nic.tx_ring as u32);
+    nic.w32(R8169_TX_DESC_HI, (nic.tx_ring >> 32) as u32);
+    nic.w32(R8169_RX_DESC_LO, nic.rx_ring as u32);
+    nic.w32(R8169_RX_DESC_HI, (nic.rx_ring >> 32) as u32);
+    // Polling only: mask every interrupt, clear pending status.
+    nic.w16(R8169_INTR_MASK, 0);
+    nic.w16(R8169_INTR_STATUS, 0xFFFF);
+    nic.w8(R8169_CHIP_CMD, R8169_CMD_RX_ENB | R8169_CMD_TX_ENB);
+    nic.w8(R8169_CFG9346, 0x00);
+
+    // PHY: if firmware left auto-negotiation off, turn it on
+    // and restart it. No per-chipset PHY patches (documented).
+    match r8169_phy_read(&nic, 0) {
+        Some(bmcr) => {
+            const BMCR_ANENABLE: u16 = 0x1000;
+            const BMCR_ANRESTART: u16 = 0x0200;
+            const BMCR_PDOWN: u16 = 0x0800;
+            if bmcr & BMCR_ANENABLE == 0 || bmcr & BMCR_PDOWN != 0 {
+                let v = (bmcr | BMCR_ANENABLE | BMCR_ANRESTART) & !BMCR_PDOWN;
+                if r8169_phy_write(&nic, 0, v) {
+                    crate::klog!("[net] r8169 PHY autoneg was off; enabled+restarted");
+                }
+            }
+        }
+        None => crate::klog!("[net] r8169 PHYAR read timed out; link state may be stale"),
+    }
+
+    // Brief link wait like e1000: real auto-negotiation can
+    // take seconds; DHCP retries in netd cover a late link.
+    let deadline = deadline_ms(200);
+    while !nic.link_up() && !deadline_passed(deadline) {
+        core::hint::spin_loop();
+    }
+    crate::klog!(
+        "[net] r8169 {:04x} mmio={:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={} {}Mb/s rings={}",
+        device_id, mmio,
+        nic.mac[0], nic.mac[1], nic.mac[2], nic.mac[3], nic.mac[4], nic.mac[5],
+        if nic.link_up() { "up" } else { "down" },
+        nic.link_mbps(),
+        R8169_RING
+    );
+    Ok(nic)
+}
+
+fn r8169_init(bus: u8, dev: u8, func: u8, device_id: u16) -> Result<R8169, &'static str> {
+    // BAR layout varies: RTL8169 has BAR0=I/O, BAR1=MMIO;
+    // RTL8168 adds a 64-bit MMIO BAR2. Prefer BAR2, then BAR1,
+    // then any other memory BAR. Registers live in the first
+    // 256 bytes; map one page.
+    let mut mmio = 0u64;
+    for bar in [2u8, 1, 3, 4, 5, 0] {
+        let off = 0x10 + bar * 4;
+        let v = pci_read32(bus, dev, func, off);
+        if v & 1 != 0 {
+            continue; // I/O space
+        }
+        let mut base = (v & 0xFFFF_FFF0) as u64;
+        if v & 0b110 == 0b100 && bar < 5 {
+            base |= (pci_read32(bus, dev, func, off + 4) as u64) << 32;
+        }
+        if base != 0 {
+            mmio = base;
+            break;
+        }
+    }
+    if mmio == 0 {
+        return Err("r8169 no MMIO BAR assigned");
+    }
+    if !map_mmio(mmio, 0x1000) {
+        return Err("r8169 BAR cannot be mapped");
+    }
+    // Memory space + bus mastering (DMA), INTx disabled: we poll.
+    let cmd = pci_read32(bus, dev, func, 0x04);
+    pci_write32(bus, dev, func, 0x04, cmd | (1 << 1) | (1 << 2) | (1 << 10));
+    crate::klog!(
+        "[pci] found Realtek r8169-family {:04x} at {:02x}:{:02x}.{}",
+        device_id, bus, dev, func
+    );
+    r8169_init_regs(mmio, device_id)
+}
+
+
+/// `r8169test`: driver-logic verification against a RAM-backed
+/// fake register block, because QEMU has no r8169-family model.
+/// A simulator kernel thread plays the hardware: it clears the
+/// reset bit, answers PHYAR accesses, completes TX descriptors
+/// (capturing the exact frame bytes), and injects RX frames
+/// into the ring the driver programmed into the fake registers.
+/// This proves the init sequence, descriptor format, ring wrap,
+/// FCS stripping and error handling; it does NOT prove real
+/// PHY/chipset behaviour.
+pub fn r8169test() -> Vec<String> {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU64};
+
+    // Shared simulator state. Single test thread + single sim
+    // thread, ordered by SeqCst fences and the atomic counters.
+    static SIM_STOP: AtomicBool = AtomicBool::new(false);
+    static SIM_TX_COUNT: AtomicU64 = AtomicU64::new(0);
+    static SIM_TX_EOR: AtomicU64 = AtomicU64::new(0);
+    static SIM_TX_FSLS_BAD: AtomicU64 = AtomicU64::new(0);
+    static SIM_RX_REQ: AtomicU64 = AtomicU64::new(0);
+    static SIM_RX_DONE: AtomicU64 = AtomicU64::new(0);
+    struct SimBuf(UnsafeCell<[u8; R8169_BUF_LEN]>);
+    // SAFETY: access is ordered by the fences/counters above;
+    // the two threads never touch the same buffer concurrently.
+    unsafe impl Sync for SimBuf {}
+    static SIM_TX_BYTES: SimBuf = SimBuf(UnsafeCell::new([0; R8169_BUF_LEN]));
+    static SIM_TX_LEN: AtomicU64 = AtomicU64::new(0);
+    static SIM_RX_BYTES: SimBuf = SimBuf(UnsafeCell::new([0; R8169_BUF_LEN]));
+    static SIM_RX_LEN: AtomicU64 = AtomicU64::new(0);
+    static SIM_RX_ERR: AtomicBool = AtomicBool::new(false);
+    static SIM_BMCR: AtomicU64 = AtomicU64::new(0);
+
+    fn sim_thread(regs: u64) {
+        let r8 = |off: u64| unsafe {
+            ptr::read_volatile(phys_to_virt(regs + off) as *const u8)
+        };
+        let w8 = |off: u64, v: u8| unsafe {
+            ptr::write_volatile(phys_to_virt(regs + off) as *mut u8, v)
+        };
+        let r32 = |off: u64| unsafe {
+            ptr::read_volatile(phys_to_virt(regs + off) as *const u32)
+        };
+        let w32 = |off: u64, v: u32| unsafe {
+            ptr::write_volatile(phys_to_virt(regs + off) as *mut u32, v)
+        };
+        // BMCR with auto-negotiation OFF, so the driver's
+        // enable+restart path is exercised.
+        let mut bmcr: u16 = 0x2100;
+        let mut phy_answered: u32 = 0;
+        let mut tx_next = 0usize;
+        let mut rx_next = 0usize;
+        let mut rx_done = 0u64;
+        while !SIM_STOP.load(Ordering::SeqCst) {
+            // Reset: self-clear, drop Rx/Tx enable like hardware.
+            let cmd = r8(R8169_CHIP_CMD);
+            if cmd & R8169_CMD_RST != 0 {
+                w8(R8169_CHIP_CMD, 0);
+            }
+            // PHYAR: bit31 clear = read request, answer with
+            // bit31 set + data. A bit31-set value different from
+            // our last answer is a driver write: latch it and
+            // clear bit31.
+            let phyar = r32(R8169_PHYAR);
+            if phyar & (1 << 31) == 0 && (phyar >> 16) & 0x1F == 0 {
+                phy_answered = (1 << 31) | bmcr as u32;
+                w32(R8169_PHYAR, phy_answered);
+            } else if phyar & (1 << 31) != 0 && phyar != phy_answered {
+                bmcr = phyar as u16;
+                SIM_BMCR.store(bmcr as u64, Ordering::SeqCst);
+                phy_answered = phyar & !(1 << 31);
+                w32(R8169_PHYAR, phy_answered);
+            }
+            // TX completion: scan from our index while OWN set.
+            let tx_ring = (r32(R8169_TX_DESC_LO) as u64)
+                | ((r32(R8169_TX_DESC_HI) as u64) << 32);
+            if tx_ring != 0 && cmd & R8169_CMD_TX_ENB != 0 {
+                loop {
+                    let d = (phys_to_virt(tx_ring) as *mut u8).wrapping_add(tx_next * 16);
+                    let opts1 = unsafe { ptr::read_volatile(d as *const u32) };
+                    if opts1 & R8169_DESC_OWN == 0 {
+                        break;
+                    }
+                    fence(Ordering::SeqCst);
+                    let len = (opts1 & R8169_DESC_LEN_MASK) as usize;
+                    let buf = unsafe { ptr::read_unaligned(d.add(8) as *const u64) };
+                    if opts1 & (R8169_DESC_FS | R8169_DESC_LS)
+                        != (R8169_DESC_FS | R8169_DESC_LS)
+                    {
+                        SIM_TX_FSLS_BAD.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if opts1 & R8169_DESC_EOR != 0 {
+                        SIM_TX_EOR.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if len <= R8169_BUF_LEN {
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                phys_to_virt(buf) as *const u8,
+                                SIM_TX_BYTES.0.get() as *mut u8,
+                                len,
+                            );
+                        }
+                        SIM_TX_LEN.store(len as u64, Ordering::SeqCst);
+                    }
+                    fence(Ordering::SeqCst);
+                    SIM_TX_COUNT.fetch_add(1, Ordering::SeqCst);
+                    unsafe {
+                        ptr::write_volatile(d as *mut u32, opts1 & !R8169_DESC_OWN)
+                    };
+                    tx_next = (tx_next + 1) % R8169_RING;
+                }
+            }
+            // RX injection on request.
+            let req = SIM_RX_REQ.load(Ordering::SeqCst);
+            if req != rx_done {
+                let rx_ring = (r32(R8169_RX_DESC_LO) as u64)
+                    | ((r32(R8169_RX_DESC_HI) as u64) << 32);
+                if rx_ring != 0 {
+                    let d = (phys_to_virt(rx_ring) as *mut u8).wrapping_add(rx_next * 16);
+                    let opts1 = unsafe { ptr::read_volatile(d as *const u32) };
+                    if opts1 & R8169_DESC_OWN != 0 {
+                        let len = SIM_RX_LEN.load(Ordering::SeqCst) as usize;
+                        let buf = unsafe { ptr::read_unaligned(d.add(8) as *const u64) };
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                SIM_RX_BYTES.0.get() as *const u8,
+                                phys_to_virt(buf) as *mut u8,
+                                len,
+                            );
+                            // Fake FCS tail the driver must strip.
+                            ptr::write_bytes(
+                                (phys_to_virt(buf) as *mut u8).add(len),
+                                0xAB,
+                                4,
+                            );
+                        }
+                        fence(Ordering::SeqCst);
+                        let eor = opts1 & R8169_DESC_EOR;
+                        let err = if SIM_RX_ERR.load(Ordering::SeqCst) {
+                            0x0020_0000 // RES error summary
+                        } else {
+                            0
+                        };
+                        unsafe {
+                            ptr::write_volatile(
+                                d as *mut u32,
+                                eor | R8169_DESC_FS
+                                    | R8169_DESC_LS
+                                    | err
+                                    | ((len + 4) as u32 & R8169_DESC_LEN_MASK),
+                            )
+                        };
+                        rx_next = (rx_next + 1) % R8169_RING;
+                        rx_done = req;
+                        SIM_RX_DONE.store(req, Ordering::SeqCst);
+                    }
+                }
+            }
+            sleep_ms(1);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut pass = 0u32;
+    let mut total = 0u32;
+    let mut check = |out: &mut Vec<String>, name: &str, ok: bool| {
+        total += 1;
+        if ok {
+            pass += 1;
+        }
+        out.push(alloc::format!("r8169 {}: {}", name, if ok { "ok" } else { "FAIL" }));
+    };
+
+    // Fake register block: one RAM frame, MAC + link prefilled
+    // as hardware would after EEPROM load / negotiation.
+    let regs = match alloc_frames(1) {
+        Some(r) => r,
+        None => return alloc::vec![String::from("r8169test: FAIL (no frame for fake regs)")],
+    };
+    let fake_mac = [0x52, 0x54, 0x00, 0x81, 0x68, 0x01];
+    unsafe {
+        ptr::write_bytes(phys_to_virt(regs) as *mut u8, 0, 4096);
+        for (i, b) in fake_mac.iter().enumerate() {
+            ptr::write_volatile((phys_to_virt(regs) as *mut u8).add(i), *b);
+        }
+        // PHYstatus: link up, 1000 Mb/s, full duplex.
+        ptr::write_volatile(
+            (phys_to_virt(regs) as *mut u8).add(R8169_PHY_STATUS as usize),
+            R8169_PHY_LINK | R8169_PHY_SPEED_1000 | 0x01,
+        );
+        // CPlusCmd as firmware might leave it: offloads on.
+        ptr::write_volatile(
+            (phys_to_virt(regs) as *mut u8).add(R8169_CPLUS_CMD as usize) as *mut u16,
+            R8169_CPLUS_RX_CHKSUM | R8169_CPLUS_RX_VLAN,
+        );
+    }
+    SIM_STOP.store(false, Ordering::SeqCst);
+    SIM_TX_COUNT.store(0, Ordering::SeqCst);
+    SIM_TX_EOR.store(0, Ordering::SeqCst);
+    SIM_TX_FSLS_BAD.store(0, Ordering::SeqCst);
+    SIM_RX_REQ.store(0, Ordering::SeqCst);
+    SIM_RX_DONE.store(0, Ordering::SeqCst);
+    SIM_BMCR.store(0, Ordering::SeqCst);
+    if crate::kernel::spawn("r8169sim", sim_thread, regs).is_none() {
+        return alloc::vec![String::from("r8169test: FAIL (cannot spawn simulator)")];
+    }
+
+    let mut nic = match r8169_init_regs(regs, 0x8168) {
+        Ok(n) => {
+            check(&mut out, "init against fake regs", true);
+            n
+        }
+        Err(why) => {
+            check(&mut out, "init against fake regs", false);
+            out.push(alloc::format!("r8169test: FAIL ({})", why));
+            SIM_STOP.store(true, Ordering::SeqCst);
+            return out;
+        }
+    };
+    check(&mut out, "MAC read from IDR0-5", nic.mac == fake_mac);
+    check(
+        &mut out,
+        "TX desc addr reg + 256B alignment",
+        nic.r32(R8169_TX_DESC_LO) == nic.tx_ring as u32
+            && nic.r32(R8169_TX_DESC_HI) == (nic.tx_ring >> 32) as u32
+            && nic.tx_ring % 256 == 0,
+    );
+    check(
+        &mut out,
+        "RX desc addr reg + 256B alignment",
+        nic.r32(R8169_RX_DESC_LO) == nic.rx_ring as u32
+            && nic.r32(R8169_RX_DESC_HI) == (nic.rx_ring >> 32) as u32
+            && nic.rx_ring % 256 == 0,
+    );
+    check(
+        &mut out,
+        "RxConfig unicast+broadcast, no promiscuous",
+        nic.r32(R8169_RX_CONFIG) == R8169_RX_CONFIG_VAL,
+    );
+    check(
+        &mut out,
+        "TxConfig IFG/MXDMA",
+        nic.r32(R8169_TX_CONFIG) == R8169_TX_CONFIG_VAL,
+    );
+    check(
+        &mut out,
+        "ChipCmd RxEnb|TxEnb, interrupts masked, config locked",
+        nic.r8(R8169_CHIP_CMD) == (R8169_CMD_RX_ENB | R8169_CMD_TX_ENB)
+            && nic.r16(R8169_INTR_MASK) == 0
+            && nic.r8(R8169_CFG9346) == 0,
+    );
+    check(
+        &mut out,
+        "CPlusCmd RX checksum/VLAN offloads cleared",
+        nic.r16(R8169_CPLUS_CMD) & (R8169_CPLUS_RX_CHKSUM | R8169_CPLUS_RX_VLAN) == 0,
+    );
+    check(
+        &mut out,
+        "link up 1000Mb/s from PHYstatus",
+        nic.link_up() && nic.link_mbps() == 1000,
+    );
+    check(
+        &mut out,
+        "PHY autoneg enabled+restarted via PHYAR",
+        SIM_BMCR.load(Ordering::SeqCst) & 0x1200 == 0x1200,
+    );
+
+    // TX: one frame, exact bytes captured by the simulator.
+    let frame: Vec<u8> = (0..60u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+    let tx_ok = nic.transmit(&frame);
+    fence(Ordering::SeqCst);
+    let captured = unsafe {
+        core::slice::from_raw_parts(
+            SIM_TX_BYTES.0.get() as *const u8,
+            SIM_TX_LEN.load(Ordering::SeqCst) as usize,
+        )
+        .to_vec()
+    };
+    check(
+        &mut out,
+        "TX frame exact bytes + FS/LS",
+        tx_ok && captured == frame && SIM_TX_FSLS_BAD.load(Ordering::SeqCst) == 0,
+    );
+
+    // TX ring wrap: RING+5 more frames, all completed, EOR
+    // seen exactly once (descriptor 63).
+    let mut wrap_ok = true;
+    for n in 0..(R8169_RING + 5) {
+        let f: Vec<u8> = alloc::vec![0xA5; 64];
+        if !nic.transmit(&f) {
+            wrap_ok = false;
+            break;
+        }
+        let _ = n;
+    }
+    check(
+        &mut out,
+        "TX ring wrap (69 frames, EOR once)",
+        wrap_ok
+            && SIM_TX_COUNT.load(Ordering::SeqCst) == 1 + (R8169_RING + 5) as u64
+            && SIM_TX_EOR.load(Ordering::SeqCst) == 1,
+    );
+
+    // RX injection helper: hand a frame to the simulator,
+    // wait for it to land in the ring, then poll the driver.
+    let mut rx_seq = 0u64;
+    let mut inject = |bytes: &[u8], err: bool| -> bool {
+        rx_seq += 1;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                SIM_RX_BYTES.0.get() as *mut u8,
+                bytes.len(),
+            );
+        }
+        SIM_RX_LEN.store(bytes.len() as u64, Ordering::SeqCst);
+        SIM_RX_ERR.store(err, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        SIM_RX_REQ.store(rx_seq, Ordering::SeqCst);
+        let deadline = deadline_ms(2000);
+        while SIM_RX_DONE.load(Ordering::SeqCst) != rx_seq {
+            if deadline_passed(deadline) {
+                return false;
+            }
+            sleep_ms(1);
+        }
+        true
+    };
+
+    let rx_frame: Vec<u8> = (0..100u8).map(|i| 0xFF - i).collect();
+    let injected = inject(&rx_frame, false);
+    check(
+        &mut out,
+        "RX frame exact bytes, FCS stripped",
+        injected && nic.poll_rx().as_deref() == Some(&rx_frame[..]),
+    );
+
+    // Error frame (RES bit) must be dropped, ring stays usable.
+    let injected = inject(&rx_frame, true);
+    let dropped = nic.poll_rx();
+    check(
+        &mut out,
+        "RX error frame dropped",
+        injected && dropped.as_deref() == Some(&[][..]),
+    );
+    let injected = inject(&rx_frame, false);
+    check(
+        &mut out,
+        "RX works after error frame",
+        injected && nic.poll_rx().as_deref() == Some(&rx_frame[..]),
+    );
+
+    // RX ring wrap: RING+3 sequential inject/poll cycles.
+    let mut rx_wrap_ok = true;
+    for n in 0..(R8169_RING + 3) {
+        let f: Vec<u8> = (0..42u8).map(|i| i.wrapping_add(n as u8)).collect();
+        if !inject(&f, false) || nic.poll_rx().as_deref() != Some(&f[..]) {
+            rx_wrap_ok = false;
+            break;
+        }
+    }
+    check(&mut out, "RX ring wrap (67 frames)", rx_wrap_ok);
+
+    // Oversize TX is rejected without touching the ring.
+    let big = alloc::vec![0u8; R8169_BUF_LEN + 1];
+    check(&mut out, "oversize TX rejected", !nic.transmit(&big));
+
+    // TX timeout: with the simulator stopped, OWN never
+    // clears and transmit must fail bounded, not hang.
+    SIM_STOP.store(true, Ordering::SeqCst);
+    sleep_ms(50);
+    let timeouts_before = nic.tx_timeouts;
+    let timed_out = !nic.transmit(&frame);
+    check(
+        &mut out,
+        "TX timeout bounded with dead hardware",
+        timed_out && nic.tx_timeouts == timeouts_before + 1,
+    );
+
+    // Mirror the verdict to serial: shell output itself is
+    // screen-only, and this line is the test's second witness.
+    crate::klog!(
+        "[net] r8169test: {} {}/{}",
+        if pass == total { "PASS" } else { "FAIL" },
+        pass,
+        total
+    );
+    out.push(alloc::format!(
+        "r8169test: {} {}/{}",
+        if pass == total { "PASS" } else { "FAIL" },
+        pass,
+        total
+    ));
+    let _ = crate::kernel::free_frames_at(nic.rx_ring, 1);
+    let _ = crate::kernel::free_frames_at(nic.tx_ring, 1);
+    let _ = crate::kernel::free_frames_at(nic.rx_bufs, R8169_RING * R8169_BUF_LEN / 4096);
+    let _ = crate::kernel::free_frames_at(nic.tx_bufs, R8169_RING * R8169_BUF_LEN / 4096);
+    let _ = crate::kernel::free_frames_at(regs, 1);
+    out
+}
+
+// ---------------------------------------------------------------------------
 // NIC dispatch: the IP stack talks to this enum only (0.26.0,
-// same shape as storage's BlockDev). Selection rule, in order:
-// virtio-net first, then e1000-family; if the preferred driver's
-// init fails, the other is tried before giving up.
+// same shape as storage's BlockDev; r8169 added 0.27.0).
+// Selection rule, in order: virtio-net, e1000-family,
+// r8169-family; if a driver's init fails, the next is tried.
 // ---------------------------------------------------------------------------
 
 enum Nic {
     Virtio(VirtioNet),
     E1000(E1000),
+    R8169(R8169),
 }
 
 impl Nic {
@@ -951,6 +1801,7 @@ impl Nic {
         match self {
             Nic::Virtio(d) => d.mac,
             Nic::E1000(d) => d.mac,
+            Nic::R8169(d) => d.mac,
         }
     }
     fn name(&self) -> &'static str {
@@ -962,6 +1813,11 @@ impl Nic {
                 0x100E | 0x100F | 0x1019 | 0x1076 | 0x107C => "e1000",
                 _ => "e1000e",
             },
+            Nic::R8169(d) => match d.device_id {
+                0x8169 => "r8169",
+                0x8161 => "r8161",
+                _ => "r8168",
+            },
         }
     }
     /// (link up, Mb/s). virtio-net has no link concept here: the
@@ -970,18 +1826,21 @@ impl Nic {
         match self {
             Nic::Virtio(_) => (true, 1000),
             Nic::E1000(d) => (d.link_up(), d.link_mbps()),
+            Nic::R8169(d) => (d.link_up(), d.link_mbps()),
         }
     }
     fn transmit(&mut self, frame: &[u8]) -> bool {
         match self {
             Nic::Virtio(d) => d.transmit(frame),
             Nic::E1000(d) => d.transmit(frame),
+            Nic::R8169(d) => d.transmit(frame),
         }
     }
     fn poll_rx(&mut self) -> Option<Vec<u8>> {
         match self {
             Nic::Virtio(d) => d.poll_rx(),
             Nic::E1000(d) => d.poll_rx(),
+            Nic::R8169(d) => d.poll_rx(),
         }
     }
 }
@@ -989,6 +1848,8 @@ impl Nic {
 fn find_nic() -> Option<Nic> {
     let mut virtio_at: Option<(u8, u8, u8)> = None;
     let mut e1000_at: Option<(u8, u8, u8, u16)> = None;
+    let mut r8169_at: Option<(u8, u8, u8, u16)> = None;
+    let mut rtl8139_seen = false;
     let mut modern_seen = false;
     for bus in 0..=255u8 {
         for dev in 0..32u8 {
@@ -1018,15 +1879,25 @@ fn find_nic() -> Option<Nic> {
                     if class == 0x0200 && E1000_DEVICE_IDS.contains(&device) {
                         e1000_at = Some((bus, dev, func, device));
                     }
+                } else if vendor == REALTEK_VENDOR {
+                    let class = pci_read32(bus, dev, func, 0x08) >> 16;
+                    if class == 0x0200 && R8169_DEVICE_IDS.contains(&device) {
+                        if r8169_at.is_none() {
+                            r8169_at = Some((bus, dev, func, device));
+                        }
+                    } else if device == 0x8139 {
+                        // Older 10/100 part, different register
+                        // interface: seen but never claimed.
+                        rtl8139_seen = true;
+                    }
                 }
             }
         }
     }
-    if let (Some(_), Some((b, d, f, id))) = (virtio_at, e1000_at) {
-        crate::klog!(
-            "[net] both virtio-net and e1000 {:04x} at {:02x}:{:02x}.{} present; using virtio-net",
-            id, b, d, f
-        );
+    if virtio_at.is_some() && (e1000_at.is_some() || r8169_at.is_some()) {
+        crate::klog!("[net] virtio-net and a real-hardware NIC both present; using virtio-net");
+    } else if e1000_at.is_some() && r8169_at.is_some() {
+        crate::klog!("[net] e1000 and r8169 both present; using e1000");
     }
     if let Some((bus, dev, func)) = virtio_at {
         crate::klog!(
@@ -1035,7 +1906,7 @@ fn find_nic() -> Option<Nic> {
         );
         match virtio_net_init(bus, dev, func) {
             Ok(nic) => return Some(Nic::Virtio(nic)),
-            Err(why) => crate::klog!("[net] virtio-net init failed: {}; trying e1000", why),
+            Err(why) => crate::klog!("[net] virtio-net init failed: {}; trying next NIC", why),
         }
     }
     if let Some((bus, dev, func, device_id)) = e1000_at {
@@ -1045,10 +1916,21 @@ fn find_nic() -> Option<Nic> {
         );
         match e1000_init(bus, dev, func, device_id) {
             Ok(nic) => return Some(Nic::E1000(nic)),
-            Err(why) => crate::klog!("[net] e1000 init failed: {}", why),
+            Err(why) => crate::klog!("[net] e1000 init failed: {}; trying next NIC", why),
         }
     }
-    if modern_seen && virtio_at.is_none() && e1000_at.is_none() {
+    if let Some((bus, dev, func, device_id)) = r8169_at {
+        match r8169_init(bus, dev, func, device_id) {
+            Ok(nic) => return Some(Nic::R8169(nic)),
+            Err(why) => crate::klog!("[net] r8169 init failed: {}", why),
+        }
+    }
+    if rtl8139_seen {
+        crate::klog!(
+            "[net] Realtek rtl8139 present but unsupported (not r8169-family; QEMU has no r8169 model)"
+        );
+    }
+    if modern_seen && virtio_at.is_none() && e1000_at.is_none() && r8169_at.is_none() {
         crate::klog!(
             "[net] only modern (1.0) virtio-net found; use -device virtio-net-pci,disable-modern=on"
         );

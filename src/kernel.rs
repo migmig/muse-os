@@ -14530,8 +14530,8 @@ fn linux_dispatch(f: &mut SyscallFrame) -> i64 {
             let fields: [&str; 6] = [
                 "MuseOS",
                 "museos",
-                "0.26.0",
-                "MuseOS 0.26.0 e1000e-nic realhw-hardening usb-hub+storage ahci+nvme tty+pty signals musl+net+smp+pthread+dynlink",
+                "0.27.0",
+                "MuseOS 0.27.0 r8169-nic e1000e-nic realhw-hardening usb-hub+storage ahci+nvme tty+pty signals musl+net+smp+pthread+dynlink",
                 "x86_64",
                 "(none)",
             ];
@@ -15803,7 +15803,7 @@ fn build_elf_space(
             for default in [
                 "HOME=/",
                 "PATH=/",
-                "MUSEOS=0.26",
+                "MUSEOS=0.27",
                 "LD_LIBRARY_PATH=/lib",
             ] {
                 let key = default.split('=').next().unwrap_or(default);

@@ -1,4 +1,4 @@
-# MuseOS 0.26.0 — Rust로 만든 진짜 커널
+# MuseOS 0.27.0 — Rust로 만든 진짜 커널
 
 UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 모드와
 메모리 맵을 확보한 뒤 **ExitBootServices로 펌웨어를 완전히 종료**하고
@@ -83,8 +83,8 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
    `cfile`(stdio 파일 IO + fork/pipe/waitpid + WC exec, 검사
    18개), `wc`(C판 coreutils, `seq 20 | wc`),
    `netdemo`(소켓 검사 11개)가 데모입니다.
-10. **네트워크 (virtio-net/e1000e + TCP/IP)**: PCI에서 NIC를
-   찾아(선택 규칙과 e1000e 드라이버는 22번) 폴링하는 `netd` 커널 스레드가
+10. **네트워크 (virtio-net/e1000e/r8169 + TCP/IP)**: PCI에서 NIC를
+   찾아(선택 규칙과 실기기 드라이버는 22·23번) 폴링하는 `netd` 커널 스레드가
    Ethernet/ARP/IPv4/ICMP, DHCP 클라이언트, UDP, DNS A 레코드
    해석(CNAME 추적 포함), TCP 클라이언트/서버를 직접 구현합니다.
    QEMU user networking(slirp)에서는 DHCP로 보통
@@ -525,11 +525,39 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
     QEMU `e1000e`(82574L)와 `e1000`(82540EM) 모델에서
     DHCP·ping·DNS·TCP HTTP·서버까지 검증했지만, 칩셋마다
     PHY 초기화와 errata가 달라(I219 등) 특정 실 PC에서
-    링크가 되는지는 실기기 확인이 필요합니다. Realtek
-    r8169 계열은 다른 드라이버라 범위 밖입니다.
+    링크가 되는지는 실기기 확인이 필요합니다.
     `NIC=e1000e make run`으로 QEMU에서 이 경로를 탑니다.
 
 ![MuseOS e1000e 네트워크 화면](boot-screenshot-e1000e.png)
+
+23. **실기기 NIC 드라이버 (Realtek r8169 계열)**: RTL8111/
+    8168(온보드 GbE, 디바이스 ID 8168)·8169·8161을 같은
+    enum 디스패치에 얹었습니다. 선택 규칙은 virtio-net →
+    e1000 계열 → r8169 계열 순이고, 앞 드라이버 초기화가
+    실패하면 다음을 시도합니다. 드라이버는 MMIO BAR
+    (8168은 64비트 BAR2 우선, 8169는 BAR1), 소프트 리셋,
+    IDR0-5에서 MAC 읽기, C+ 모드 RX/TX 디스크립터 링
+    64개씩(OWN/EOR/FS/LS, 256바이트 정렬), TxPoll 킥,
+    PHYstatus 링크·속도 표시, PHYAR로 BMCR 자동 협상이
+    꺼져 있으면 켜고 재시작하는 것까지 폴링으로 동작합니다.
+    RX 필터는 유니캐스트+브로드캐스트만, 체크섬/VLAN
+    오프로드는 끕니다. **QEMU에는 r8169 계열 모델이
+    없습니다**(있는 건 인터페이스가 다른 구형 rtl8139뿐이라
+    이 드라이버는 잡지 않고, 부팅 로그에 미지원이라고
+    남깁니다). 그래서 드라이버 로직은 셸 `r8169test`로
+    검증합니다: RAM에 만든 가짜 레지스터 블록을 시뮬레이터
+    스레드가 하드웨어처럼 구동해(리셋 비트 클리어, PHYAR
+    응답, TX 디스크립터 완료+프레임 캡처, RX 프레임 주입)
+    초기화 순서·디스크립터 형식·링 랩·FCS 제거·에러
+    프레임 드롭·죽은 하드웨어에서 TX 타임아웃까지 18개를
+    검사합니다. 다만 칩셋별 PHY 펌웨어 패치(Linux r8169가
+    대량으로 갖고 있는 것)는 없어서, 특정 실 PC에서 링크가
+    되는지·속도가 제대로 나오는지는 실기기 확인이
+    필요합니다. `NIC=r8169 make run`은 모델이 없다는
+    안내와 함께 오류로 끝납니다(조용히 다른 NIC로 부팅하지
+    않음). rtl8139(8139)·2.5GbE(8125) 등은 잡지 않습니다.
+
+![MuseOS r8169test 화면](boot-screenshot-r8169.png)
 
 ## 명령어
 
@@ -568,7 +596,9 @@ UEFI 펌웨어가 `BOOTX64.EFI`를 로드하면, 로더 단계에서 그래픽 �
 
 네트워크 확인법: `make run`은 기본으로 QEMU user networking과
 레거시 `virtio-net-pci`를 붙입니다. `NIC=e1000e make run`이면
-Intel 82574L 모델을 붙여 실기기 드라이버 경로를 탑니다
+Intel 82574L 모델을 붙여 실기기 드라이버 경로를 탑니다.
+r8169는 QEMU 모델이 없어 `NIC=r8169`는 안내 오류로 끝나고,
+드라이버 검증은 부팅 후 셸 `r8169test`로 합니다
 (`NIC=none`이면 NIC 없음). 부팅 배너와 `net`에서 DHCP
 주소(보통 `10.0.2.15`, 게이트웨이 `10.0.2.2`, DNS `10.0.2.3`)를
 확인하고, `ping 10.0.2.2`, `nslookup example.com`,
@@ -949,6 +979,7 @@ DISK=usb make run  # 데이터 디스크를 USB 스틱으로 (DISK=usb-hub이면
 SMP=1 make run    # 단일 코어 부팅
 NET=none make run # NIC 없이 부팅
 NIC=e1000e make run # Intel e1000e NIC (실기기 드라이버 경로, NIC=none도 가능)
+# NIC=r8169는 QEMU 모델이 없어 안내 오류 (검증은 셸 r8169test)
 USB=only make run # PS/2 컨트롤러 제거(i8042=off), USB 키보드/마우스만
 USB=hub make run  # 키보드/마우스를 USB 허브 뒤에 (USB=hub-only는 PS/2 제거 포함)
 USB=none make run # xHCI 없이 PS/2만
@@ -1020,8 +1051,10 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
   서브디렉터리, 슈퍼플로피/MBR/GPT 파티션, 클러스터 할당/해제,
   파일 생성·성장·삭제, mkdir)
 - `src/net.rs` — NIC enum 디스패치 아래 레거시 virtio-net
-  (폴링 RX/TX virtqueue)과 Intel e1000/e1000e(MMIO, 레거시
-  디스크립터 링, 폴링) 드라이버, Ethernet/ARP/IPv4/ICMP,
+  (폴링 RX/TX virtqueue), Intel e1000/e1000e(MMIO, 레거시
+  디스크립터 링, 폴링), Realtek r8169 계열(MMIO, C+
+  디스크립터 링, 폴링, 가짜 레지스터 `r8169test` 포함)
+  드라이버, Ethernet/ARP/IPv4/ICMP,
   DHCP, UDP/DNS, TCP 클라이언트/서버, 소켓 테이블과
   체크섬/드롭 카운터
 - `userland/hello/` — 링 3 유저 프로그램 (Rust no_std, 자체 링커
@@ -1157,10 +1190,13 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
   mmap은 bump 할당이라 munmap한 공간을 재사용하지 않고,
   유저 스택은 256KiB 예약까지만 자랍니다(rsp 근접 규칙).
   getrandom은 암호용이 아닙니다
-- 네트워크는 단일 인터페이스(virtio-net 또는 e1000/e1000e 중
-  하나)와 IPv4만 지원합니다. e1000은 큐 1쌍·폴링만이고
-  체크섬/TSO 오프로드, 멀티캐스트 필터, 칩셋별 PHY
-  워크어라운드가 없으며 Realtek 등 다른 NIC는 미지원입니다.
+- 네트워크는 단일 인터페이스(virtio-net/e1000/r8169 중
+  하나)와 IPv4만 지원합니다. 실기기 드라이버는 둘 다
+  큐 1쌍·폴링만이고 체크섬/TSO 오프로드, 멀티캐스트
+  필터, 칩셋별 PHY 워크어라운드/펌웨어 패치가 없습니다.
+  r8169는 QEMU 모델이 없어 가짜 레지스터 시뮬레이션으로만
+  검증했고 실기기 미검증입니다. rtl8139·8125(2.5GbE) 등
+  다른 NIC는 미지원입니다.
   IPv6, IP 단편화/재조립, TLS, TCP 혼잡 제어·윈도우 스케일링·
   SACK·타임스탬프가 없고, 순서가 어긋난 TCP 데이터는 버려
   재전송을 유도합니다. 소켓은 최대 16개, TCP 송수신 버퍼는
@@ -1170,4 +1206,4 @@ FAT 데이터 디스크는 virtio 없이 AHCI(SATA)·NVMe·USB 스틱의
 
 ## 다음 단계 로드맵
 
-IPv6 / 실하드웨어 부팅 검증 (스틱 부팅 + e1000e 링크 확인)
+IPv6 / 실하드웨어 부팅 검증 (스틱 부팅 + e1000e·r8169 링크 확인)
